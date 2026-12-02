@@ -934,7 +934,7 @@ axiom-gate arena --json`,
     label: "MCP Zero-Install",
     subtitle:
       "Launch an MCP stdio firewall directly via npx without installing Rust or global binaries.",
-    code: `npx -y axiom-gate mcp-serve --policy-dir ./policies --transport stdio`,
+    code: `npx -y @impius/axiom-gate mcp-serve --policy-dir ./policies --transport stdio`,
   },
   {
     id: "tcb-audit",
@@ -1053,7 +1053,7 @@ with AxiomGateClient(
     subtitle:
       "Zero-runtime-dependency Node 20+ SDK with built-in adapters for Vercel AI SDK and OpenAI.",
     language: "typescript",
-    code: `import { AxiomGate } from "axiom-gate";
+    code: `import { AxiomGate } from "@impius/axiom-gate";
 
 const gate = await AxiomGate.connect({
   policyDir: "./my-agent-gate/policies",

@@ -18,7 +18,7 @@ startCommand:
     (config) => {
       const args = [
         "-y",
-        "axiom-gate",
+        "@impius/axiom-gate",
         "mcp-serve",
         "--transport",
         "stdio",
