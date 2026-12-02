@@ -86,22 +86,24 @@ export function QuickstartPanel() {
           </pre>
 
           <p className="chalk-runtime-note" role="note">
-            <strong>Zero Z3 and zero egress at runtime:</strong> Z3 runs
-            strictly offline during tool authoring to emit Proof-Carrying Code
-            bundles. In production, AXIOM Gate executes solely inside the{" "}
-            <code>1,764</code>-line frozen <code>axiom-tcb</code> and{" "}
-            <code>wasmi</code> sandbox with <strong>0 runtime Z3 calls</strong>{" "}
-            and <strong>0 telemetry bytes</strong>.
+            <strong>Zero Z3 and zero telemetry at runtime:</strong> Z3 runs
+            strictly offline during tool authoring/signing (
+            <code>axiom-gate sign</code>). In production, AXIOM Gate verifies
+            signed bundles with the frozen <code>1,764</code> code LoC{" "}
+            <code>axiom-tcb</code> (0 solver/compiler deps, 4 audited
+            crypto/JSON crates) and executes tools in pure-Rust{" "}
+            <code>wasmi</code> with <strong>0 runtime Z3 calls</strong> and{" "}
+            <strong>0 telemetry bytes</strong>.
           </p>
         </div>
       </div>
 
-      {/* Live 45-Second Real CLI Transcript SVG */}
+      {/* Real v0.1.1 CLI Transcript SVG */}
       <figure className="demo-terminal-figure">
         <figcaption className="demo-terminal-caption">
           <span className="chalk-subheading" style={{ margin: 0 }}>
-            Live 45-second CLI proof: Arena 10/10, Zero-Secret memory scan, and
-            offline audit verification
+            Real v0.1.1 CLI transcript: offline verify, guarded run, 10-vector
+            Attack Arena, and Ed25519 audit verification
           </span>
           <span className="mono chalk-muted-meta">
             Pure SVG · Zero external JS
@@ -109,9 +111,11 @@ export function QuickstartPanel() {
         </figcaption>
         <img
           src="/demo-terminal.svg"
-          alt="Animated 45-second AXIOM Gate CLI demo showing over_refund blocked E0201 in 0.9 ms, env_traversal blocked E0712 in 0.3 ms, 0 secret bytes in Wasm memory, and offline Ed25519 audit verification"
+          alt="AXIOM Gate v0.1.1 CLI transcript showing offline policy verification, guarded tool execution, 10-vector Attack Arena, and Ed25519 audit ledger verification"
           width={960}
           height={520}
+          loading="lazy"
+          decoding="async"
           className="demo-terminal-img"
         />
       </figure>

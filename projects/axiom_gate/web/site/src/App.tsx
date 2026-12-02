@@ -50,6 +50,7 @@ export function App() {
     parseLocationToTab(window.location.pathname, window.location.hash),
   );
   const [scrolled, setScrolled] = useState<boolean>(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false);
   const [workbenchPreset, setWorkbenchPreset] = useState<string | null>(null);
   const [workbenchNonce, setWorkbenchNonce] = useState<number>(0);
 
@@ -156,6 +157,7 @@ export function App() {
 
   function navigateTo(tab: RouteTab) {
     setActiveTab(tab);
+    setMobileMenuOpen(false);
     const nextUrl = isLegalTab(tab)
       ? `/${tab}`
       : tab === "home"
@@ -240,10 +242,24 @@ export function App() {
               />
             </svg>
             <span className="brand-wordmark">AXIOM Gate</span>
-            <span className="brand-edition mono">v7.0</span>
+            <span className="brand-edition mono">v0.1.1</span>
           </button>
 
-          <nav className="primary-nav" aria-label="Primary navigation">
+          <button
+            type="button"
+            className="mobile-nav-toggle mono"
+            aria-expanded={mobileMenuOpen}
+            aria-controls="primary-nav"
+            onClick={() => setMobileMenuOpen((open) => !open)}
+          >
+            {mobileMenuOpen ? "Close" : "Menu"}
+          </button>
+
+          <nav
+            id="primary-nav"
+            className={`primary-nav${mobileMenuOpen ? " is-open" : ""}`}
+            aria-label="Primary navigation"
+          >
             {NAV_ITEMS.map((item) => (
               <button
                 key={item.id}
@@ -251,6 +267,7 @@ export function App() {
                 className="nav-tab"
                 aria-current={activeTab === item.id ? "page" : undefined}
                 onClick={() => {
+                  setMobileMenuOpen(false);
                   if (activeTab === "home" && item.id !== "home") {
                     const anchor = document.getElementById(item.id);
                     if (anchor) {
@@ -310,7 +327,7 @@ export function App() {
                           }
                         }}
                       >
-                        Try to break the gate
+                        Explore Interactive Simulator
                       </button>
                     </div>
                   </div>
@@ -391,11 +408,11 @@ export function App() {
       <footer className="site-footer">
         <div className="footer-inner">
           <p className="footer-colophon">
-            <strong>AXIOM Gate</strong> by Impius-Lab. Proof-Carrying AI Agent
-            Tool Firewall built on AXIOM v7.0 and frozen{" "}
-            <code>axiom-tcb</code> (1,764 code LoC, 0 unsafe blocks). Open-Core:
-            MIT / Apache-2.0 Core (Permanent) + Source-Available Commercial Pro
-            Packs.
+            <strong>AXIOM Gate v0.1.1</strong> by Impius-Lab. Proof-Carrying
+            AI Agent Tool Firewall backed by frozen <code>axiom-tcb</code>{" "}
+            (1,764 code LoC, 0 unsafe in workspace, 0 solver/compiler deps).
+            Open-Core: MIT / Apache-2.0 Core (Permanent) + Source-Available
+            Commercial Pro Packs.
           </p>
           <nav
             className="footer-links mono"

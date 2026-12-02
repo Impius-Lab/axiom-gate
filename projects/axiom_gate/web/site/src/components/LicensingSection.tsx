@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ENTERPRISE_OFFER,
   OPEN_CORE_MODEL_LABEL,
@@ -12,19 +12,23 @@ import {
   type LicenseVerifyResult,
 } from "../../worker/src/license";
 
-// Deterministic public demo signing seed for visitors trying the offline verifier UI.
+// Compiled-in production Ed25519 license authority public key (matches wrangler.jsonc & Rust CLI)
+const PRODUCTION_LICENSE_PUBKEY =
+  "ed25519:70308151048772ebc5d471c99b973bb3b81395184c1d744850c77eabb638f4b3";
+
+// Deterministic public demo signing seed used ONLY when the visitor explicitly loads a sample token.
 const SAMPLE_DEMO_PRIVKEY_HEX = "42".repeat(32);
 const SAMPLE_DEMO_PUBKEY = derivePublicKey(SAMPLE_DEMO_PRIVKEY_HEX);
 
 const SAMPLE_VALID_TOKEN = mintLicenseToken(
   {
     version: 1,
-    license_id: "lic_golden_v1_0001",
+    license_id: "lic_demo_sample_0001",
     tier: "pro_all",
-    holder_email_hash: hashHolderEmail("pro-buyer@axiom-gate.dev"),
+    holder_email_hash: hashHolderEmail("demo-buyer@example.com"),
     issued_at_ms: 1767225600000,
     expires_at_ms: null,
-    whop_membership_id: "mem_whop_golden_0001",
+    whop_membership_id: "mem_whop_demo_0001",
   },
   SAMPLE_DEMO_PRIVKEY_HEX,
 ).token;
@@ -51,31 +55,51 @@ const SAMPLE_TAMPERED_TOKEN = (() => {
 
 export function LicensingSection() {
   const defaultPubKey =
-    import.meta.env.VITE_AXIOM_GATE_LICENSE_PUBKEY?.trim() || SAMPLE_DEMO_PUBKEY;
+    import.meta.env.VITE_AXIOM_GATE_LICENSE_PUBKEY?.trim() ||
+    PRODUCTION_LICENSE_PUBKEY;
 
   const individualOffers = PRO_OFFERS.filter(
     (offer) => offer.billingModel === "individual_perpetual",
   );
   const teamOrgOffer = PRO_OFFERS.find((offer) => offer.tier === "team_org");
 
-  const [tokenInput, setTokenInput] = useState<string>(SAMPLE_VALID_TOKEN);
+  const [tokenInput, setTokenInput] = useState<string>("");
   const [pubKeyInput, setPubKeyInput] = useState<string>(defaultPubKey);
   const [verifyResult, setVerifyResult] = useState<LicenseVerifyResult | null>(
-    () => verifyLicenseToken(SAMPLE_VALID_TOKEN, SAMPLE_DEMO_PUBKEY),
+    null,
   );
-  const [verifyMs, setVerifyMs] = useState<number>(0.18);
+  const [verifyMs, setVerifyMs] = useState<number>(0);
 
-  const initialQuery = new URLSearchParams(
-    typeof window !== "undefined" ? window.location.search : "",
-  );
   const [claimEmail, setClaimEmail] = useState<string>("");
-  const [claimRefId, setClaimRefId] = useState<string>(
-    () =>
-      initialQuery.get("membership_id") ||
-      initialQuery.get("payment") ||
-      initialQuery.get("payment_id") ||
-      "",
-  );
+  const [claimRefId, setClaimRefId] = useState<string>(() => {
+    if (typeof window === "undefined") return "";
+    const params = new URLSearchParams(window.location.search);
+    return (
+      params.get("membership_id") ||
+      params.get("payment") ||
+      params.get("payment_id") ||
+      ""
+    );
+  });
+
+  // Scrub Whop checkout redirect identifiers from browser URL history & Referrer immediately
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    const sensitiveParams = ["payment", "payment_id", "membership_id"];
+    let dirty = false;
+    for (const key of sensitiveParams) {
+      if (url.searchParams.has(key)) {
+        url.searchParams.delete(key);
+        dirty = true;
+      }
+    }
+    if (dirty) {
+      const cleaned = `${url.pathname}${url.search}${url.hash}`;
+      window.history.replaceState(null, "", cleaned);
+    }
+  }, []);
+
   const [claimBusy, setClaimBusy] = useState<boolean>(false);
   const [claimStatus, setClaimStatus] = useState<{
     ok: boolean;
@@ -129,10 +153,9 @@ export function LicensingSection() {
           tier: json.tier,
         });
         setTokenInput(json.token);
-        if (json.public_key) {
-          setPubKeyInput(json.public_key);
-          runOfflineVerification(json.token, json.public_key);
-        }
+        const keyToUse = json.public_key || defaultPubKey;
+        setPubKeyInput(keyToUse);
+        runOfflineVerification(json.token, keyToUse);
       }
     } catch {
       setClaimStatus({
@@ -165,6 +188,17 @@ export function LicensingSection() {
     runOfflineVerification(nextToken, SAMPLE_DEMO_PUBKEY);
   }
 
+  function handleResetProductionKey() {
+    setPubKeyInput(defaultPubKey);
+    if (tokenInput.trim()) {
+      runOfflineVerification(tokenInput, defaultPubKey);
+    } else {
+      setVerifyResult(null);
+    }
+  }
+
+  const usingDemoKey = pubKeyInput.trim() === SAMPLE_DEMO_PUBKEY;
+
   return (
     <section id="licensing" className="chalk-section reveal-section">
       <h2 className="section-heading section-heading--light">
@@ -172,20 +206,21 @@ export function LicensingSection() {
       </h2>
       <p className="section-intro section-intro--light">
         <strong>{OPEN_CORE_MODEL_LABEL}.</strong> Run the CLI, frozen TCB, MCP
-        server, SDKs, Local Gate Studio, and all four Core tools free forever.
-        Commercial Pro Packs unlock via signed <code>GATE-PRO-V1</code> tokens
-        minted automatically on Whop checkout with zero phone-home telemetry at
-        runtime.
+        server, SDKs, Local Gate Studio, HTML/JSON <code>audit export</code>,
+        and all four Core tools free forever. Commercial Pro Packs unlock via
+        signed <code>GATE-PRO-V1</code> tokens minted automatically on Whop
+        checkout with zero phone-home telemetry at runtime.
       </p>
 
       <div className="mit-pledge-strip" role="note">
         <p className="mit-pledge-title">MIT Forever Core Pledge</p>
         <p className="mit-pledge-copy">
           The Core firewall engine, <code>1,764</code>-line frozen{" "}
-          <code>axiom-tcb</code>, MCP server, SDKs, and 4 Core packs stay
-          permanently <strong>MIT / Apache-2.0</strong>: zero relicensing
-          bait-and-switch, zero runtime telemetry, and a 14-day
-          technical-failure refund guarantee on all commercial packs.
+          <code>axiom-tcb</code>, MCP server, SDKs, HTML/JSON{" "}
+          <code>audit export</code>, and 4 Core packs stay permanently{" "}
+          <strong>MIT / Apache-2.0</strong>: zero relicensing bait-and-switch,
+          zero runtime telemetry, and a 14-day technical-failure refund
+          guarantee on all commercial packs.
         </p>
       </div>
 
@@ -202,12 +237,15 @@ export function LicensingSection() {
             <li>
               <code>axiom-gate</code> native Rust CLI and frozen 1,764-line TCB
             </li>
-            <li>MCP stdio and localhost Streamable HTTP server</li>
+            <li>MCP stdio and authenticated localhost Streamable HTTP server</li>
             <li>
               Python and TypeScript SDKs with OpenAI, Anthropic, and Vercel
               adapters
             </li>
-            <li>Local Gate Studio console and 10-vector live Attack Arena</li>
+            <li>
+              Local Gate Studio console, 10-vector zero-Z3 Attack Arena, and
+              signed HTML/JSON <code>audit export</code>
+            </li>
             <li>
               4 Core tools: <code>secret_safe_reader</code>,{" "}
               <code>capped_refund_guard</code>,{" "}
@@ -216,7 +254,7 @@ export function LicensingSection() {
             </li>
           </ul>
           <pre className="code-obsidian" style={{ marginTop: "1.25rem" }}>
-            <code>axiom-gate init ./my-agent-gate</code>
+            <code>axiom-gate arena --json</code>
           </pre>
         </div>
 
@@ -321,7 +359,10 @@ export function LicensingSection() {
             ))}
           </ul>
           <div style={{ marginTop: "1.25rem" }}>
-            <a href={ENTERPRISE_OFFER.mailtoHref} className="btn-chalk-secondary">
+            <a
+              href={ENTERPRISE_OFFER.mailtoHref}
+              className="btn-chalk-secondary"
+            >
               Contact {ENTERPRISE_OFFER.contactEmail}
             </a>
           </div>
@@ -339,16 +380,17 @@ export function LicensingSection() {
               Live offline GATE-PRO-V1 license verifier
             </h3>
             <p className="chalk-copy" style={{ marginTop: "0.35rem" }}>
-              Runs the exact RFC 8785 JCS, BLAKE3-256, and RFC 8032 Ed25519
-              verification logic shared by our Cloudflare Worker and Rust{" "}
-              <code>axiom-gate pack verify-license</code>.
+              Defaults to the compiled-in production Ed25519 authority key and
+              runs the exact strict RFC 8785 JCS, BLAKE3-256, and RFC 8032
+              Ed25519 verification logic shared by our Cloudflare Worker and
+              Rust <code>axiom-gate pack verify-license</code>.
             </p>
           </div>
 
           <div
             className="chalk-segmented"
             role="group"
-            aria-label="Load sample license tokens"
+            aria-label="Load demo sample license tokens"
           >
             <button
               type="button"
@@ -356,7 +398,7 @@ export function LicensingSection() {
               aria-selected={tokenInput === SAMPLE_VALID_TOKEN}
               onClick={() => handleLoadSample("valid")}
             >
-              Valid sample
+              Valid demo
             </button>
             <button
               type="button"
@@ -364,7 +406,7 @@ export function LicensingSection() {
               aria-selected={tokenInput === SAMPLE_EXPIRED_TOKEN}
               onClick={() => handleLoadSample("expired")}
             >
-              Expired sample
+              Expired demo
             </button>
             <button
               type="button"
@@ -372,7 +414,7 @@ export function LicensingSection() {
               aria-selected={tokenInput === SAMPLE_TAMPERED_TOKEN}
               onClick={() => handleLoadSample("tampered")}
             >
-              Tampered sample
+              Tampered demo
             </button>
           </div>
         </div>
@@ -386,6 +428,7 @@ export function LicensingSection() {
             <textarea
               id="license-token-input"
               className="chalk-textarea mono"
+              placeholder="Paste your production GATE-PRO-V1 token here, or click a demo sample above"
               value={tokenInput}
               onChange={(e) => setTokenInput(e.target.value)}
               spellCheck={false}
@@ -404,6 +447,18 @@ export function LicensingSection() {
               onChange={(e) => setPubKeyInput(e.target.value)}
               spellCheck={false}
             />
+            {usingDemoKey && (
+              <p className="preview-note mono">
+                Demo test key loaded for sample tokens.{" "}
+                <button
+                  type="button"
+                  className="btn-inline-reset-chalk"
+                  onClick={handleResetProductionKey}
+                >
+                  Reset to production authority key
+                </button>
+              </p>
+            )}
           </div>
 
           <div className="chalk-action-row">
@@ -415,7 +470,8 @@ export function LicensingSection() {
               Verify license token offline
             </button>
             <span className="mono chalk-muted-meta">
-              Zero network calls: verified locally via @noble/ed25519
+              Zero network calls: verified locally via strict @noble/ed25519
+              (zip215: false)
             </span>
           </div>
         </div>
@@ -432,7 +488,7 @@ export function LicensingSection() {
               <strong>
                 {verifyResult.valid
                   ? `Valid offline license (${verifyResult.payload?.tier})`
-                  : verifyResult.error ?? "License token rejected"}
+                  : (verifyResult.error ?? "License token rejected")}
               </strong>
               <span
                 className={`chalk-status-cell ${

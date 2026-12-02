@@ -3,16 +3,19 @@ import {
   derivePublicKey,
   formatPublicKey,
   hashHolderEmail,
-  isValidLicenseTier,
   mintLicenseToken,
   verifyLicenseToken,
   type LicensePayload,
   type LicenseTier,
 } from "./license";
 
+export interface KvPutOptions {
+  expirationTtl?: number;
+}
+
 export interface KvBinding {
   get(key: string): Promise<string | null>;
-  put(key: string, value: string): Promise<void>;
+  put(key: string, value: string, options?: KvPutOptions): Promise<void>;
   delete(key: string): Promise<void>;
 }
 
@@ -24,6 +27,7 @@ export interface WorkerEnv {
   ASSETS?: AssetsBinding;
   LICENSE_KV?: KvBinding;
   WHOP_WEBHOOK_SECRET?: string;
+  ALLOW_LEGACY_WHOP_SIG?: string;
   AXIOM_GATE_LICENSE_PRIVKEY_HEX?: string;
   AXIOM_GATE_LICENSE_PUBKEY_HEX?: string;
   WHOP_PRODUCT_PRO_ALL?: string;
@@ -49,21 +53,47 @@ interface StoredLicenseRecord {
   expires_at_ms: number | null;
   revoked: boolean;
   revoked_at_ms?: number;
+  last_event_ts_sec?: number;
+  last_payment_id?: string | null;
+  refunded_payment_ids?: string[];
+}
+
+interface RevocationMarkerRecord {
+  revoked: true;
+  revoked_at_ms: number;
+  last_event_ts_sec: number;
+  event: string;
+  whop_membership_id: string;
+  refunded_payment_ids: string[];
 }
 
 const MAX_WEBHOOK_BYTES = 256 * 1024;
 const MAX_VERIFY_BYTES = 16 * 1024;
 const STANDARD_WEBHOOK_TOLERANCE_SEC = 300;
+const WEBHOOK_DEDUPE_TTL_SEC = 86_400;
+const MAX_SIGNATURE_PARTS = 8;
+const RESEND_TIMEOUT_MS = 5_000;
 const TEAM_ORG_DEFAULT_TTL_MS = 365 * 24 * 60 * 60 * 1000;
+const DEFAULT_SITE_URL =
+  "https://axiom-gate-site.weight-space-engineering.workers.dev";
 const TEXT_ENCODER = new TextEncoder();
 
-function jsonResponse(data: unknown, status = 200): Response {
+function jsonResponse(
+  data: unknown,
+  status = 200,
+  extraHeaders?: Record<string, string>,
+): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
+      "Strict-Transport-Security": "max-age=63072000; includeSubDomains",
+      "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+      "X-Frame-Options": "DENY",
       "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+      ...extraHeaders,
     },
   });
 }
@@ -71,7 +101,9 @@ function jsonResponse(data: unknown, status = 200): Response {
 async function readBoundedText(
   request: Request,
   maxBytes: number,
-): Promise<{ ok: true; text: string } | { ok: false; status: number; error: string }> {
+): Promise<
+  { ok: true; text: string } | { ok: false; status: number; error: string }
+> {
   const contentLength = request.headers.get("content-length");
   if (contentLength !== null) {
     const parsedLen = Number(contentLength);
@@ -79,11 +111,51 @@ async function readBoundedText(
       return { ok: false, status: 413, error: "Payload too large" };
     }
   }
-  const buf = new Uint8Array(await request.arrayBuffer());
-  if (buf.byteLength > maxBytes) {
-    return { ok: false, status: 413, error: "Payload too large" };
+
+  if (!request.body) {
+    return { ok: true, text: "" };
   }
-  return { ok: true, text: new TextDecoder("utf-8").decode(buf) };
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (!value || value.byteLength === 0) {
+        continue;
+      }
+      if (totalBytes + value.byteLength > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, status: 413, error: "Payload too large" };
+      }
+      chunks.push(value);
+      totalBytes += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  try {
+    const decoder = new TextDecoder("utf-8", {
+      fatal: true,
+      ignoreBOM: false,
+    });
+    return { ok: true, text: decoder.decode(merged) };
+  } catch {
+    return { ok: false, status: 400, error: "Invalid UTF-8 request body" };
+  }
 }
 
 /**
@@ -192,21 +264,31 @@ export async function verifyStandardWebhookSignature(
   if (!webhookId || !webhookTimestamp || !webhookSignature || !secret) {
     return false;
   }
-  const tsNum = Number(webhookTimestamp.trim());
-  if (!Number.isFinite(tsNum) || !Number.isInteger(tsNum) || tsNum <= 0) {
+  const trimmedId = webhookId.trim();
+  const trimmedTs = webhookTimestamp.trim();
+  if (!trimmedId || !/^\d+$/.test(trimmedTs)) {
+    return false;
+  }
+  const tsNum = Number(trimmedTs);
+  if (!Number.isSafeInteger(tsNum) || tsNum <= 0) {
     return false;
   }
   const nowSec = Math.floor(nowMs / 1000);
   if (Math.abs(nowSec - tsNum) > STANDARD_WEBHOOK_TOLERANCE_SEC) {
     return false;
   }
+
+  const entries = webhookSignature.trim().split(/\s+/).filter(Boolean);
+  if (entries.length === 0 || entries.length > MAX_SIGNATURE_PARTS) {
+    return false;
+  }
+
   const expectedB64 = await computeStandardWebhookSignatureBase64(
-    webhookId.trim(),
-    webhookTimestamp.trim(),
+    trimmedId,
+    trimmedTs,
     rawBody,
     secret,
   );
-  const entries = webhookSignature.trim().split(/\s+/);
   for (const entry of entries) {
     if (!entry.startsWith("v1,")) {
       continue;
@@ -237,15 +319,14 @@ export async function verifyWhopSignature(
 
 function resolveProductTier(
   productCandidates: string[],
-  explicitTier: string | null,
   env: WorkerEnv,
 ): LicenseTier | null {
   const map: Array<[string | undefined, LicenseTier]> = [
-    [env.WHOP_PRODUCT_PRO_ALL || "prod_axiom_gate_pro_all", "pro_all"],
-    [env.WHOP_PRODUCT_TEAM_ORG || "prod_axiom_gate_team_org", "team_org"],
-    [env.WHOP_PRODUCT_PRO_QUANT || "prod_axiom_gate_pro_quant", "pro_quant"],
-    [env.WHOP_PRODUCT_PRO_GITHUB || "prod_axiom_gate_pro_github", "pro_github"],
-    [env.WHOP_PRODUCT_PRO_CSV || "prod_axiom_gate_pro_csv", "pro_csv"],
+    [env.WHOP_PRODUCT_PRO_ALL?.trim(), "pro_all"],
+    [env.WHOP_PRODUCT_TEAM_ORG?.trim(), "team_org"],
+    [env.WHOP_PRODUCT_PRO_QUANT?.trim(), "pro_quant"],
+    [env.WHOP_PRODUCT_PRO_GITHUB?.trim(), "pro_github"],
+    [env.WHOP_PRODUCT_PRO_CSV?.trim(), "pro_csv"],
   ];
   for (const candidate of productCandidates) {
     for (const [configuredId, tier] of map) {
@@ -253,14 +334,6 @@ function resolveProductTier(
         return tier;
       }
     }
-  }
-  for (const candidate of productCandidates) {
-    if (isValidLicenseTier(candidate)) {
-      return candidate;
-    }
-  }
-  if (explicitTier && isValidLicenseTier(explicitTier)) {
-    return explicitTier;
   }
   return null;
 }
@@ -270,8 +343,9 @@ function normalizeTimestampMs(value: unknown): number | null {
     return null;
   }
   if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
-    // Convert Unix seconds (< 1e12) to milliseconds; leave ms intact.
-    return value < 1_000_000_000_000 ? Math.trunc(value * 1000) : Math.trunc(value);
+    return value < 1_000_000_000_000
+      ? Math.trunc(value * 1000)
+      : Math.trunc(value);
   }
   if (typeof value === "string") {
     const parsed = Date.parse(value);
@@ -294,12 +368,84 @@ function readString(obj: Record<string, unknown>, key: string): string | null {
   return typeof val === "string" && val.trim().length > 0 ? val.trim() : null;
 }
 
+function resolveEventTimestampSec(
+  stdTs: string | null,
+  parsed: Record<string, unknown>,
+  data: Record<string, unknown>,
+): number {
+  if (stdTs && /^\d+$/.test(stdTs.trim())) {
+    const parsedStd = Number(stdTs.trim());
+    if (Number.isSafeInteger(parsedStd) && parsedStd > 0) {
+      return parsedStd;
+    }
+  }
+  const fromPayloadMs = normalizeTimestampMs(
+    data.updated_at ??
+      data.created_at ??
+      parsed.timestamp ??
+      parsed.created_at ??
+      null,
+  );
+  if (fromPayloadMs !== null && fromPayloadMs > 0) {
+    return Math.floor(fromPayloadMs / 1000);
+  }
+  return Math.floor(Date.now() / 1000);
+}
+
+function parseRevocationMarker(
+  raw: string | null,
+): RevocationMarkerRecord | null {
+  if (!raw) {
+    return null;
+  }
+  try {
+    const obj = asRecord(JSON.parse(raw));
+    const refunded = Array.isArray(obj.refunded_payment_ids)
+      ? obj.refunded_payment_ids.filter(
+          (item): item is string => typeof item === "string" && item.length > 0,
+        )
+      : [];
+    const lastTs =
+      typeof obj.last_event_ts_sec === "number" &&
+      Number.isFinite(obj.last_event_ts_sec)
+        ? Math.trunc(obj.last_event_ts_sec)
+        : typeof obj.revoked_at_ms === "number" &&
+            Number.isFinite(obj.revoked_at_ms)
+          ? Math.floor(obj.revoked_at_ms / 1000)
+          : 0;
+    return {
+      revoked: true,
+      revoked_at_ms:
+        typeof obj.revoked_at_ms === "number" ? obj.revoked_at_ms : 0,
+      last_event_ts_sec: lastTs,
+      event: typeof obj.event === "string" ? obj.event : "revoked",
+      whop_membership_id:
+        typeof obj.whop_membership_id === "string"
+          ? obj.whop_membership_id
+          : "",
+      refunded_payment_ids: refunded,
+    };
+  } catch {
+    return {
+      revoked: true,
+      revoked_at_ms: 0,
+      last_event_ts_sec: Number.MAX_SAFE_INTEGER,
+      event: "revoked",
+      whop_membership_id: "",
+      refunded_payment_ids: [],
+    };
+  }
+}
+
 async function handleWhopWebhook(
   request: Request,
   env: WorkerEnv,
+  ctx?: ExecutionContext,
 ): Promise<Response> {
   if (request.method !== "POST") {
-    return jsonResponse({ ok: false, error: "Method not allowed" }, 405);
+    return jsonResponse({ ok: false, error: "Method not allowed" }, 405, {
+      Allow: "POST",
+    });
   }
   if (!env.WHOP_WEBHOOK_SECRET) {
     console.error(
@@ -326,35 +472,70 @@ async function handleWhopWebhook(
     request.headers.get("X-Whop-Signature") ??
     request.headers.get("whop-signature");
 
-  const validSig =
-    stdId && stdTs && stdSig
-      ? await verifyStandardWebhookSignature(
-          rawBody,
-          stdId,
-          stdTs,
-          stdSig,
-          env.WHOP_WEBHOOK_SECRET,
-        )
-      : await verifyWhopSignature(rawBody, legacySig, env.WHOP_WEBHOOK_SECRET);
+  const hasStandardHeaders = Boolean(stdId && stdTs && stdSig);
+  let validSig = false;
+  if (hasStandardHeaders) {
+    validSig = await verifyStandardWebhookSignature(
+      rawBody,
+      stdId,
+      stdTs,
+      stdSig,
+      env.WHOP_WEBHOOK_SECRET,
+    );
+  } else if (env.ALLOW_LEGACY_WHOP_SIG === "true") {
+    validSig = await verifyWhopSignature(
+      rawBody,
+      legacySig,
+      env.WHOP_WEBHOOK_SECRET,
+    );
+  }
 
   if (!validSig) {
     console.error(
       JSON.stringify({
         message: "whop webhook rejected: invalid hmac signature",
+        standard_headers: hasStandardHeaders,
       }),
     );
     return jsonResponse({ ok: false, error: "Invalid webhook signature" }, 401);
   }
+
+  const trimmedStdId = stdId?.trim() || null;
+  if (trimmedStdId && env.LICENSE_KV) {
+    const seen = await env.LICENSE_KV.get(`webhook_seen:${trimmedStdId}`);
+    if (seen !== null) {
+      return jsonResponse({
+        ok: true,
+        idempotent: true,
+        deduplicated: true,
+        webhook_id: trimmedStdId,
+      });
+    }
+  }
+
+  const markWebhookSeen = async (): Promise<void> => {
+    if (trimmedStdId && env.LICENSE_KV) {
+      await env.LICENSE_KV.put(`webhook_seen:${trimmedStdId}`, "1", {
+        expirationTtl: WEBHOOK_DEDUPE_TTL_SEC,
+      });
+    }
+  };
 
   let parsed: Record<string, unknown>;
   try {
     const raw = JSON.parse(rawBody);
     parsed = asRecord(raw);
     if (Object.keys(parsed).length === 0) {
-      return jsonResponse({ ok: false, error: "Empty webhook JSON body" }, 400);
+      return jsonResponse(
+        { ok: false, error: "Empty webhook JSON body" },
+        400,
+      );
     }
   } catch {
-    return jsonResponse({ ok: false, error: "Malformed webhook JSON body" }, 400);
+    return jsonResponse(
+      { ok: false, error: "Malformed webhook JSON body" },
+      400,
+    );
   }
 
   const eventType =
@@ -362,10 +543,14 @@ async function handleWhopWebhook(
     readString(parsed, "event") ??
     readString(parsed, "type") ??
     "";
-  const data = Object.keys(asRecord(parsed.data)).length > 0
-    ? asRecord(parsed.data)
-    : parsed;
+  const data =
+    Object.keys(asRecord(parsed.data)).length > 0
+      ? asRecord(parsed.data)
+      : parsed;
   const membershipObj = asRecord(data.membership);
+  const paymentObj = asRecord(data.payment);
+  const paymentMembershipObj = asRecord(paymentObj.membership);
+  const eventTsSec = resolveEventTimestampSec(stdTs, parsed, data);
 
   if (
     eventType === "membership.activated" ||
@@ -381,25 +566,25 @@ async function handleWhopWebhook(
 
     const rawDataId = readString(data, "id");
     const whopMembershipId =
+      readString(paymentMembershipObj, "id") ??
       readString(membershipObj, "id") ??
       readString(data, "membership_id") ??
-      rawDataId;
-    if (!whopMembershipId) {
-      return jsonResponse(
-        { ok: false, error: "Missing membership_id in webhook payload" },
-        400,
-      );
-    }
+      readString(paymentObj, "membership_id") ??
+      (rawDataId?.startsWith("mem_") ? rawDataId : null);
+
     const paymentId =
-      eventType === "payment.succeeded" && rawDataId && rawDataId !== whopMembershipId
+      readString(paymentObj, "id") ??
+      readString(data, "payment_id") ??
+      (eventType === "payment.succeeded" &&
+      rawDataId &&
+      rawDataId !== whopMembershipId
         ? rawDataId
         : rawDataId?.startsWith("pay_")
           ? rawDataId
-          : readString(data, "payment_id");
+          : null);
 
     const productObj = asRecord(data.product);
     const planObj = asRecord(data.plan);
-    const metadataObj = asRecord(data.metadata);
     const productCandidates = [
       readString(data, "product_id"),
       readString(productObj, "id"),
@@ -408,9 +593,7 @@ async function handleWhopWebhook(
       readString(data, "variant_id"),
     ].filter((val): val is string => val !== null);
     const productId = productCandidates[0] ?? null;
-    const explicitTier =
-      readString(data, "tier") ?? readString(metadataObj, "tier");
-    const tier = resolveProductTier(productCandidates, explicitTier, env);
+    const tier = resolveProductTier(productCandidates, env);
     if (!tier) {
       const ignoredSet = new Set(
         (env.WHOP_IGNORED_PRODUCTS ?? "")
@@ -419,6 +602,7 @@ async function handleWhopWebhook(
           .filter(Boolean),
       );
       if (productCandidates.some((cid) => ignoredSet.has(cid))) {
+        await markWebhookSeen();
         return jsonResponse({
           ok: true,
           ignored: true,
@@ -428,6 +612,13 @@ async function handleWhopWebhook(
       }
       return jsonResponse(
         { ok: false, error: `Unmapped Whop product_id: ${productId ?? "none"}` },
+        400,
+      );
+    }
+
+    if (!whopMembershipId) {
+      return jsonResponse(
+        { ok: false, error: "Missing membership_id in webhook payload" },
         400,
       );
     }
@@ -453,43 +644,133 @@ async function handleWhopWebhook(
       expectedPubKey = derivePublicKey(env.AXIOM_GATE_LICENSE_PRIVKEY_HEX);
     }
 
+    const carriedRefundedPaymentIds = new Set<string>();
+    let existingRecord: StoredLicenseRecord | null = null;
+    let maxSeenTsSec = eventTsSec;
+
     if (env.LICENSE_KV) {
-      const existingRaw = await env.LICENSE_KV.get(membershipKey);
+      const [existingRaw, revokedMembershipRaw, refundedPaymentRaw] =
+        await Promise.all([
+          env.LICENSE_KV.get(membershipKey),
+          env.LICENSE_KV.get(`revoked_membership:${whopMembershipId}`),
+          paymentId
+            ? env.LICENSE_KV.get(`refunded_payment:${paymentId}`)
+            : Promise.resolve(null),
+        ]);
+
       if (existingRaw) {
         try {
-          const existing = JSON.parse(existingRaw) as StoredLicenseRecord;
-          if (
-            !existing.revoked &&
-            existing.tier === tier &&
-            existing.public_key === expectedPubKey
-          ) {
-            if (paymentId) {
-              await env.LICENSE_KV.put(`payment:${paymentId}`, whopMembershipId);
-            }
-            return jsonResponse({
-              ok: true,
-              idempotent: true,
-              license_id: existing.license_id,
-              tier: existing.tier,
-              token: existing.token,
-              public_key: existing.public_key,
-            });
-          }
-          // Reactivating a previously revoked membership clears stale revocation markers.
-          if (existing.revoked && email) {
-            await env.LICENSE_KV.delete(`revoked:${existing.license_id}`);
-            await env.LICENSE_KV.delete(`revoked_membership:${whopMembershipId}`);
-          }
+          existingRecord = JSON.parse(existingRaw) as StoredLicenseRecord;
         } catch {
-          // Overwrite corrupted KV entry below when email is available.
+          existingRecord = null;
         }
+      }
+
+      const revokedMarker = parseRevocationMarker(revokedMembershipRaw);
+      for (const pid of revokedMarker?.refunded_payment_ids ?? []) {
+        carriedRefundedPaymentIds.add(pid);
+      }
+      for (const pid of existingRecord?.refunded_payment_ids ?? []) {
+        carriedRefundedPaymentIds.add(pid);
+      }
+
+      const isCurrentlyRevoked =
+        revokedMarker !== null ||
+        existingRecord?.revoked === true ||
+        refundedPaymentRaw !== null;
+
+      if (isCurrentlyRevoked) {
+        const revokedTsSec = Math.max(
+          revokedMarker?.last_event_ts_sec ?? 0,
+          existingRecord?.last_event_ts_sec ?? 0,
+        );
+        const paymentAlreadyRefunded =
+          refundedPaymentRaw !== null ||
+          (paymentId !== null && carriedRefundedPaymentIds.has(paymentId));
+        const sameAsPriorPayment =
+          paymentId !== null &&
+          existingRecord?.last_payment_id !== undefined &&
+          existingRecord?.last_payment_id !== null &&
+          paymentId === existingRecord.last_payment_id;
+        const staleOrOutOfOrder = eventTsSec <= revokedTsSec;
+
+        // Fail closed: late retries, out-of-order deliveries, payment-less events,
+        // or previously refunded payments MUST NEVER clear revocation or mint tokens.
+        if (
+          paymentAlreadyRefunded ||
+          staleOrOutOfOrder ||
+          !paymentId ||
+          sameAsPriorPayment ||
+          !email
+        ) {
+          if (paymentId) {
+            await env.LICENSE_KV.put(`payment:${paymentId}`, whopMembershipId);
+          }
+          await markWebhookSeen();
+          console.log(
+            JSON.stringify({
+              message: "blocked activation on revoked membership",
+              event: eventType,
+              whop_membership_id: whopMembershipId,
+              payment_id: paymentId,
+              payment_already_refunded: paymentAlreadyRefunded,
+              stale_or_out_of_order: staleOrOutOfOrder,
+            }),
+          );
+          return jsonResponse({
+            ok: true,
+            ignored: true,
+            revoked: true,
+            reason: "membership_revoked",
+            whop_membership_id: whopMembershipId,
+          });
+        }
+
+        // Legitimate strictly newer distinct non-refunded payment reactivates cleanly.
+        const clears: Promise<void>[] = [
+          env.LICENSE_KV.delete(`revoked_membership:${whopMembershipId}`),
+        ];
+        if (existingRecord?.license_id) {
+          clears.push(
+            env.LICENSE_KV.delete(`revoked:${existingRecord.license_id}`),
+          );
+        }
+        await Promise.all(clears);
+        maxSeenTsSec = Math.max(eventTsSec, revokedTsSec);
+      } else if (
+        existingRecord &&
+        !existingRecord.revoked &&
+        existingRecord.tier === tier &&
+        existingRecord.public_key === expectedPubKey
+      ) {
+        const updates: Promise<void>[] = [];
+        if (paymentId) {
+          updates.push(
+            env.LICENSE_KV.put(`payment:${paymentId}`, whopMembershipId),
+          );
+        }
+        updates.push(markWebhookSeen());
+        await Promise.all(updates);
+        return jsonResponse({
+          ok: true,
+          idempotent: true,
+          license_id: existingRecord.license_id,
+          tier: existingRecord.tier,
+          token: existingRecord.token,
+          public_key: existingRecord.public_key,
+        });
       }
     }
 
     if (!email) {
-      // Whop v1 `membership.activated` webhooks intentionally omit buyer email
-      // while the companion `payment.succeeded` event carries `data.user.email`.
       if (eventType === "membership.activated") {
+        const writes: Promise<void>[] = [markWebhookSeen()];
+        if (paymentId && env.LICENSE_KV) {
+          writes.push(
+            env.LICENSE_KV.put(`payment:${paymentId}`, whopMembershipId),
+          );
+        }
+        await Promise.all(writes);
         return jsonResponse({
           ok: true,
           deferred: true,
@@ -539,6 +820,9 @@ async function handleWhopWebhook(
         issued_at_ms: payload.issued_at_ms,
         expires_at_ms: payload.expires_at_ms,
         revoked: false,
+        last_event_ts_sec: maxSeenTsSec,
+        last_payment_id: paymentId,
+        refunded_payment_ids: Array.from(carriedRefundedPaymentIds),
       };
       const serialized = JSON.stringify(record);
       const kvWrites: Promise<void>[] = [
@@ -546,22 +830,41 @@ async function handleWhopWebhook(
         env.LICENSE_KV.put(`license:${licenseId}`, serialized),
       ];
       if (paymentId) {
-        kvWrites.push(env.LICENSE_KV.put(`payment:${paymentId}`, whopMembershipId));
+        kvWrites.push(
+          env.LICENSE_KV.put(`payment:${paymentId}`, whopMembershipId),
+        );
       }
+      kvWrites.push(markWebhookSeen());
       await Promise.all(kvWrites);
     }
 
     let emailDispatched = false;
-    if (env.RESEND_API_KEY?.trim()) {
-      emailDispatched = await dispatchLicenseEmailViaResend(
-        env.RESEND_API_KEY.trim(),
-        env.LICENSE_FROM_EMAIL?.trim() || "AXIOM Gate <licenses@axiom-gate.dev>",
+    const resendApiKey = env.RESEND_API_KEY?.trim();
+    const fromEmail = env.LICENSE_FROM_EMAIL?.trim();
+    if (resendApiKey && fromEmail) {
+      const emailTask = dispatchLicenseEmailViaResend(
+        resendApiKey,
+        fromEmail,
         email,
         tier,
         licenseId,
         whopMembershipId,
         minted.token,
-        env.AXIOM_GATE_SITE_URL?.trim() || "https://axiom-gate-site.weight-space-engineering.workers.dev",
+        env.AXIOM_GATE_SITE_URL?.trim() || DEFAULT_SITE_URL,
+      );
+      if (ctx) {
+        ctx.waitUntil(emailTask);
+        emailDispatched = true;
+      } else {
+        emailDispatched = await emailTask;
+      }
+    } else if (resendApiKey && !fromEmail) {
+      console.error(
+        JSON.stringify({
+          message:
+            "resend skipped: RESEND_API_KEY set without LICENSE_FROM_EMAIL",
+          license_id: licenseId,
+        }),
       );
     }
 
@@ -594,10 +897,28 @@ async function handleWhopWebhook(
     eventType === "refund.created" ||
     eventType === "refund.updated"
   ) {
-    const whopMembershipId =
+    const rawDataId = readString(data, "id");
+    const refundPaymentId =
+      readString(paymentObj, "id") ??
+      readString(data, "payment_id") ??
+      (rawDataId?.startsWith("pay_") ? rawDataId : null);
+
+    let whopMembershipId =
+      readString(paymentMembershipObj, "id") ??
       readString(membershipObj, "id") ??
       readString(data, "membership_id") ??
-      readString(data, "id");
+      readString(paymentObj, "membership_id");
+
+    if (!whopMembershipId && refundPaymentId && env.LICENSE_KV) {
+      whopMembershipId = await env.LICENSE_KV.get(`payment:${refundPaymentId}`);
+    }
+
+    // Only accept data.id when it is genuinely a Whop membership ID ("mem_..."),
+    // never a refund ID ("rf_" / "ref_") or payment ID ("pay_").
+    if (!whopMembershipId && rawDataId?.startsWith("mem_")) {
+      whopMembershipId = rawDataId;
+    }
+
     if (!whopMembershipId) {
       return jsonResponse(
         { ok: false, error: "Missing membership_id in revocation event" },
@@ -610,39 +931,83 @@ async function handleWhopWebhook(
 
     if (env.LICENSE_KV) {
       const membershipKey = `membership:${whopMembershipId}`;
-      const existingRaw = await env.LICENSE_KV.get(membershipKey);
-      const revocationMarker = JSON.stringify({
+      const [existingRaw, existingRevokedRaw] = await Promise.all([
+        env.LICENSE_KV.get(membershipKey),
+        env.LICENSE_KV.get(`revoked_membership:${whopMembershipId}`),
+      ]);
+
+      let existingRecord: StoredLicenseRecord | null = null;
+      if (existingRaw) {
+        try {
+          existingRecord = JSON.parse(existingRaw) as StoredLicenseRecord;
+        } catch {
+          existingRecord = null;
+        }
+      }
+      const existingRevoked = parseRevocationMarker(existingRevokedRaw);
+
+      const refundedIds = new Set<string>([
+        ...(existingRevoked?.refunded_payment_ids ?? []),
+        ...(existingRecord?.refunded_payment_ids ?? []),
+      ]);
+      if (refundPaymentId) {
+        refundedIds.add(refundPaymentId);
+      } else if (existingRecord?.last_payment_id) {
+        refundedIds.add(existingRecord.last_payment_id);
+      }
+
+      const maxEventTsSec = Math.max(
+        eventTsSec,
+        existingRevoked?.last_event_ts_sec ?? 0,
+        existingRecord?.last_event_ts_sec ?? 0,
+      );
+      const refundedList = Array.from(refundedIds);
+
+      const revocationMarkerObj: RevocationMarkerRecord = {
         revoked: true,
         revoked_at_ms: nowMs,
+        last_event_ts_sec: maxEventTsSec,
         event: eventType,
         whop_membership_id: whopMembershipId,
-      });
+        refunded_payment_ids: refundedList,
+      };
+      const revocationMarker = JSON.stringify(revocationMarkerObj);
 
       const writes: Promise<void>[] = [
         env.LICENSE_KV.put(
           `revoked_membership:${whopMembershipId}`,
           revocationMarker,
         ),
+        markWebhookSeen(),
       ];
 
-      if (existingRaw) {
-        try {
-          const existing = JSON.parse(existingRaw) as StoredLicenseRecord;
-          revokedLicenseId = existing.license_id;
-          const updated: StoredLicenseRecord = {
-            ...existing,
-            revoked: true,
-            revoked_at_ms: nowMs,
-          };
-          const serialized = JSON.stringify(updated);
-          writes.push(
-            env.LICENSE_KV.put(membershipKey, serialized),
-            env.LICENSE_KV.put(`license:${existing.license_id}`, serialized),
-            env.LICENSE_KV.put(`revoked:${existing.license_id}`, revocationMarker),
-          );
-        } catch {
-          // Membership revocation marker is still persisted.
-        }
+      if (refundPaymentId) {
+        writes.push(
+          env.LICENSE_KV.put(
+            `refunded_payment:${refundPaymentId}`,
+            whopMembershipId,
+          ),
+        );
+      }
+
+      if (existingRecord) {
+        revokedLicenseId = existingRecord.license_id;
+        const updated: StoredLicenseRecord = {
+          ...existingRecord,
+          revoked: true,
+          revoked_at_ms: nowMs,
+          last_event_ts_sec: maxEventTsSec,
+          refunded_payment_ids: refundedList,
+        };
+        const serialized = JSON.stringify(updated);
+        writes.push(
+          env.LICENSE_KV.put(membershipKey, serialized),
+          env.LICENSE_KV.put(`license:${existingRecord.license_id}`, serialized),
+          env.LICENSE_KV.put(
+            `revoked:${existingRecord.license_id}`,
+            revocationMarker,
+          ),
+        );
       }
       await Promise.all(writes);
     }
@@ -653,6 +1018,7 @@ async function handleWhopWebhook(
         event: eventType,
         whop_membership_id: whopMembershipId,
         license_id: revokedLicenseId,
+        refund_payment_id: refundPaymentId,
       }),
     );
 
@@ -664,6 +1030,7 @@ async function handleWhopWebhook(
     });
   }
 
+  await markWebhookSeen();
   return jsonResponse({
     ok: true,
     ignored: true,
@@ -688,6 +1055,7 @@ async function dispatchLicenseEmailViaResend(
         Authorization: `Bearer ${apiKey}`,
         "Content-Type": "application/json",
       },
+      signal: AbortSignal.timeout(RESEND_TIMEOUT_MS),
       body: JSON.stringify({
         from: fromEmail,
         to: [toEmail],
@@ -702,15 +1070,33 @@ async function dispatchLicenseEmailViaResend(
           token,
           "",
           "Activate in CLI:",
-          `  axiom gate pack verify-license --token "${token}"`,
+          `  axiom-gate pack verify-license --token "${token}"`,
           `  export AXIOM_GATE_LICENSE="${token}"`,
           "",
           `You can also re-claim this token anytime at ${siteUrl}/#licensing`,
+          "Support: 2aghous94@gmail.com",
         ].join("\n"),
       }),
     });
-    return resp.ok;
-  } catch {
+    if (!resp.ok) {
+      console.error(
+        JSON.stringify({
+          message: "resend license email rejected",
+          status: resp.status,
+          license_id: licenseId,
+        }),
+      );
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.error(
+      JSON.stringify({
+        message: "resend license email failed",
+        error: err instanceof Error ? err.message : String(err),
+        license_id: licenseId,
+      }),
+    );
     return false;
   }
 }
@@ -720,7 +1106,9 @@ async function handleLicenseClaim(
   env: WorkerEnv,
 ): Promise<Response> {
   if (request.method !== "POST") {
-    return jsonResponse({ ok: false, error: "Method not allowed" }, 405);
+    return jsonResponse({ ok: false, error: "Method not allowed" }, 405, {
+      Allow: "POST",
+    });
   }
   if (!env.LICENSE_KV) {
     return jsonResponse(
@@ -738,15 +1126,22 @@ async function handleLicenseClaim(
   try {
     parsed = asRecord(JSON.parse(bodyRes.text));
   } catch {
-    return jsonResponse({ ok: false, error: "Malformed JSON request body" }, 400);
+    return jsonResponse(
+      { ok: false, error: "Malformed JSON request body" },
+      400,
+    );
   }
 
   const email = readString(parsed, "email");
   const rawMembershipId = readString(parsed, "membership_id");
-  const rawPaymentId = readString(parsed, "payment_id") ?? readString(parsed, "payment");
+  const rawPaymentId =
+    readString(parsed, "payment_id") ?? readString(parsed, "payment");
   if (!email || (!rawMembershipId && !rawPaymentId)) {
     return jsonResponse(
-      { ok: false, error: "Both email and membership_id (or payment_id) are required" },
+      {
+        ok: false,
+        error: "Both email and membership_id (or payment_id) are required",
+      },
       400,
     );
   }
@@ -757,7 +1152,11 @@ async function handleLicenseClaim(
   }
   const notFound = () =>
     jsonResponse(
-      { ok: false, error: "No active license found for that email and membership or payment ID" },
+      {
+        ok: false,
+        error:
+          "No active license found for that email and membership or payment ID",
+      },
       404,
     );
 
@@ -778,7 +1177,10 @@ async function handleLicenseClaim(
   }
 
   const expectedHash = hashHolderEmail(email);
-  const emailMatches = await constantTimeEqual(record.holder_email_hash, expectedHash);
+  const emailMatches = await constantTimeEqual(
+    record.holder_email_hash,
+    expectedHash,
+  );
   if (!emailMatches || record.revoked) {
     return notFound();
   }
@@ -812,7 +1214,11 @@ async function handleLicenseVerify(
   env: WorkerEnv,
 ): Promise<Response> {
   if (request.method !== "POST") {
-    return jsonResponse({ valid: false, payload: null, error: "Method not allowed" }, 405);
+    return jsonResponse(
+      { valid: false, payload: null, error: "Method not allowed" },
+      405,
+      { Allow: "POST" },
+    );
   }
 
   const bodyRes = await readBoundedText(request, MAX_VERIFY_BYTES);
@@ -833,6 +1239,18 @@ async function handleLicenseVerify(
     );
   }
 
+  if (parsed.public_key !== undefined) {
+    return jsonResponse(
+      {
+        valid: false,
+        payload: null,
+        error:
+          "Caller-supplied public_key override is rejected; server verifies strictly against the configured production authority key",
+      },
+      400,
+    );
+  }
+
   const token = readString(parsed, "token");
   if (!token) {
     return jsonResponse(
@@ -841,25 +1259,31 @@ async function handleLicenseVerify(
     );
   }
 
-  let publicKey = readString(parsed, "public_key");
-  if (!publicKey) {
-    if (env.AXIOM_GATE_LICENSE_PUBKEY_HEX?.trim()) {
-      publicKey = env.AXIOM_GATE_LICENSE_PUBKEY_HEX.trim();
-    } else if (env.AXIOM_GATE_LICENSE_PRIVKEY_HEX?.trim()) {
-      try {
-        publicKey = derivePublicKey(env.AXIOM_GATE_LICENSE_PRIVKEY_HEX);
-      } catch {
-        return jsonResponse(
-          { valid: false, payload: null, error: "Server public key misconfigured" },
-          500,
-        );
-      }
-    } else {
+  let publicKey: string;
+  if (env.AXIOM_GATE_LICENSE_PUBKEY_HEX?.trim()) {
+    publicKey = env.AXIOM_GATE_LICENSE_PUBKEY_HEX.trim();
+  } else if (env.AXIOM_GATE_LICENSE_PRIVKEY_HEX?.trim()) {
+    try {
+      publicKey = derivePublicKey(env.AXIOM_GATE_LICENSE_PRIVKEY_HEX);
+    } catch {
       return jsonResponse(
-        { valid: false, payload: null, error: "No public_key provided or configured" },
-        400,
+        {
+          valid: false,
+          payload: null,
+          error: "Server public key misconfigured",
+        },
+        500,
       );
     }
+  } else {
+    return jsonResponse(
+      {
+        valid: false,
+        payload: null,
+        error: "License authority public key is not configured",
+      },
+      503,
+    );
   }
 
   const result = verifyLicenseToken(token, publicKey);
@@ -907,23 +1331,29 @@ function handleGoogleSiteVerification(
   env: WorkerEnv,
 ): Response {
   const filename = pathname.slice(1);
-  if (!/^google[a-zA-Z0-9_-]{4,64}\.html$/.test(filename)) {
+  const configured = env.GOOGLE_SITE_VERIFICATION?.trim();
+  if (!configured || !/^google[a-zA-Z0-9_-]{4,64}\.html$/.test(filename)) {
     return new Response("Not Found", {
       status: 404,
-      headers: { "Content-Type": "text/plain; charset=utf-8" },
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      },
     });
   }
-  const configured = env.GOOGLE_SITE_VERIFICATION?.trim();
-  if (configured) {
-    const expectedFilename = configured.endsWith(".html")
-      ? configured
-      : `${configured}.html`;
-    if (filename !== expectedFilename) {
-      return new Response("Not Found", {
-        status: 404,
-        headers: { "Content-Type": "text/plain; charset=utf-8" },
-      });
-    }
+  const expectedFilename = configured.endsWith(".html")
+    ? configured
+    : `${configured}.html`;
+  if (filename !== expectedFilename) {
+    return new Response("Not Found", {
+      status: 404,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
   }
   return new Response(`google-site-verification: ${filename}`, {
     status: 200,
@@ -938,6 +1368,7 @@ function handleGoogleSiteVerification(
 export async function handleWorkerRequest(
   request: Request,
   env: WorkerEnv,
+  ctx?: ExecutionContext,
 ): Promise<Response> {
   try {
     const url = new URL(request.url);
@@ -945,7 +1376,9 @@ export async function handleWorkerRequest(
 
     if (pathname === "/api/health") {
       if (request.method !== "GET" && request.method !== "HEAD") {
-        return jsonResponse({ ok: false, error: "Method not allowed" }, 405);
+        return jsonResponse({ ok: false, error: "Method not allowed" }, 405, {
+          Allow: "GET, HEAD",
+        });
       }
       return jsonResponse({
         ok: true,
@@ -955,7 +1388,7 @@ export async function handleWorkerRequest(
     }
 
     if (pathname === "/api/whop/webhook") {
-      return await handleWhopWebhook(request, env);
+      return await handleWhopWebhook(request, env, ctx);
     }
 
     if (pathname === "/api/license/verify") {
@@ -966,9 +1399,16 @@ export async function handleWorkerRequest(
       return await handleLicenseClaim(request, env);
     }
 
+    if (pathname === "/api" || pathname.startsWith("/api/")) {
+      return jsonResponse({ ok: false, error: "Not found" }, 404);
+    }
+
     if (/^\/google[^/]*\.html$/.test(pathname)) {
       if (request.method !== "GET" && request.method !== "HEAD") {
-        return new Response("Method Not Allowed", { status: 405 });
+        return new Response("Method Not Allowed", {
+          status: 405,
+          headers: { Allow: "GET, HEAD" },
+        });
       }
       return handleGoogleSiteVerification(pathname, env);
     }
@@ -990,7 +1430,11 @@ export async function handleWorkerRequest(
 }
 
 export default {
-  async fetch(request: Request, env: WorkerEnv): Promise<Response> {
-    return handleWorkerRequest(request, env);
+  async fetch(
+    request: Request,
+    env: WorkerEnv,
+    ctx: ExecutionContext,
+  ): Promise<Response> {
+    return handleWorkerRequest(request, env, ctx);
   },
-};
+} satisfies ExportedHandler<WorkerEnv>;

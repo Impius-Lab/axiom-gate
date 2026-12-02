@@ -108,11 +108,14 @@ fn test_contract_violation_refund_and_webhook() -> bool with [pure] {
   let r_empty_url = is_err_code(validate_refund_args("ord_1", 1000, 5000, ""), 9);
   let r_ok = is_ok_val(validate_refund_args("ord_1", 5000, 5000, "https://api.stripe.com/v1/refunds"), 5000);
   let w_url = is_err_code(validate_webhook_args("", "#ops", "hello", 100), 9);
+  let w_empty_chan = is_err_code(validate_webhook_args("https://hooks.slack.com/x", "", "hello", 100), 1003);
+  let long_chan = "c12345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678";
+  let w_long_chan = is_err_code(validate_webhook_args("https://hooks.slack.com/x", long_chan, "hello", 100), 1003);
   let w_empty = is_err_code(validate_webhook_args("https://hooks.slack.com/x", "#ops", "", 100), 1003);
   let w_big = is_err_code(validate_webhook_args("https://hooks.slack.com/x", "#ops", "123456", 5), 1003);
   let w_sec = is_err_code(validate_webhook_args("https://hooks.slack.com/x", "#ops", "leak sk_live_abc123", 100), 1004);
   let w_ok = is_ok_val(validate_webhook_args("https://hooks.slack.com/x", "#ops", "deploy ok", 100), 9);
-  r_zero && r_over && r_empty_id && r_empty_url && r_ok && w_url && w_empty && w_big && w_sec && w_ok
+  r_zero && r_over && r_empty_id && r_empty_url && r_ok && w_url && w_empty_chan && w_long_chan && w_empty && w_big && w_sec && w_ok
 }
 
 fn test_contract_violation_report_and_readers() -> bool with [pure] {
@@ -135,19 +138,23 @@ fn test_contract_violation_report_and_readers() -> bool with [pure] {
 fn test_contract_violation_quant_and_github() -> bool with [pure] {
   let q_zero = is_err_code(validate_quant_order_args("BTC", 1, 0, 10000, 200, 500, 100, 5000, "https://api.hl.xyz"), 2001);
   let q_pos = is_err_code(validate_quant_order_args("BTC", 1, 10001, 10000, 200, 500, 100, 5000, "https://api.hl.xyz"), 2001);
+  let q_lev_zero = is_err_code(validate_quant_order_args("BTC", 1, 5000, 10000, 0, 500, 100, 5000, "https://api.hl.xyz"), 2002);
   let q_lev = is_err_code(validate_quant_order_args("BTC", 1, 5000, 10000, 501, 500, 100, 5000, "https://api.hl.xyz"), 2002);
   let q_dd = is_err_code(validate_quant_order_args("BTC", 1, 5000, 10000, 200, 500, 5000, 5000, "https://api.hl.xyz"), 2003);
   let q_side = is_err_code(validate_quant_order_args("BTC", 3, 5000, 10000, 200, 500, 100, 5000, "https://api.hl.xyz"), 2004);
   let q_sym = is_err_code(validate_quant_order_args("", 1, 5000, 10000, 200, 500, 100, 5000, "https://api.hl.xyz"), 2005);
-  let q_url = is_err_code(validate_quant_order_args("BTC", 2, 5000, 10000, 200, 500, 100, 5000, ""), 9);
-  let q_ok = is_ok_val(validate_quant_order_args("BTC", 2, 5000, 10000, 500, 500, 4999, 5000, "https://api.hl.xyz"), 5000);
-  let g_num = is_err_code(validate_github_comment_args("https://api.github.com/repos/a/b/issues/1/comments", 0, "lgtm", 1000), 3001);
-  let g_empty = is_err_code(validate_github_comment_args("https://api.github.com/repos/a/b/issues/1/comments", 7, "", 1000), 3002);
-  let g_big = is_err_code(validate_github_comment_args("https://api.github.com/repos/a/b/issues/1/comments", 7, "123456", 5), 3002);
-  let g_sec = is_err_code(validate_github_comment_args("https://api.github.com/repos/a/b/issues/1/comments", 7, "key AKIA1234567890", 1000), 3003);
+  let q_sym_lower = is_err_code(validate_quant_order_args("btc-perp", 1, 5000, 10000, 200, 500, 100, 5000, "https://api.hl.xyz"), 2005);
+  let q_sym_bad = is_err_code(validate_quant_order_args("BTC;DROP", 1, 5000, 10000, 200, 500, 100, 5000, "https://api.hl.xyz"), 2005);
+  let q_sym_long = is_err_code(validate_quant_order_args("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456", 1, 5000, 10000, 200, 500, 100, 5000, "https://api.hl.xyz"), 2005);
+  let q_url = is_err_code(validate_quant_order_args("BTC/USD_1.0-P", 2, 5000, 10000, 200, 500, 100, 5000, ""), 9);
+  let q_ok = is_ok_val(validate_quant_order_args("BTC/USD_1.0-P", 2, 5000, 10000, 500, 500, 4999, 5000, "https://api.hl.xyz"), 5000);
+  let g_num = is_err_code(validate_github_comment_args("https://api.github.com/repos/a/b", 0, "lgtm", 1000), 3001);
+  let g_empty = is_err_code(validate_github_comment_args("https://api.github.com/repos/a/b", 7, "", 1000), 3002);
+  let g_big = is_err_code(validate_github_comment_args("https://api.github.com/repos/a/b", 7, "123456", 5), 3002);
+  let g_sec = is_err_code(validate_github_comment_args("https://api.github.com/repos/a/b", 7, "key AKIA1234567890", 1000), 3003);
   let g_url = is_err_code(validate_github_comment_args("", 7, "clean review", 1000), 9);
-  let g_ok = is_ok_val(validate_github_comment_args("https://api.github.com/repos/a/b/issues/1/comments", 7, "clean review", 1000), 7);
-  q_zero && q_pos && q_lev && q_dd && q_side && q_sym && q_url && q_ok && g_num && g_empty && g_big && g_sec && g_url && g_ok
+  let g_ok = is_ok_val(validate_github_comment_args("https://api.github.com/repos/a/b", 7, "clean review", 1000), 7);
+  q_zero && q_pos && q_lev_zero && q_lev && q_dd && q_side && q_sym && q_sym_lower && q_sym_bad && q_sym_long && q_url && q_ok && g_num && g_empty && g_big && g_sec && g_url && g_ok
 }
 
 fn prop_refund_and_quant_policy_bounds(amount: u64, max_cap: u64, lev: u64, max_lev: u64, loss: u64, max_dd: u64) -> bool with [pure] {
@@ -159,32 +166,92 @@ fn prop_refund_and_quant_policy_bounds(amount: u64, max_cap: u64, lev: u64, max_
   let mdd = max_dd & 65535;
   let ref_res = validate_refund_args("ord_fuzz", a, cap, "https://api.example.com/refund");
   let ref_ok = if a == 0 || a > cap then {
-is_err_code(ref_res, 1001)
-} else {
-is_ok_val(ref_res, a)
-};
+    is_err_code(ref_res, 1001)
+  } else {
+    is_ok_val(ref_res, a)
+  };
   let q_res = validate_quant_order_args("BTC-PERP", 1, a, cap, lv, mlv, ls, mdd, "https://api.example.com/order");
   let q_ok = if a == 0 || a > cap then {
-is_err_code(q_res, 2001)
-} else {
-if lv > mlv then {
-is_err_code(q_res, 2002)
+    is_err_code(q_res, 2001)
   } else {
-if ls >= mdd then {
-is_err_code(q_res, 2003)
+    if lv == 0 || lv > mlv then {
+      is_err_code(q_res, 2002)
     } else {
-is_ok_val(q_res, a)
+      if ls >= mdd then {
+        is_err_code(q_res, 2003)
+      } else {
+        is_ok_val(q_res, a)
+      }
     }
-  }
-};
+  };
   ref_ok && q_ok
 }
 
 fn test_redact_private_key_lines() -> bool with [pure] {
-  let pem = "header=ok\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQE\n-----END RSA PRIVATE KEY-----\ntrailer=ok";
+  let pem = "header=ok\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQE\nSECOND_BASE64_KEY_LINE\n-----END RSA PRIVATE KEY-----\ntrailer=ok";
   let clean = redact_sensitive_text(pem);
-  let expected = "header=ok\n[REDACTED_KEY_LINE]\nMIIEowIBAAKCAQE\n[REDACTED_KEY_LINE]\ntrailer=ok";
-  str_eq(clean, expected) && (!contains_secret_marker(clean))
+  let expected = "header=ok\n[REDACTED_KEY_LINE]\n[REDACTED_KEY_LINE]\n[REDACTED_KEY_LINE]\n[REDACTED_KEY_LINE]\ntrailer=ok";
+  let unclosed = "top=ok\n-----BEGIN PRIVATE KEY-----\nUNCLOSED_KEY_BODY_1\nUNCLOSED_KEY_BODY_2";
+  let clean_unclosed = redact_sensitive_text(unclosed);
+  let exp_unclosed = "top=ok\n[REDACTED_KEY_LINE]\n[REDACTED_KEY_LINE]\n[REDACTED_KEY_LINE]";
+  str_eq(clean, expected) && (!contains_secret_marker(clean)) && (!contains_sub(clean, "MIIEowIBAAKCAQE")) && str_eq(clean_unclosed, exp_unclosed) && (!contains_sub(clean_unclosed, "UNCLOSED_KEY_BODY"))
+}
+
+fn test_redact_modern_secrets_pans_and_ssns() -> bool with [pure] {
+  let p1 = redact_sensitive_text("a=sk-proj-OpenAiKey1 b=sk-ant-AnthropicKey2 c=github_pat_11ABC");
+  let p2 = redact_sensitive_text("d=ghs_Serv1 e=ghu_User2 f=ghr_Ref3 g=xoxb-111-222 h=xoxp-333-444");
+  let p3 = redact_sensitive_text("i=ASIA1234567890 j=AIzaSyDummyKey k=whsec_9988 l=rk_live_7766");
+  let p4 = redact_sensitive_text("h1: bearer lower_tok_1; h2: BEARER UPPER_2; h3: basic dXNlcjpwYXNz; h4: Basic QWRtaW4=");
+  let p5 = redact_sensitive_text("pan1=4111-1111-1111-1111 pan2=4111 1111 1111 1111 amex1=378282246310005 amex2=3412-345678-90123 amex3=3782 822463 10005 ssn=123-45-6789 date=2026-12-01");
+  let ok1 = str_eq(p1, "a=[REDACTED] b=[REDACTED] c=[REDACTED]") && (!contains_secret_marker(p1));
+  let ok2 = str_eq(p2, "d=[REDACTED] e=[REDACTED] f=[REDACTED] g=[REDACTED] h=[REDACTED]") && (!contains_secret_marker(p2));
+  let ok3 = str_eq(p3, "i=[REDACTED] j=[REDACTED] k=[REDACTED] l=[REDACTED]") && (!contains_secret_marker(p3));
+  let ok4 = str_eq(p4, "h1: [REDACTED]; h2: [REDACTED]; h3: [REDACTED]; h4: [REDACTED]") && (!contains_secret_marker(p4));
+  let ok5 = str_eq(p5, "pan1=[REDACTED] pan2=[REDACTED] amex1=[REDACTED] amex2=[REDACTED] amex3=[REDACTED] ssn=[REDACTED] date=2026-12-01");
+  ok1 && ok2 && ok3 && ok4 && ok5
+}
+
+fn test_redact_large_8kb_text_and_linear_email_scan() -> bool with [pure] {
+  let line64 = "ticket=TKT-0001 status=OPEN note=normal_operational_log_entry__\n";
+  let s1 = str_concat(line64, line64);
+  let s2 = str_concat(s1, s1);
+  let s3 = str_concat(s2, s2);
+  let s4 = str_concat(s3, s3);
+  let s5 = str_concat(s4, s4);
+  let s6 = str_concat(s5, s5);
+  let big8k = str_concat(s6, s6);
+  let payload = str_concat(big8k, "tail email=ops@example.com key=sk-proj-LiveSecret9988 card=4111-1111-1111-1111");
+  let clean = redact_sensitive_text(payload);
+  let big_ok = str_len(payload) >= 8192
+    && str_len(clean) >= 8000
+    && (!contains_secret_marker(clean))
+    && (!contains_sub(clean, "ops@example.com"))
+    && (!contains_sub(clean, "4111-1111-1111-1111"))
+    && contains_sub(clean, "[REDACTED]");
+  let a0 = "aaaaaaaaaaaaaaaa";
+  let a1 = str_concat(a0, a0);
+  let a2 = str_concat(a1, a1);
+  let a3 = str_concat(a2, a2);
+  let a4 = str_concat(a3, a3);
+  let a5 = str_concat(a4, a4);
+  let a6 = str_concat(a5, a5);
+  let a7 = str_concat(a6, a6);
+  let long_local = str_concat(a7, a7);
+  let email_dos_line = str_concat(long_local, "@localhost");
+  let email_clean = redact_sensitive_text(email_dos_line);
+  let linear_ok = str_len(email_dos_line) >= 4096 && str_eq(email_clean, email_dos_line);
+  big_ok && linear_ok
+}
+
+fn test_github_url_builder_and_combined_cap() -> bool with [pure] {
+  let u1 = build_github_issue_comments_url("https://api.github.com/repos/acme/app", 42);
+  let u2 = build_github_issue_comments_url("https://api.github.com/repos/acme/app/", 7);
+  let url_ok = str_eq(u1, "https://api.github.com/repos/acme/app/issues/42/comments") && str_eq(u2, "https://api.github.com/repos/acme/app/issues/7/comments");
+  let combined = combine_github_comment_bounded("Review summary", "0123456789abcdef0123456789abcdef", 25);
+  let cap_ok = str_len(combined) <= 25 && str_eq(combined, "Review summary\n\n---\n01234");
+  let tight = combine_github_comment_bounded("Review summary", "extra", 16);
+  let tight_ok = str_len(tight) <= 16 && str_eq(tight, "Review summary");
+  url_ok && cap_ok && tight_ok
 }
 
 fn prop_escape_json_no_raw_newlines(s: Str) -> bool with [pure] {

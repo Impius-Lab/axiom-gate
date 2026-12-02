@@ -19,8 +19,6 @@ export function LicensePanel({
   compact = false,
 }: LicensePanelProps) {
   const [token, setToken] = useState("");
-  const [showCustomPubkey, setShowCustomPubkey] = useState(false);
-  const [pubkey, setPubkey] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -33,10 +31,7 @@ export function LicensePanel({
     }
     setSubmitting(true);
     setError(null);
-    const res = await activateLicense(
-      cleaned,
-      showCustomPubkey ? pubkey : undefined,
-    );
+    const res = await activateLicense(cleaned);
     setSubmitting(false);
 
     if (!res.ok) {
@@ -136,33 +131,10 @@ export function LicensePanel({
           />
         </div>
 
-        <div style={{ marginBottom: "0.7rem" }}>
-          <label className="checkbox-row">
-            <input
-              type="checkbox"
-              checked={showCustomPubkey}
-              onChange={(e) => setShowCustomPubkey(e.target.checked)}
-            />
-            <span>Specify custom enterprise Ed25519 verifying key (optional)</span>
-          </label>
-        </div>
-
-        {showCustomPubkey && (
-          <div className="field-group" style={{ marginBottom: "0.7rem" }}>
-            <label className="field-label" htmlFor="license-pubkey-input">
-              Verifying Public Key (ed25519:&lt;hex&gt;)
-            </label>
-            <input
-              id="license-pubkey-input"
-              type="text"
-              className="input"
-              placeholder="ed25519:..."
-              value={pubkey}
-              onChange={(e) => setPubkey(e.target.value)}
-              disabled={submitting}
-            />
-          </div>
-        )}
+        <p className="muted-note" style={{ marginBottom: "0.7rem" }}>
+          Verified offline against the daemon&apos;s pinned Ed25519 authority key
+          (arbitrary public-key overrides are disabled).
+        </p>
 
         {error && (
           <div

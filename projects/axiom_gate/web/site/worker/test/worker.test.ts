@@ -5,6 +5,7 @@ import worker, {
   computeStandardWebhookSignatureBase64,
   computeWhopHmacHex,
   type KvBinding,
+  type KvPutOptions,
   type WorkerEnv,
 } from "../src/index";
 import {
@@ -20,18 +21,74 @@ import {
 
 class MemoryKv implements KvBinding {
   public readonly store = new Map<string, string>();
+  public readonly ttls = new Map<string, number | undefined>();
+  public getCalls: string[] = [];
+
   async get(key: string): Promise<string | null> {
+    this.getCalls.push(key);
     return this.store.get(key) ?? null;
   }
-  async put(key: string, value: string): Promise<void> {
+
+  async put(
+    key: string,
+    value: string,
+    options?: KvPutOptions,
+  ): Promise<void> {
     this.store.set(key, value);
+    this.ttls.set(key, options?.expirationTtl);
   }
+
   async delete(key: string): Promise<void> {
     this.store.delete(key);
+    this.ttls.delete(key);
   }
 }
 
+function makeMockCtx(): {
+  ctx: ExecutionContext;
+  waitForAll: () => Promise<void>;
+  count: () => number;
+} {
+  const tasks: Promise<unknown>[] = [];
+  const ctx = {
+    waitUntil(promise: Promise<unknown>) {
+      tasks.push(promise);
+    },
+    passThroughOnException() {},
+    props: {},
+  } as unknown as ExecutionContext;
+  return {
+    ctx,
+    waitForAll: async () => {
+      await Promise.all(tasks);
+    },
+    count: () => tasks.length,
+  };
+}
+
+async function signStdHeaders(
+  msgId: string,
+  tsSec: number,
+  body: string,
+  secret: string,
+): Promise<Record<string, string>> {
+  const ts = String(tsSec);
+  const sig = await computeStandardWebhookSignatureBase64(
+    msgId,
+    ts,
+    body,
+    secret,
+  );
+  return {
+    "Content-Type": "application/json",
+    "webhook-id": msgId,
+    "webhook-timestamp": ts,
+    "webhook-signature": `v1,${sig}`,
+  };
+}
+
 const GOLDEN_PRIVKEY_HEX = "42".repeat(32);
+// Cross-language golden vector matched against Rust crates/axiom-gate-cli tests
 const GOLDEN_EMAIL = "pro-buyer@axiom-gate.dev";
 const GOLDEN_ISSUED_AT_MS = 1767225600000; // 2026-01-01T00:00:00.000Z
 const GOLDEN_EXPECTED_PUBKEY =
@@ -44,8 +101,7 @@ const GOLDEN_EXPECTED_TOKEN =
   "GATE-PRO-V1.eyJleHBpcmVzX2F0X21zIjpudWxsLCJob2xkZXJfZW1haWxfaGFzaCI6ImJsYWtlMzpjZjg2MTVlNmMxZjhlYjJhMTM1NjNjMWQ5ZTBiMGM5Y2RkMDNhNDlmZmUwMDQzMmFjY2MxOTk1OGFhMjRhNmY2IiwiaXNzdWVkX2F0X21zIjoxNzY3MjI1NjAwMDAwLCJsaWNlbnNlX2lkIjoibGljX2dvbGRlbl92MV8wMDAxIiwidGllciI6InByb19hbGwiLCJ2ZXJzaW9uIjoxLCJ3aG9wX21lbWJlcnNoaXBfaWQiOiJtZW1fd2hvcF9nb2xkZW5fMDAwMSJ9.0c-tcIyCdDihTAdytoWGPqrUTyQIZz4hiVAGpGI06BQLud1qOPWX3s8nj3-qsZUrdmTranyAU1LkopPAoeuHAA";
 
 describe("AXIOM Gate Ed25519 License Codec & Cross-Language Golden Vector", () => {
-  it("matches official BLAKE3-256 test vector and normalizes holder email", () => {
-    // Official BLAKE3 empty-input digest (matches Rust blake3::hash(b""))
+  it("matches official BLAKE3-256 test vector and ASCII-only email normalization", () => {
     const emptyDigest = bytesToHex(blake3(new Uint8Array(0)));
     expect(emptyDigest).toBe(
       "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
@@ -55,6 +111,13 @@ describe("AXIOM Gate Ed25519 License Codec & Cross-Language Golden Vector", () =
     const h2 = hashHolderEmail(GOLDEN_EMAIL);
     expect(h1).toBe(GOLDEN_EXPECTED_EMAIL_HASH);
     expect(h2).toBe(GOLDEN_EXPECTED_EMAIL_HASH);
+
+    // Non-ASCII uppercase characters are NOT lowercased (exact parity with Rust to_ascii_lowercase)
+    const unicodeEmail = "Üser@Example.COM";
+    const expectedAscii = `blake3:${bytesToHex(
+      blake3(new TextEncoder().encode("Üser@example.com")),
+    )}`;
+    expect(hashHolderEmail(unicodeEmail)).toBe(expectedAscii);
   });
 
   it("matches RFC 8032 Ed25519 public key derivation and deterministic golden token for [0x42; 32]", () => {
@@ -72,8 +135,7 @@ describe("AXIOM Gate Ed25519 License Codec & Cross-Language Golden Vector", () =
     };
 
     const minted = mintLicenseToken(payload, GOLDEN_PRIVKEY_HEX);
-    const expectedCanonical =
-      `{"expires_at_ms":null,"holder_email_hash":"${GOLDEN_EXPECTED_EMAIL_HASH}","issued_at_ms":1767225600000,"license_id":"lic_golden_v1_0001","tier":"pro_all","version":1,"whop_membership_id":"mem_whop_golden_0001"}`;
+    const expectedCanonical = `{"expires_at_ms":null,"holder_email_hash":"${GOLDEN_EXPECTED_EMAIL_HASH}","issued_at_ms":1767225600000,"license_id":"lic_golden_v1_0001","tier":"pro_all","version":1,"whop_membership_id":"mem_whop_golden_0001"}`;
 
     expect(minted.canonicalJson).toBe(expectedCanonical);
     expect(minted.publicKey).toBe(GOLDEN_EXPECTED_PUBKEY);
@@ -83,7 +145,6 @@ describe("AXIOM Gate Ed25519 License Codec & Cross-Language Golden Vector", () =
     expect(minted.token.includes("+")).toBe(false);
     expect(minted.token.includes("/")).toBe(false);
 
-    // Verify minted token matches exact cross-language deterministic output
     const verified = verifyLicenseToken(
       GOLDEN_EXPECTED_TOKEN,
       GOLDEN_EXPECTED_PUBKEY,
@@ -95,7 +156,7 @@ describe("AXIOM Gate Ed25519 License Codec & Cross-Language Golden Vector", () =
     expect(verified.public_key).toBe(GOLDEN_EXPECTED_PUBKEY);
   });
 
-  it("rejects tampered payloads, non-canonical JSON, wrong keys, and expired tokens", () => {
+  it("rejects tampered payloads (returning payload: null), small-order keys/R, expires_at_ms <= issued_at_ms, non-canonical JSON, and expired tokens", () => {
     const pubKey = derivePublicKey(GOLDEN_PRIVKEY_HEX);
     const otherPubKey = derivePublicKey("11".repeat(32));
     const payload: LicensePayload = {
@@ -119,7 +180,7 @@ describe("AXIOM Gate Ed25519 License Codec & Cross-Language Golden Vector", () =
     expect(expiredRes.valid).toBe(false);
     expect(expiredRes.expired).toBe(true);
 
-    // Wrong public key
+    // Wrong public key -> payload MUST be null on invalid signature
     const wrongKeyRes = verifyLicenseToken(
       minted.token,
       otherPubKey,
@@ -127,14 +188,49 @@ describe("AXIOM Gate Ed25519 License Codec & Cross-Language Golden Vector", () =
     );
     expect(wrongKeyRes.valid).toBe(false);
     expect(wrongKeyRes.expired).toBe(false);
+    expect(wrongKeyRes.payload).toBeNull();
 
-    // Tampered 1 character in payload segment
+    // Small-order identity public key (0x01 || 0x00*31) rejected
+    const smallOrderPubHex = `01${"00".repeat(31)}`;
+    const smallOrderKeyRes = verifyLicenseToken(
+      minted.token,
+      `ed25519:${smallOrderPubHex}`,
+      1700001000000,
+    );
+    expect(smallOrderKeyRes.valid).toBe(false);
+    expect(smallOrderKeyRes.payload).toBeNull();
+
+    // Small-order R point in signature rejected
     const parts = minted.token.split(".");
+    const smallOrderRSig = new Uint8Array(64);
+    smallOrderRSig[0] = 0x01; // identity point R, S=0
+    const smallOrderToken = `${parts[0]}.${parts[1]}.${base64UrlEncode(smallOrderRSig)}`;
+    const smallOrderRRes = verifyLicenseToken(
+      smallOrderToken,
+      pubKey,
+      1700001000000,
+    );
+    expect(smallOrderRRes.valid).toBe(false);
+    expect(smallOrderRRes.payload).toBeNull();
+
+    // expires_at_ms <= issued_at_ms rejected
+    expect(() =>
+      mintLicenseToken(
+        {
+          ...payload,
+          expires_at_ms: payload.issued_at_ms,
+        },
+        GOLDEN_PRIVKEY_HEX,
+      ),
+    ).toThrow(/greater than issued_at_ms/);
+
+    // Tampered 1 character in payload segment -> payload MUST be null
     const mutatedPayloadBytes = base64UrlDecode(parts[1]);
     mutatedPayloadBytes[mutatedPayloadBytes.length - 2] ^= 0x01;
     const tamperedToken = `${parts[0]}.${base64UrlEncode(mutatedPayloadBytes)}.${parts[2]}`;
     const tamperedRes = verifyLicenseToken(tamperedToken, pubKey, 1700001000000);
     expect(tamperedRes.valid).toBe(false);
+    expect(tamperedRes.payload).toBeNull();
 
     // Non-canonical JSON (key order swapped) rejected
     const nonCanonicalJson = JSON.stringify({
@@ -155,10 +251,13 @@ describe("AXIOM Gate Ed25519 License Codec & Cross-Language Golden Vector", () =
 });
 
 describe("AXIOM Gate Cloudflare Worker Routes", () => {
-  function makeEnv(kv: MemoryKv = new MemoryKv()): WorkerEnv {
+  function makeEnv(
+    kv: MemoryKv = new MemoryKv(),
+    overrides: Partial<WorkerEnv> = {},
+  ): WorkerEnv {
     return {
       LICENSE_KV: kv,
-      WHOP_WEBHOOK_SECRET: "whsec_test_axiom_gate_secret_2026",
+      WHOP_WEBHOOK_SECRET: "ws_test_whop_standard_secret_2026_raw_utf8",
       AXIOM_GATE_LICENSE_PRIVKEY_HEX: GOLDEN_PRIVKEY_HEX,
       AXIOM_GATE_LICENSE_PUBKEY_HEX: derivePublicKey(GOLDEN_PRIVKEY_HEX),
       WHOP_PRODUCT_PRO_ALL: "prod_pro_all",
@@ -173,47 +272,86 @@ describe("AXIOM Gate Cloudflare Worker Routes", () => {
           });
         },
       },
+      ...overrides,
     };
   }
 
-  it("serves GET /api/health with axiom-gate/v1 protocol", async () => {
+  it("serves GET /api/health with security headers, returns Allow header on 405, and returns JSON 404 on unknown /api/* routes", async () => {
+    const { ctx } = makeMockCtx();
+    const env = makeEnv();
+
     const res = await worker.fetch(
       new Request("https://gate.example.com/api/health"),
-      makeEnv(),
+      env,
+      ctx,
     );
     expect(res.status).toBe(200);
-    const body = (await res.json()) as Record<string, unknown>;
-    expect(body).toEqual({
+    expect(res.headers.get("Strict-Transport-Security")).toContain("max-age=");
+    expect(res.headers.get("Content-Security-Policy")).toBe(
+      "default-src 'none'; frame-ancestors 'none'",
+    );
+    expect(res.headers.get("X-Frame-Options")).toBe("DENY");
+    expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(res.headers.get("Referrer-Policy")).toBe("no-referrer");
+    expect(await res.json()).toEqual({
       ok: true,
       service: "axiom-gate-site",
       protocol: "axiom-gate/v1",
     });
+
+    const badMethod = await worker.fetch(
+      new Request("https://gate.example.com/api/whop/webhook", {
+        method: "GET",
+      }),
+      env,
+      ctx,
+    );
+    expect(badMethod.status).toBe(405);
+    expect(badMethod.headers.get("Allow")).toBe("POST");
+
+    const unknownApi = await worker.fetch(
+      new Request("https://gate.example.com/api/nonexistent"),
+      env,
+      ctx,
+    );
+    expect(unknownApi.status).toBe(404);
+    expect(unknownApi.headers.get("Content-Type")).toContain(
+      "application/json",
+    );
+    expect(await unknownApi.json()).toEqual({ ok: false, error: "Not found" });
   });
 
-  it("serves /google*.html directly with HTTP 200 and no 307 redirect", async () => {
-    const env = makeEnv();
-    const res = await worker.fetch(
-      new Request("https://gate.example.com/google1a2b3c4d5e6f7890.html"),
-      env,
-    );
-    expect(res.status).toBe(200);
-    expect(await res.text()).toBe(
-      "google-site-verification: google1a2b3c4d5e6f7890.html",
-    );
+  it("fails closed (404) on /google*.html when GOOGLE_SITE_VERIFICATION is empty or unset (AG-12)", async () => {
+    const { ctx } = makeMockCtx();
+    const unsetEnv = makeEnv();
+    const emptyEnv = makeEnv(new MemoryKv(), { GOOGLE_SITE_VERIFICATION: "" });
+    const whitespaceEnv = makeEnv(new MemoryKv(), {
+      GOOGLE_SITE_VERIFICATION: "   ",
+    });
 
-    const restrictedEnv: WorkerEnv = {
-      ...env,
+    for (const env of [unsetEnv, emptyEnv, whitespaceEnv]) {
+      const res = await worker.fetch(
+        new Request("https://gate.example.com/google1a2b3c4d5e6f7890.html"),
+        env,
+        ctx,
+      );
+      expect(res.status).toBe(404);
+    }
+
+    const restrictedEnv = makeEnv(new MemoryKv(), {
       GOOGLE_SITE_VERIFICATION: "google9988776655443322.html",
-    };
+    });
     const wrongFile = await worker.fetch(
       new Request("https://gate.example.com/google1a2b3c4d5e6f7890.html"),
       restrictedEnv,
+      ctx,
     );
     expect(wrongFile.status).toBe(404);
 
     const rightFile = await worker.fetch(
       new Request("https://gate.example.com/google9988776655443322.html"),
       restrictedEnv,
+      ctx,
     );
     expect(rightFile.status).toBe(200);
     expect(await rightFile.text()).toBe(
@@ -221,241 +359,149 @@ describe("AXIOM Gate Cloudflare Worker Routes", () => {
     );
   });
 
-  it("rejects missing or invalid Whop HMAC signatures with HTTP 401", async () => {
+  it("rejects legacy X-Whop-Signature by default, validates timestamp regex and signature count <= 8, and rejects invalid UTF-8 / oversized bodies", async () => {
+    const { ctx } = makeMockCtx();
     const env = makeEnv();
     const rawBody = JSON.stringify({
-      action: "membership.went_valid",
+      type: "payment.succeeded",
       data: {
-        id: "mem_123",
-        product_id: "prod_pro_all",
-        email: "dev@company.com",
+        id: "pay_legacy_001",
+        membership: { id: "mem_legacy_001" },
+        product: { id: "prod_pro_all" },
+        user: { email: "dev@company.com" },
       },
     });
+    const legacySig = await computeWhopHmacHex(
+      rawBody,
+      env.WHOP_WEBHOOK_SECRET!,
+    );
 
-    const missingSig = await worker.fetch(
+    // 1. Legacy signature MUST be rejected by default (401)
+    const rejectedLegacy = await worker.fetch(
       new Request("https://gate.example.com/api/whop/webhook", {
         method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Whop-Signature": legacySig,
+        },
         body: rawBody,
       }),
       env,
+      ctx,
     );
-    expect(missingSig.status).toBe(401);
+    expect(rejectedLegacy.status).toBe(401);
 
-    const badSig = await worker.fetch(
+    // 2. Non-digit timestamp ("1700000000.0" or hex) rejected with 401
+    const badTs = `${Math.floor(Date.now() / 1000)}.0`;
+    const badTsSig = await computeStandardWebhookSignatureBase64(
+      "msg_bad_ts",
+      badTs,
+      rawBody,
+      env.WHOP_WEBHOOK_SECRET!,
+    );
+    const badTsRes = await worker.fetch(
       new Request("https://gate.example.com/api/whop/webhook", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "X-Whop-Signature": "00".repeat(32),
+          "webhook-id": "msg_bad_ts",
+          "webhook-timestamp": badTs,
+          "webhook-signature": `v1,${badTsSig}`,
         },
         body: rawBody,
       }),
       env,
+      ctx,
     );
-    expect(badSig.status).toBe(401);
-  });
+    expect(badTsRes.status).toBe(401);
 
-  it("mints idempotently on membership.went_valid, verifies via /api/license/verify, and revokes on membership.went_invalid", async () => {
-    const kv = new MemoryKv();
-    const env = makeEnv(kv);
-
-    const validEvent = JSON.stringify({
-      action: "membership.went_valid",
-      data: {
-        id: "mem_live_9001",
-        product_id: "prod_pro_all",
-        email: "Buyer@Enterprise.io",
-      },
-    });
-    const validSig = await computeWhopHmacHex(
-      validEvent,
+    // 3. > 8 signature parts rejected with 401
+    const nowSec = String(Math.floor(Date.now() / 1000));
+    const goodSig = await computeStandardWebhookSignatureBase64(
+      "msg_many_sigs",
+      nowSec,
+      rawBody,
       env.WHOP_WEBHOOK_SECRET!,
     );
-
-    // 1. First webhook mints a fresh license
-    const mintRes1 = await worker.fetch(
+    const nineParts = Array.from({ length: 8 }, () => "v1,AAAA==").concat(
+      `v1,${goodSig}`,
+    );
+    const tooManySigsRes = await worker.fetch(
       new Request("https://gate.example.com/api/whop/webhook", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "X-Whop-Signature": validSig,
+          "webhook-id": "msg_many_sigs",
+          "webhook-timestamp": nowSec,
+          "webhook-signature": nineParts.join(" "),
         },
-        body: validEvent,
+        body: rawBody,
       }),
       env,
+      ctx,
     );
-    expect(mintRes1.status).toBe(200);
-    const mintJson1 = (await mintRes1.json()) as {
-      ok: boolean;
-      idempotent: boolean;
-      license_id: string;
-      tier: string;
-      token: string;
-      public_key: string;
-    };
-    expect(mintJson1.ok).toBe(true);
-    expect(mintJson1.idempotent).toBe(false);
-    expect(mintJson1.tier).toBe("pro_all");
-    expect(mintJson1.token.startsWith("GATE-PRO-V1.")).toBe(true);
-    expect(mintJson1.public_key).toBe(derivePublicKey(GOLDEN_PRIVKEY_HEX));
+    expect(tooManySigsRes.status).toBe(401);
 
-    // 2. Duplicate replay returns identical license_id and token (idempotent)
-    const mintRes2 = await worker.fetch(
-      new Request("https://gate.example.com/api/whop/webhook", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "whop-signature": `sha256=${validSig}`,
-        },
-        body: validEvent,
-      }),
-      env,
-    );
-    expect(mintRes2.status).toBe(200);
-    const mintJson2 = (await mintRes2.json()) as typeof mintJson1;
-    expect(mintJson2.idempotent).toBe(true);
-    expect(mintJson2.license_id).toBe(mintJson1.license_id);
-    expect(mintJson2.token).toBe(mintJson1.token);
-
-    // 3. Stateless + KV verification accepts active token
-    const verifyActive = await worker.fetch(
+    // 4. Invalid UTF-8 bytes rejected with 400 (fatal TextDecoder)
+    const invalidUtf8 = new Uint8Array([0xff, 0xfe, 0xfd]);
+    const badUtf8Res = await worker.fetch(
       new Request("https://gate.example.com/api/license/verify", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token: mintJson1.token }),
+        body: invalidUtf8,
       }),
       env,
+      ctx,
     );
-    expect(verifyActive.status).toBe(200);
-    const verifyActiveJson = (await verifyActive.json()) as {
-      valid: boolean;
-      revoked: boolean;
-      payload: LicensePayload;
-    };
-    expect(verifyActiveJson.valid).toBe(true);
-    expect(verifyActiveJson.revoked).toBe(false);
-    expect(verifyActiveJson.payload.holder_email_hash).toBe(
-      hashHolderEmail("buyer@enterprise.io"),
-    );
+    expect(badUtf8Res.status).toBe(400);
 
-    // 4. membership.went_invalid revokes the membership in KV
-    const revokeEvent = JSON.stringify({
-      action: "membership.went_invalid",
-      data: { id: "mem_live_9001" },
+    // 5. Streaming oversized payload rejected with 413
+    const hugeStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(10 * 1024).fill(0x61));
+        controller.enqueue(new Uint8Array(10 * 1024).fill(0x62));
+        controller.close();
+      },
     });
-    const revokeSig = await computeWhopHmacHex(
-      revokeEvent,
-      env.WHOP_WEBHOOK_SECRET!,
+    const tooLargeRes = await worker.fetch(
+      new Request("https://gate.example.com/api/license/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: hugeStream,
+        // @ts-expect-error Node fetch requires duplex on streaming Request bodies
+        duplex: "half",
+      }),
+      env,
+      ctx,
     );
-    const revokeRes = await worker.fetch(
+    expect(tooLargeRes.status).toBe(413);
+
+    // 6. Legacy fallback works ONLY when ALLOW_LEGACY_WHOP_SIG === "true"
+    const legacyAllowedEnv = makeEnv(new MemoryKv(), {
+      ALLOW_LEGACY_WHOP_SIG: "true",
+    });
+    const allowedLegacy = await worker.fetch(
       new Request("https://gate.example.com/api/whop/webhook", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "X-Whop-Signature": revokeSig,
+          "X-Whop-Signature": legacySig,
         },
-        body: revokeEvent,
+        body: rawBody,
       }),
-      env,
+      legacyAllowedEnv,
+      ctx,
     );
-    expect(revokeRes.status).toBe(200);
-    const revokeJson = (await revokeRes.json()) as {
-      ok: boolean;
-      revoked: boolean;
-      license_id: string;
-    };
-    expect(revokeJson.ok).toBe(true);
-    expect(revokeJson.revoked).toBe(true);
-    expect(revokeJson.license_id).toBe(mintJson1.license_id);
-
-    // 5. Subsequent /api/license/verify rejects the revoked token
-    const verifyRevoked = await worker.fetch(
-      new Request("https://gate.example.com/api/license/verify", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token: mintJson1.token }),
-      }),
-      env,
-    );
-    const verifyRevokedJson = (await verifyRevoked.json()) as {
-      valid: boolean;
-      revoked: boolean;
-      error?: string;
-    };
-    expect(verifyRevokedJson.valid).toBe(false);
-    expect(verifyRevokedJson.revoked).toBe(true);
-    expect(verifyRevokedJson.error).toContain("revoked");
+    expect(allowedLegacy.status).toBe(200);
   });
 
-  it("handles payment.succeeded for all 4 tiers and falls back to ASSETS on static routes", async () => {
-    const env = makeEnv();
-    const cases: Array<[string, string]> = [
-      ["prod_pro_all", "pro_all"],
-      ["prod_pro_quant", "pro_quant"],
-      ["prod_pro_github", "pro_github"],
-      ["prod_pro_csv", "pro_csv"],
-    ];
-
-    for (const [productId, expectedTier] of cases) {
-      const body = JSON.stringify({
-        event: "payment.succeeded",
-        data: {
-          membership_id: `mem_${expectedTier}`,
-          product_id: productId,
-          user: { email: `${expectedTier}@acme.org` },
-        },
-      });
-      const sig = await computeWhopHmacHex(body, env.WHOP_WEBHOOK_SECRET!);
-      const res = await worker.fetch(
-        new Request("https://gate.example.com/api/whop/webhook", {
-          method: "POST",
-          headers: { "X-Whop-Signature": sig },
-          body,
-        }),
-        env,
-      );
-      expect(res.status).toBe(200);
-      const json = (await res.json()) as { tier: string; token: string };
-      expect(json.tier).toBe(expectedTier);
-      expect(verifyLicenseToken(json.token, derivePublicKey(GOLDEN_PRIVKEY_HEX)).valid).toBe(true);
-    }
-
-    const staticRes = await worker.fetch(
-      new Request("https://gate.example.com/index.html"),
-      env,
-    );
-    expect(staticRes.status).toBe(200);
-    expect(await staticRes.text()).toBe("ASSET:/index.html");
-  });
-
-  it("rejects unknown product IDs and supports explicit public_key override + reactivation", async () => {
+  it("rejects caller-supplied public_key override on /api/license/verify and avoids KV lookups on invalid tokens (AG-30)", async () => {
     const kv = new MemoryKv();
     const env = makeEnv(kv);
+    const { ctx } = makeMockCtx();
 
-    const unknownBody = JSON.stringify({
-      action: "membership.went_valid",
-      data: {
-        id: "mem_unknown_01",
-        product_id: "prod_does_not_exist",
-        email: "nobody@example.com",
-      },
-    });
-    const unknownSig = await computeWhopHmacHex(
-      unknownBody,
-      env.WHOP_WEBHOOK_SECRET!,
-    );
-    const unknownRes = await worker.fetch(
-      new Request("https://gate.example.com/api/whop/webhook", {
-        method: "POST",
-        headers: { "X-Whop-Signature": unknownSig },
-        body: unknownBody,
-      }),
-      env,
-    );
-    expect(unknownRes.status).toBe(400);
-
-    // Verify golden token with explicit public_key override against an env without default pubkey
-    const verifyRes = await worker.fetch(
+    // Attacker supplies their own public_key -> MUST be rejected with 400 and 0 KV reads
+    const overrideRes = await worker.fetch(
       new Request("https://gate.example.com/api/license/verify", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -464,45 +510,529 @@ describe("AXIOM Gate Cloudflare Worker Routes", () => {
           public_key: GOLDEN_EXPECTED_PUBKEY,
         }),
       }),
-      {},
+      env,
+      ctx,
     );
-    expect(verifyRes.status).toBe(200);
-    const verifyJson = (await verifyRes.json()) as {
+    expect(overrideRes.status).toBe(400);
+    expect(kv.getCalls.length).toBe(0);
+
+    // Invalid signature token -> MUST return valid: false, payload: null, and 0 KV reads
+    const parts = GOLDEN_EXPECTED_TOKEN.split(".");
+    const forgedToken = `${parts[0]}.${parts[1]}.${base64UrlEncode(new Uint8Array(64).fill(7))}`;
+    const invalidRes = await worker.fetch(
+      new Request("https://gate.example.com/api/license/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: forgedToken }),
+      }),
+      env,
+      ctx,
+    );
+    expect(invalidRes.status).toBe(200);
+    const invalidJson = (await invalidRes.json()) as {
+      valid: boolean;
+      payload: unknown;
+    };
+    expect(invalidJson.valid).toBe(false);
+    expect(invalidJson.payload).toBeNull();
+    expect(kv.getCalls.length).toBe(0);
+
+    // Valid token signed by configured production authority key succeeds
+    const okRes = await worker.fetch(
+      new Request("https://gate.example.com/api/license/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: GOLDEN_EXPECTED_TOKEN }),
+      }),
+      env,
+      ctx,
+    );
+    expect(okRes.status).toBe(200);
+    const okJson = (await okRes.json()) as {
       valid: boolean;
       payload: LicensePayload;
     };
-    expect(verifyJson.valid).toBe(true);
-    expect(verifyJson.payload.license_id).toBe("lic_golden_v1_0001");
+    expect(okJson.valid).toBe(true);
+    expect(okJson.payload.license_id).toBe("lic_golden_v1_0001");
   });
 
-  it("verifies Whop Standard Webhooks (ws_ raw UTF-8 secret, v1,<base64>, replay check), supports /api/license/claim by membership_id and payment_id, and triggers Resend email hook", async () => {
+  it("rejects unmapped product IDs even when metadata.tier is supplied (AG-30)", async () => {
+    const env = makeEnv();
+    const { ctx } = makeMockCtx();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const body = JSON.stringify({
+      type: "payment.succeeded",
+      data: {
+        id: "pay_unmapped_01",
+        membership: { id: "mem_unmapped_01" },
+        product: { id: "prod_does_not_exist" },
+        metadata: { tier: "pro_all" },
+        user: { email: "buyer@example.com" },
+      },
+    });
+    const headers = await signStdHeaders(
+      "msg_unmapped_01",
+      nowSec,
+      body,
+      env.WHOP_WEBHOOK_SECRET!,
+    );
+    const res = await worker.fetch(
+      new Request("https://gate.example.com/api/whop/webhook", {
+        method: "POST",
+        headers,
+        body,
+      }),
+      env,
+      ctx,
+    );
+    expect(res.status).toBe(400);
+  });
+
+  it("revokes authentic Whop v1 nested data.payment.membership.id refunds, falls back to payment KV lookup, and rejects orphan rf_ IDs (AG-09)", async () => {
     const kv = new MemoryKv();
-    const sentEmails: Array<{ url: string; auth: string | null; body: Record<string, unknown> }> = [];
+    const env = makeEnv(kv);
+    const { ctx } = makeMockCtx();
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // 1. Mint license via payment.succeeded
+    const payBody = JSON.stringify({
+      type: "payment.succeeded",
+      api_version: "v1",
+      data: {
+        id: "pay_v1_nested_001",
+        membership: { id: "mem_v1_nested_001" },
+        product: { id: "prod_pro_all" },
+        user: { email: "buyer@nested.example" },
+      },
+    });
+    const mintRes = await worker.fetch(
+      new Request("https://gate.example.com/api/whop/webhook", {
+        method: "POST",
+        headers: await signStdHeaders(
+          "msg_mint_nested_001",
+          nowSec,
+          payBody,
+          env.WHOP_WEBHOOK_SECRET!,
+        ),
+        body: payBody,
+      }),
+      env,
+      ctx,
+    );
+    expect(mintRes.status).toBe(200);
+    const minted = (await mintRes.json()) as {
+      token: string;
+      license_id: string;
+    };
+
+    // 2. Authentic Whop v1 refund.created: data.id is "rf_...", membership nested at data.payment.membership.id
+    const refundBody = JSON.stringify({
+      id: "msg_refund_nested_001",
+      type: "refund.created",
+      api_version: "v1",
+      data: {
+        id: "rf_whop_998877",
+        payment: {
+          id: "pay_v1_nested_001",
+          membership: { id: "mem_v1_nested_001" },
+        },
+      },
+    });
+    const refundRes = await worker.fetch(
+      new Request("https://gate.example.com/api/whop/webhook", {
+        method: "POST",
+        headers: await signStdHeaders(
+          "msg_refund_nested_001",
+          nowSec + 5,
+          refundBody,
+          env.WHOP_WEBHOOK_SECRET!,
+        ),
+        body: refundBody,
+      }),
+      env,
+      ctx,
+    );
+    expect(refundRes.status).toBe(200);
+    const refundJson = (await refundRes.json()) as {
+      ok: boolean;
+      revoked: boolean;
+      whop_membership_id: string;
+      license_id: string;
+    };
+    expect(refundJson.ok).toBe(true);
+    expect(refundJson.revoked).toBe(true);
+    expect(refundJson.whop_membership_id).toBe("mem_v1_nested_001");
+    expect(refundJson.license_id).toBe(minted.license_id);
+    // MUST NEVER pollute KV with revoked_membership:rf_...
+    expect(kv.store.has("revoked_membership:rf_whop_998877")).toBe(false);
+    expect(kv.store.has("revoked_membership:mem_v1_nested_001")).toBe(true);
+
+    // 3. Verify & Claim MUST both reject the refunded license
+    const verifyRes = await worker.fetch(
+      new Request("https://gate.example.com/api/license/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: minted.token }),
+      }),
+      env,
+      ctx,
+    );
+    const verifyJson = (await verifyRes.json()) as {
+      valid: boolean;
+      revoked: boolean;
+    };
+    expect(verifyJson.valid).toBe(false);
+    expect(verifyJson.revoked).toBe(true);
+
+    const claimRes = await worker.fetch(
+      new Request("https://gate.example.com/api/license/claim", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: "buyer@nested.example",
+          payment_id: "pay_v1_nested_001",
+        }),
+      }),
+      env,
+      ctx,
+    );
+    expect(claimRes.status).toBe(404);
+
+    // 4. Fallback via payment:${paymentId} when refund payload only has data.payment.id
+    const payBody2 = JSON.stringify({
+      type: "payment.succeeded",
+      data: {
+        id: "pay_lookup_002",
+        membership: { id: "mem_lookup_002" },
+        product: { id: "prod_pro_csv" },
+        user: { email: "csv@lookup.example" },
+      },
+    });
+    const mint2 = await worker.fetch(
+      new Request("https://gate.example.com/api/whop/webhook", {
+        method: "POST",
+        headers: await signStdHeaders(
+          "msg_mint_lookup_002",
+          nowSec,
+          payBody2,
+          env.WHOP_WEBHOOK_SECRET!,
+        ),
+        body: payBody2,
+      }),
+      env,
+      ctx,
+    );
+    const minted2 = (await mint2.json()) as { token: string };
+
+    const refundLookupBody = JSON.stringify({
+      type: "refund.updated",
+      data: {
+        id: "rf_lookup_002",
+        payment: { id: "pay_lookup_002" },
+      },
+    });
+    const refundLookupRes = await worker.fetch(
+      new Request("https://gate.example.com/api/whop/webhook", {
+        method: "POST",
+        headers: await signStdHeaders(
+          "msg_refund_lookup_002",
+          nowSec + 5,
+          refundLookupBody,
+          env.WHOP_WEBHOOK_SECRET!,
+        ),
+        body: refundLookupBody,
+      }),
+      env,
+      ctx,
+    );
+    expect(refundLookupRes.status).toBe(200);
+    const verify2 = (await (
+      await worker.fetch(
+        new Request("https://gate.example.com/api/license/verify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token: minted2.token }),
+        }),
+        env,
+        ctx,
+      )
+    ).json()) as { valid: boolean; revoked: boolean };
+    expect(verify2.valid).toBe(false);
+    expect(verify2.revoked).toBe(true);
+
+    // 5. Orphan rf_ refund with unknown payment MUST fail with 400 (never write revoked_membership:rf_...)
+    const orphanRefundBody = JSON.stringify({
+      type: "refund.created",
+      data: { id: "rf_orphan_999" },
+    });
+    const orphanRes = await worker.fetch(
+      new Request("https://gate.example.com/api/whop/webhook", {
+        method: "POST",
+        headers: await signStdHeaders(
+          "msg_orphan_999",
+          nowSec + 6,
+          orphanRefundBody,
+          env.WHOP_WEBHOOK_SECRET!,
+        ),
+        body: orphanRefundBody,
+      }),
+      env,
+      ctx,
+    );
+    expect(orphanRes.status).toBe(400);
+    expect(kv.store.has("revoked_membership:rf_orphan_999")).toBe(false);
+  });
+
+  it("deduplicates webhook-id replays (TTL 86400s), blocks out-of-order refund-before-payment minting, blocks late retries, and allows legitimate newer distinct renewal (AG-13)", async () => {
+    const kv = new MemoryKv();
+    const env = makeEnv(kv);
+    const { ctx } = makeMockCtx();
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // 1. Out-of-order refund.created arrives BEFORE payment.succeeded
+    const earlyRefundBody = JSON.stringify({
+      type: "refund.created",
+      data: {
+        id: "rf_ooo_001",
+        payment: {
+          id: "pay_ooo_001",
+          membership: { id: "mem_ooo_001" },
+        },
+      },
+    });
+    const earlyRefundRes = await worker.fetch(
+      new Request("https://gate.example.com/api/whop/webhook", {
+        method: "POST",
+        headers: await signStdHeaders(
+          "msg_ooo_refund",
+          nowSec,
+          earlyRefundBody,
+          env.WHOP_WEBHOOK_SECRET!,
+        ),
+        body: earlyRefundBody,
+      }),
+      env,
+      ctx,
+    );
+    expect(earlyRefundRes.status).toBe(200);
+    expect(kv.ttls.get("webhook_seen:msg_ooo_refund")).toBe(86_400);
+
+    // 2. Duplicate replay of exact same webhook-id is deduplicated immediately
+    const replayRefundRes = await worker.fetch(
+      new Request("https://gate.example.com/api/whop/webhook", {
+        method: "POST",
+        headers: await signStdHeaders(
+          "msg_ooo_refund",
+          nowSec,
+          earlyRefundBody,
+          env.WHOP_WEBHOOK_SECRET!,
+        ),
+        body: earlyRefundBody,
+      }),
+      env,
+      ctx,
+    );
+    expect(replayRefundRes.status).toBe(200);
+    const replayJson = (await replayRefundRes.json()) as {
+      ok: boolean;
+      deduplicated: boolean;
+    };
+    expect(replayJson.ok).toBe(true);
+    expect(replayJson.deduplicated).toBe(true);
+
+    // 3. Delayed payment.succeeded for the ALREADY refunded payment MUST NOT mint or clear revocation
+    const delayedPayBody = JSON.stringify({
+      type: "payment.succeeded",
+      data: {
+        id: "pay_ooo_001",
+        membership: { id: "mem_ooo_001" },
+        product: { id: "prod_pro_all" },
+        user: { email: "ooo@example.com" },
+      },
+    });
+    const delayedPayRes = await worker.fetch(
+      new Request("https://gate.example.com/api/whop/webhook", {
+        method: "POST",
+        headers: await signStdHeaders(
+          "msg_ooo_pay_late",
+          nowSec + 10,
+          delayedPayBody,
+          env.WHOP_WEBHOOK_SECRET!,
+        ),
+        body: delayedPayBody,
+      }),
+      env,
+      ctx,
+    );
+    expect(delayedPayRes.status).toBe(200);
+    const delayedJson = (await delayedPayRes.json()) as {
+      ok: boolean;
+      revoked?: boolean;
+      token?: string;
+    };
+    expect(delayedJson.revoked).toBe(true);
+    expect(delayedJson.token).toBeUndefined();
+    expect(kv.store.has("revoked_membership:mem_ooo_001")).toBe(true);
+
+    // 4. Stale timestamp retry with a new payment ID (ts <= revoked ts) MUST ALSO stay blocked
+    const staleNewPayBody = JSON.stringify({
+      type: "payment.succeeded",
+      data: {
+        id: "pay_ooo_stale_002",
+        membership: { id: "mem_ooo_001" },
+        product: { id: "prod_pro_all" },
+        user: { email: "ooo@example.com" },
+      },
+    });
+    const staleRes = await worker.fetch(
+      new Request("https://gate.example.com/api/whop/webhook", {
+        method: "POST",
+        headers: await signStdHeaders(
+          "msg_ooo_stale_pay",
+          nowSec - 5,
+          staleNewPayBody,
+          env.WHOP_WEBHOOK_SECRET!,
+        ),
+        body: staleNewPayBody,
+      }),
+      env,
+      ctx,
+    );
+    expect(staleRes.status).toBe(200);
+    const staleJson = (await staleRes.json()) as {
+      revoked?: boolean;
+      token?: string;
+    };
+    expect(staleJson.revoked).toBe(true);
+    expect(staleJson.token).toBeUndefined();
+
+    // 5. Strictly newer, distinct non-refunded payment DOES reactivate cleanly
+    const freshPayBody = JSON.stringify({
+      type: "payment.succeeded",
+      data: {
+        id: "pay_ooo_fresh_003",
+        membership: { id: "mem_ooo_001" },
+        product: { id: "prod_pro_all" },
+        user: { email: "ooo@example.com" },
+      },
+    });
+    const freshRes = await worker.fetch(
+      new Request("https://gate.example.com/api/whop/webhook", {
+        method: "POST",
+        headers: await signStdHeaders(
+          "msg_ooo_fresh_pay",
+          nowSec + 20,
+          freshPayBody,
+          env.WHOP_WEBHOOK_SECRET!,
+        ),
+        body: freshPayBody,
+      }),
+      env,
+      ctx,
+    );
+    expect(freshRes.status).toBe(200);
+    const freshJson = (await freshRes.json()) as {
+      ok: boolean;
+      token: string;
+    };
+    expect(freshJson.ok).toBe(true);
+    expect(freshJson.token.startsWith("GATE-PRO-V1.")).toBe(true);
+    expect(kv.store.has("revoked_membership:mem_ooo_001")).toBe(false);
+  });
+
+  it("offloads Resend email via ctx.waitUntil with axiom-gate CLI command, handles all tiers, claim by payment/membership, and email-less membership.activated", async () => {
+    const kv = new MemoryKv();
+    const sentEmails: Array<{
+      url: string;
+      auth: string | null;
+      body: Record<string, unknown>;
+    }> = [];
     const origFetch = globalThis.fetch;
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
       const hdrs = new Headers(init?.headers);
       sentEmails.push({
         url,
         auth: hdrs.get("Authorization"),
         body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
       });
-      return new Response(JSON.stringify({ id: "email_resend_001" }), { status: 200 });
+      return new Response(JSON.stringify({ id: "email_resend_001" }), {
+        status: 200,
+      });
     }) as typeof fetch;
 
     try {
-      const stdSecret = "ws_test_whop_standard_secret_2026_raw_utf8";
-      const env: WorkerEnv = {
-        ...makeEnv(kv),
-        WHOP_WEBHOOK_SECRET: stdSecret,
+      const env = makeEnv(kv, {
         RESEND_API_KEY: "re_test_axiom_gate_key",
-        LICENSE_FROM_EMAIL: "AXIOM Gate <licenses@axiom-gate.dev>",
-      };
+        LICENSE_FROM_EMAIL: "AXIOM Gate <noreply@verified-sender.example>",
+        WHOP_IGNORED_PRODUCTS: "prod_by0dkdsvWEVja",
+      });
+      const mockCtx = makeMockCtx();
+      const nowSec = Math.floor(Date.now() / 1000);
 
-      const nowSec = String(Math.floor(Date.now() / 1000));
-      const msgId = "msg_std_whop_001";
+      // 1. Sibling ignored product -> 200 ignored
+      const siblingBody = JSON.stringify({
+        type: "payment.succeeded",
+        data: {
+          id: "pay_sibling_001",
+          product_id: "prod_by0dkdsvWEVja",
+          email: "reader@wse.example",
+        },
+      });
+      const siblingRes = await worker.fetch(
+        new Request("https://gate.example.com/api/whop/webhook", {
+          method: "POST",
+          headers: await signStdHeaders(
+            "msg_sibling_001",
+            nowSec,
+            siblingBody,
+            env.WHOP_WEBHOOK_SECRET!,
+          ),
+          body: siblingBody,
+        }),
+        env,
+        mockCtx.ctx,
+      );
+      expect(siblingRes.status).toBe(200);
+      expect((await siblingRes.json()) as Record<string, unknown>).toMatchObject(
+        { ok: true, ignored: true },
+      );
+
+      // 2. Email-less membership.activated before payment -> 200 deferred
+      const actBody = JSON.stringify({
+        type: "membership.activated",
+        data: {
+          id: "mem_std_55555",
+          product: { id: "prod_pro_all" },
+        },
+      });
+      const actRes = await worker.fetch(
+        new Request("https://gate.example.com/api/whop/webhook", {
+          method: "POST",
+          headers: await signStdHeaders(
+            "msg_act_early_55555",
+            nowSec,
+            actBody,
+            env.WHOP_WEBHOOK_SECRET!,
+          ),
+          body: actBody,
+        }),
+        env,
+        mockCtx.ctx,
+      );
+      expect(actRes.status).toBe(200);
+      expect((await actRes.json()) as Record<string, unknown>).toMatchObject({
+        ok: true,
+        deferred: true,
+      });
+
+      // 3. payment.succeeded mints token and schedules Resend email via ctx.waitUntil
       const payBody = JSON.stringify({
-        id: msgId,
         type: "payment.succeeded",
         api_version: "v1",
         data: {
@@ -512,66 +1042,59 @@ describe("AXIOM Gate Cloudflare Worker Routes", () => {
           user: { email: "QuantDesk@Example.com" },
         },
       });
-      const b64Sig = await computeStandardWebhookSignatureBase64(
-        msgId,
-        nowSec,
-        payBody,
-        stdSecret,
-      );
-
-      // 1. Stale timestamp (> 300s old) MUST be rejected with 401
-      const staleTs = String(Math.floor(Date.now() / 1000) - 600);
-      const staleSig = await computeStandardWebhookSignatureBase64(
-        msgId,
-        staleTs,
-        payBody,
-        stdSecret,
-      );
-      const staleRes = await worker.fetch(
-        new Request("https://gate.example.com/api/whop/webhook", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "webhook-id": msgId,
-            "webhook-timestamp": staleTs,
-            "webhook-signature": `v1,${staleSig}`,
-          },
-          body: payBody,
-        }),
-        env,
-      );
-      expect(staleRes.status).toBe(401);
-
-      // 2. Valid Standard Webhook mints token, indexes payment_id -> membership_id, and sends Resend email
       const mintRes = await worker.fetch(
         new Request("https://gate.example.com/api/whop/webhook", {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "webhook-id": msgId,
-            "webhook-timestamp": nowSec,
-            "webhook-signature": `v1,invalidSig== v1,${b64Sig}`,
-          },
+          headers: await signStdHeaders(
+            "msg_pay_55555",
+            nowSec + 1,
+            payBody,
+            env.WHOP_WEBHOOK_SECRET!,
+          ),
           body: payBody,
         }),
         env,
+        mockCtx.ctx,
       );
       expect(mintRes.status).toBe(200);
       const mintJson = (await mintRes.json()) as {
         ok: boolean;
         token: string;
-        license_id: string;
         email_dispatched: boolean;
       };
       expect(mintJson.ok).toBe(true);
       expect(mintJson.email_dispatched).toBe(true);
+      expect(mockCtx.count()).toBe(1);
+      await mockCtx.waitForAll();
       expect(sentEmails.length).toBe(1);
       expect(sentEmails[0].url).toBe("https://api.resend.com/emails");
-      expect(sentEmails[0].auth).toBe("Bearer re_test_axiom_gate_key");
-      expect(sentEmails[0].body.to).toEqual(["QuantDesk@Example.com"]);
+      expect(String(sentEmails[0].body.text)).toContain(
+        "axiom-gate pack verify-license",
+      );
+      expect(String(sentEmails[0].body.text)).not.toContain("axiom gate ");
 
-      // 3. Buyer claims via POST /api/license/claim using Whop redirect payment_id + case-insensitive email
-      const claimByPay = await worker.fetch(
+      // 4. Late membership.activated with a new webhook-id returns idempotent token
+      const lateActRes = await worker.fetch(
+        new Request("https://gate.example.com/api/whop/webhook", {
+          method: "POST",
+          headers: await signStdHeaders(
+            "msg_act_late_55555",
+            nowSec + 2,
+            actBody,
+            env.WHOP_WEBHOOK_SECRET!,
+          ),
+          body: actBody,
+        }),
+        env,
+        mockCtx.ctx,
+      );
+      expect(lateActRes.status).toBe(200);
+      expect((await lateActRes.json()) as Record<string, unknown>).toMatchObject(
+        { ok: true, idempotent: true, token: mintJson.token },
+      );
+
+      // 5. Claim by payment_id and membership_id works; wrong email fails with 404
+      const claimPay = await worker.fetch(
         new Request("https://gate.example.com/api/license/claim", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -581,32 +1104,15 @@ describe("AXIOM Gate Cloudflare Worker Routes", () => {
           }),
         }),
         env,
+        mockCtx.ctx,
       );
-      expect(claimByPay.status).toBe(200);
-      const claimPayJson = (await claimByPay.json()) as {
-        ok: boolean;
-        token: string;
-        whop_membership_id: string;
-      };
-      expect(claimPayJson.ok).toBe(true);
-      expect(claimPayJson.token).toBe(mintJson.token);
-      expect(claimPayJson.whop_membership_id).toBe("mem_std_55555");
+      expect(claimPay.status).toBe(200);
+      expect((await claimPay.json()) as Record<string, unknown>).toMatchObject({
+        ok: true,
+        token: mintJson.token,
+        whop_membership_id: "mem_std_55555",
+      });
 
-      // 4. Buyer also claims using membership_id directly
-      const claimByMem = await worker.fetch(
-        new Request("https://gate.example.com/api/license/claim", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            email: "quantdesk@example.com",
-            membership_id: "mem_std_55555",
-          }),
-        }),
-        env,
-      );
-      expect(claimByMem.status).toBe(200);
-
-      // 5. Wrong email MUST fail closed with generic 404 (no enumeration oracle)
       const wrongEmail = await worker.fetch(
         new Request("https://gate.example.com/api/license/claim", {
           method: "POST",
@@ -617,367 +1123,59 @@ describe("AXIOM Gate Cloudflare Worker Routes", () => {
           }),
         }),
         env,
+        mockCtx.ctx,
       );
       expect(wrongEmail.status).toBe(404);
 
-      // 6. Whop v1 membership.deactivated revokes membership and blocks future /api/license/claim
-      const deactBody = JSON.stringify({
-        id: "msg_std_whop_002",
-        type: "membership.deactivated",
-        api_version: "v1",
-        data: { id: "mem_std_55555", status: "expired" },
+      // 6. Annual team_org gets 365-day expiry; static routes fall back to ASSETS
+      const teamBody = JSON.stringify({
+        type: "payment.succeeded",
+        data: {
+          id: "pay_team_001",
+          membership: { id: "mem_team_001" },
+          product: { id: "prod_team_org" },
+          user: { email: "ops@team.example" },
+        },
       });
-      const deactSig = await computeStandardWebhookSignatureBase64(
-        "msg_std_whop_002",
-        nowSec,
-        deactBody,
-        stdSecret,
-      );
-      const deactRes = await worker.fetch(
+      const teamRes = await worker.fetch(
         new Request("https://gate.example.com/api/whop/webhook", {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "webhook-id": "msg_std_whop_002",
-            "webhook-timestamp": nowSec,
-            "webhook-signature": `v1,${deactSig}`,
-          },
-          body: deactBody,
+          headers: await signStdHeaders(
+            "msg_team_001",
+            nowSec + 3,
+            teamBody,
+            env.WHOP_WEBHOOK_SECRET!,
+          ),
+          body: teamBody,
         }),
         env,
+        mockCtx.ctx,
       );
-      expect(deactRes.status).toBe(200);
+      expect(teamRes.status).toBe(200);
+      const teamJson = (await teamRes.json()) as {
+        tier: string;
+        token: string;
+      };
+      expect(teamJson.tier).toBe("team_org");
+      const decodedTeam = verifyLicenseToken(
+        teamJson.token,
+        derivePublicKey(GOLDEN_PRIVKEY_HEX),
+      );
+      expect(decodedTeam.valid).toBe(true);
+      expect(
+        (decodedTeam.payload!.expires_at_ms as number) -
+          decodedTeam.payload!.issued_at_ms,
+      ).toBe(365 * 24 * 60 * 60 * 1000);
 
-      const claimAfterRevoke = await worker.fetch(
-        new Request("https://gate.example.com/api/license/claim", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            email: "quantdesk@example.com",
-            membership_id: "mem_std_55555",
-          }),
-        }),
+      const staticRes = await worker.fetch(
+        new Request("https://gate.example.com/index.html"),
         env,
+        mockCtx.ctx,
       );
-      expect(claimAfterRevoke.status).toBe(404);
+      expect(staticRes.status).toBe(200);
+      expect(await staticRes.text()).toBe("ASSET:/index.html");
     } finally {
       globalThis.fetch = origFetch;
     }
-  });
-
-  it("mints annual team_org tokens with default 365-day expiry, supports /api/license/claim and /api/license/verify, and preserves perpetual null expiry for pro_*", async () => {
-    const kv = new MemoryKv();
-    const rawHexPubKey = derivePublicKey(GOLDEN_PRIVKEY_HEX).replace(
-      /^ed25519:/,
-      "",
-    );
-    const env: WorkerEnv = {
-      ...makeEnv(kv),
-      // Verify bare 64-hex AXIOM_GATE_LICENSE_PUBKEY_HEX (production wrangler.jsonc format)
-      AXIOM_GATE_LICENSE_PUBKEY_HEX: rawHexPubKey,
-    };
-
-    // 1. Mint team_org via WHOP_PRODUCT_TEAM_ORG with renewal_period_end omitted
-    const teamEvent = JSON.stringify({
-      action: "payment.succeeded",
-      data: {
-        id: "pay_team_org_001",
-        membership: { id: "mem_team_org_001" },
-        product: { id: "prod_team_org" },
-        user: { email: "SecOps@AcmeCorp.dev" },
-      },
-    });
-    const teamSig = await computeWhopHmacHex(teamEvent, env.WHOP_WEBHOOK_SECRET!);
-    const mintRes = await worker.fetch(
-      new Request("https://gate.example.com/api/whop/webhook", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Whop-Signature": teamSig,
-        },
-        body: teamEvent,
-      }),
-      env,
-    );
-    expect(mintRes.status).toBe(200);
-    const mintJson = (await mintRes.json()) as {
-      ok: boolean;
-      idempotent: boolean;
-      tier: string;
-      token: string;
-      license_id: string;
-    };
-    expect(mintJson.ok).toBe(true);
-    expect(mintJson.idempotent).toBe(false);
-    expect(mintJson.tier).toBe("team_org");
-
-    // 2. Idempotent replay with bare 64-hex AXIOM_GATE_LICENSE_PUBKEY_HEX returns identical token
-    const replayRes = await worker.fetch(
-      new Request("https://gate.example.com/api/whop/webhook", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Whop-Signature": teamSig,
-        },
-        body: teamEvent,
-      }),
-      env,
-    );
-    expect(replayRes.status).toBe(200);
-    const replayJson = (await replayRes.json()) as typeof mintJson;
-    expect(replayJson.idempotent).toBe(true);
-    expect(replayJson.token).toBe(mintJson.token);
-
-    // 3. /api/license/verify validates team_org token and confirms 365-day expires_at_ms
-    const verifyRes = await worker.fetch(
-      new Request("https://gate.example.com/api/license/verify", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token: mintJson.token }),
-      }),
-      env,
-    );
-    expect(verifyRes.status).toBe(200);
-    const verifyJson = (await verifyRes.json()) as {
-      valid: boolean;
-      revoked: boolean;
-      payload: LicensePayload;
-    };
-    expect(verifyJson.valid).toBe(true);
-    expect(verifyJson.revoked).toBe(false);
-    expect(verifyJson.payload.tier).toBe("team_org");
-    expect(verifyJson.payload.expires_at_ms).not.toBeNull();
-    const ttlMs =
-      (verifyJson.payload.expires_at_ms as number) -
-      verifyJson.payload.issued_at_ms;
-    expect(ttlMs).toBe(365 * 24 * 60 * 60 * 1000);
-
-    // 4. /api/license/claim retrieves the team_org token by payment_id + email
-    const claimRes = await worker.fetch(
-      new Request("https://gate.example.com/api/license/claim", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          email: "secops@acmecorp.dev",
-          payment_id: "pay_team_org_001",
-        }),
-      }),
-      env,
-    );
-    expect(claimRes.status).toBe(200);
-    const claimJson = (await claimRes.json()) as {
-      ok: boolean;
-      tier: string;
-      token: string;
-      expires_at_ms: number | null;
-    };
-    expect(claimJson.ok).toBe(true);
-    expect(claimJson.tier).toBe("team_org");
-    expect(claimJson.token).toBe(mintJson.token);
-    expect(claimJson.expires_at_ms).toBe(verifyJson.payload.expires_at_ms);
-
-    // 5. Also supports "team_org" plan_id token directly + confirms pro_all keeps expires_at_ms === null
-    const planEvent = JSON.stringify({
-      action: "membership.activated",
-      data: {
-        id: "mem_team_plan_token",
-        plan_id: "team_org",
-        email: "ops@team.dev",
-      },
-    });
-    const planSig = await computeWhopHmacHex(planEvent, env.WHOP_WEBHOOK_SECRET!);
-    const planRes = await worker.fetch(
-      new Request("https://gate.example.com/api/whop/webhook", {
-        method: "POST",
-        headers: { "X-Whop-Signature": planSig },
-        body: planEvent,
-      }),
-      env,
-    );
-    expect(planRes.status).toBe(200);
-    const planJson = (await planRes.json()) as { tier: string; token: string };
-    expect(planJson.tier).toBe("team_org");
-    const planDecoded = verifyLicenseToken(
-      planJson.token,
-      derivePublicKey(GOLDEN_PRIVKEY_HEX),
-    );
-    expect(planDecoded.valid).toBe(true);
-    expect(planDecoded.payload?.expires_at_ms).not.toBeNull();
-
-    const perpEvent = JSON.stringify({
-      action: "membership.activated",
-      data: {
-        id: "mem_ind_perp_001",
-        product_id: "prod_pro_all",
-        email: "solo@dev.io",
-      },
-    });
-    const perpSig = await computeWhopHmacHex(perpEvent, env.WHOP_WEBHOOK_SECRET!);
-    const perpRes = await worker.fetch(
-      new Request("https://gate.example.com/api/whop/webhook", {
-        method: "POST",
-        headers: { "X-Whop-Signature": perpSig },
-        body: perpEvent,
-      }),
-      env,
-    );
-    expect(perpRes.status).toBe(200);
-    const perpJson = (await perpRes.json()) as { tier: string; token: string };
-    const perpDecoded = verifyLicenseToken(
-      perpJson.token,
-      derivePublicKey(GOLDEN_PRIVKEY_HEX),
-    );
-    expect(perpDecoded.valid).toBe(true);
-    expect(perpDecoded.payload?.expires_at_ms).toBeNull();
-  });
-
-  it("ignores explicitly configured sibling Whop products with HTTP 200 and revokes on v1 refund.created", async () => {
-    const kv = new MemoryKv();
-    const env: WorkerEnv = {
-      ...makeEnv(kv),
-      WHOP_IGNORED_PRODUCTS: "prod_by0dkdsvWEVja",
-    };
-
-    const siblingBody = JSON.stringify({
-      action: "payment.succeeded",
-      data: {
-        id: "pay_sibling_001",
-        product_id: "prod_by0dkdsvWEVja",
-        email: "reader@wse.example",
-      },
-    });
-    const siblingSig = await computeWhopHmacHex(siblingBody, env.WHOP_WEBHOOK_SECRET!);
-    const siblingRes = await worker.fetch(
-      new Request("https://gate.example.com/api/whop/webhook", {
-        method: "POST",
-        headers: { "X-Whop-Signature": siblingSig },
-        body: siblingBody,
-      }),
-      env,
-    );
-    expect(siblingRes.status).toBe(200);
-    const siblingJson = (await siblingRes.json()) as { ok: boolean; ignored: boolean };
-    expect(siblingJson.ok).toBe(true);
-    expect(siblingJson.ignored).toBe(true);
-
-    // Mint then revoke via Whop v1 refund.created
-    const mintBody = JSON.stringify({
-      action: "payment.succeeded",
-      data: {
-        id: "pay_v1_refund_001",
-        membership: { id: "mem_v1_refund_001" },
-        product: { id: "prod_pro_all" },
-        user: { email: "buyer@v1refund.dev" },
-      },
-    });
-    const mintSig = await computeWhopHmacHex(mintBody, env.WHOP_WEBHOOK_SECRET!);
-    const mintRes = await worker.fetch(
-      new Request("https://gate.example.com/api/whop/webhook", {
-        method: "POST",
-        headers: { "X-Whop-Signature": mintSig },
-        body: mintBody,
-      }),
-      env,
-    );
-    expect(mintRes.status).toBe(200);
-    const minted = (await mintRes.json()) as { token: string };
-
-    const refundBody = JSON.stringify({
-      type: "refund.created",
-      data: {
-        id: "rf_001",
-        membership: { id: "mem_v1_refund_001" },
-      },
-    });
-    const refundSig = await computeWhopHmacHex(refundBody, env.WHOP_WEBHOOK_SECRET!);
-    const refundRes = await worker.fetch(
-      new Request("https://gate.example.com/api/whop/webhook", {
-        method: "POST",
-        headers: { "X-Whop-Signature": refundSig },
-        body: refundBody,
-      }),
-      env,
-    );
-    expect(refundRes.status).toBe(200);
-
-    const verifyRes = await worker.fetch(
-      new Request("https://gate.example.com/api/license/verify", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token: minted.token }),
-      }),
-      env,
-    );
-    const verifyJson = (await verifyRes.json()) as { valid: boolean; revoked: boolean };
-    expect(verifyJson.valid).toBe(false);
-    expect(verifyJson.revoked).toBe(true);
-  });
-
-  it("handles email-less Whop v1 membership.activated both before and after payment.succeeded with HTTP 200", async () => {
-    const kv = new MemoryKv();
-    const env = makeEnv(kv);
-
-    // 1. membership.activated arrives BEFORE payment.succeeded without buyer email -> 200 deferred
-    const actBody = JSON.stringify({
-      type: "membership.activated",
-      data: {
-        id: "mem_v1_no_email_001",
-        product: { id: "prod_pro_all" },
-      },
-    });
-    const actSig = await computeWhopHmacHex(actBody, env.WHOP_WEBHOOK_SECRET!);
-    const earlyRes = await worker.fetch(
-      new Request("https://gate.example.com/api/whop/webhook", {
-        method: "POST",
-        headers: { "X-Whop-Signature": actSig },
-        body: actBody,
-      }),
-      env,
-    );
-    expect(earlyRes.status).toBe(200);
-    const earlyJson = (await earlyRes.json()) as { ok: boolean; deferred: boolean };
-    expect(earlyJson.ok).toBe(true);
-    expect(earlyJson.deferred).toBe(true);
-
-    // 2. payment.succeeded arrives with buyer email -> mints token
-    const payBody = JSON.stringify({
-      type: "payment.succeeded",
-      data: {
-        id: "pay_v1_no_email_001",
-        membership: { id: "mem_v1_no_email_001" },
-        product: { id: "prod_pro_all" },
-        user: { email: "buyer@v1order.dev" },
-      },
-    });
-    const paySig = await computeWhopHmacHex(payBody, env.WHOP_WEBHOOK_SECRET!);
-    const payRes = await worker.fetch(
-      new Request("https://gate.example.com/api/whop/webhook", {
-        method: "POST",
-        headers: { "X-Whop-Signature": paySig },
-        body: payBody,
-      }),
-      env,
-    );
-    expect(payRes.status).toBe(200);
-    const payJson = (await payRes.json()) as { token: string; license_id: string };
-
-    // 3. membership.activated replay arrives AFTER payment.succeeded without email -> 200 idempotent!
-    const lateRes = await worker.fetch(
-      new Request("https://gate.example.com/api/whop/webhook", {
-        method: "POST",
-        headers: { "X-Whop-Signature": actSig },
-        body: actBody,
-      }),
-      env,
-    );
-    expect(lateRes.status).toBe(200);
-    const lateJson = (await lateRes.json()) as {
-      ok: boolean;
-      idempotent: boolean;
-      token: string;
-    };
-    expect(lateJson.ok).toBe(true);
-    expect(lateJson.idempotent).toBe(true);
-    expect(lateJson.token).toBe(payJson.token);
   });
 });

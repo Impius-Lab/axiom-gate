@@ -6,12 +6,12 @@
     "url": "https://github.com/Impius-Lab/axiom-gate",
     "source": "github"
   },
-  "version": "0.1.1",
+  "version": "0.1.2",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@impius/axiom-gate",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "transport": {
         "type": "stdio"
       },
@@ -31,6 +31,13 @@
           "description": "Directory containing signed *.gate.policy.json tool policy bundles",
           "isRequired": true,
           "format": "filepath"
+        },
+        {
+          "type": "named",
+          "name": "--pubkey",
+          "description": "Trusted organization Ed25519 public key (ed25519:<64-hex> or path to demo_org.pub keyring file; fail-closed by default)",
+          "isRequired": true,
+          "format": "string"
         }
       ],
       "environmentVariables": [

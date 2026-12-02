@@ -53,11 +53,12 @@ export function ToolPacksCatalog({ onAttackTool }: ToolPacksCatalogProps) {
       <div className="section-head-row">
         <div>
           <h2 className="section-heading section-heading--dark">
-            Seven verified tools written in pure AXIOM v7.0
+            Seven verified tools shipped in AXIOM Gate v0.1.1
           </h2>
           <p className="section-intro section-intro--dark">
-            Inspect each tool&rsquo;s granted versus structurally impossible
-            capabilities, Z3-proven postconditions, and frozen TCB wire proof.{" "}
+            Inspect each tool&rsquo;s granted versus structurally omitted
+            capabilities, sign-time Z3 contracts &amp; deterministic Wasm
+            guards, and host-pinned policy envelope.{" "}
             <strong>{OPEN_CORE_MODEL_LABEL}.</strong>
           </p>
         </div>
@@ -97,7 +98,7 @@ export function ToolPacksCatalog({ onAttackTool }: ToolPacksCatalogProps) {
         </div>
       </div>
 
-      {/* Asymmetric 2-Pane Hardware Rack + Contract X-Ray */}
+      {/* Asymmetric 2-Pane Tool Rack + Contract X-Ray */}
       <div className="rack-explorer">
         {/* Left Pane: Tactile Selectable Tool Blades */}
         <div
@@ -157,7 +158,7 @@ export function ToolPacksCatalog({ onAttackTool }: ToolPacksCatalogProps) {
                 className="btn-hsm-primary"
                 onClick={() => onAttackTool(activeTool.workbenchPresetId)}
               >
-                Attack this tool in Workbench
+                Simulate in Policy Workbench
               </button>
             )}
           </div>
@@ -191,10 +192,12 @@ export function ToolPacksCatalog({ onAttackTool }: ToolPacksCatalogProps) {
             </div>
           </div>
 
-          {/* Host-Pinned & Z3-Proven Postconditions */}
+          {/* Host-Pinned & Contract / Runtime Guards */}
           <div className="contract-split">
             <div>
-              <p className="field-label-dark">Z3-proven postconditions</p>
+              <p className="field-label-dark">
+                Contracts &amp; deterministic Wasm guards
+              </p>
               <ul className="z3-list mono">
                 {activeTool.z3Invariants.map((inv) => (
                   <li key={inv}>{inv}</li>

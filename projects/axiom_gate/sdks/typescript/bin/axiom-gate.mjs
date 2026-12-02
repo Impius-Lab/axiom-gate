@@ -1,27 +1,50 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   accessSync,
   chmodSync,
   constants as fsConstants,
-  copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const SELF_PATH = realpathSafe(fileURLToPath(import.meta.url));
 const IS_WIN = process.platform === "win32";
 const GATE_EXE = IS_WIN ? "axiom-gate.exe" : "axiom-gate";
 const AXIOM_EXE = IS_WIN ? "axiom.exe" : "axiom";
+
+export const PINNED_RELEASE_REPO = "Impius-Lab/axiom-gate";
+export const PINNED_RELEASE_VERSION = "v0.1.1";
+export const PINNED_RELEASE_SHA256_BY_VERSION = Object.freeze({
+  "v0.1.0": Object.freeze({
+    "axiom-gate-linux-x86_64.tar.gz":
+      "8860212ef1df0a36125b75f6d64c87e85d280eb6d389590970bc6e38fcd89acd",
+    "axiom-gate-macos-aarch64.tar.gz":
+      "f1a7efe7cbce503a1d4d2d135acffecc3e6094f6344e938a50385345a0a6cfcb",
+    "axiom-gate-macos-x86_64.tar.gz":
+      "67d3b57ac1309ad3f9bbd9609faee3cc41735c7fcc297164bbaf60d831041695",
+    "axiom-gate-windows-x86_64.zip":
+      "c667b076330635ec8eef5d4c020df6d8e00aa314c7fdfb76c287fdf4f8ecb3c5",
+  }),
+});
+export const PINNED_RELEASE_SHA256 =
+  PINNED_RELEASE_SHA256_BY_VERSION[PINNED_RELEASE_VERSION] ?? Object.freeze({});
+
+const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const VERSION_RE = /^(latest|v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?)$/;
+const MAX_REDIRECTS = 5;
 
 function realpathSafe(p) {
   try {
@@ -31,11 +54,104 @@ function realpathSafe(p) {
   }
 }
 
-function isExecutableFile(filePath) {
-  if (!existsSync(filePath)) {
+export function validateRepo(repo) {
+  const cleaned = String(repo ?? "").trim();
+  if (!REPO_RE.test(cleaned) || cleaned.includes("..")) {
+    throw new Error(
+      `Invalid AXIOM_GATE_REPO '${repo}'; expected 'owner/repo' matching ${REPO_RE}`,
+    );
+  }
+  return cleaned;
+}
+
+export function validateVersion(version) {
+  const cleaned = String(version ?? "").trim();
+  if (!VERSION_RE.test(cleaned) || cleaned.includes("..")) {
+    throw new Error(
+      `Invalid AXIOM_GATE_VERSION '${version}'; expected 'latest' or semver tag like 'v0.1.0'`,
+    );
+  }
+  return cleaned;
+}
+
+export function isSafeArchiveMember(entryName) {
+  if (!entryName || entryName.startsWith("/") || entryName.startsWith("\\")) {
     return false;
   }
+  const normalized = entryName.replace(/\\/g, "/");
+  const firstSegment = normalized.split("/", 1)[0] ?? "";
+  if (firstSegment.includes(":")) {
+    return false;
+  }
+  const parts = normalized.split("/").filter((p) => p !== "" && p !== ".");
+  if (parts.length === 0 || parts.some((p) => p === "..")) {
+    return false;
+  }
+  return true;
+}
+
+export async function fetchHttpsBuffer(initialUrl, options = {}) {
+  const maxRedirects = options.maxRedirects ?? MAX_REDIRECTS;
+  const timeoutMs = options.timeoutMs ?? 60_000;
+  const fetchImpl = options.fetchImpl ?? fetch;
+
+  let currentUrl = new URL(initialUrl);
+  if (currentUrl.protocol !== "https:") {
+    throw new Error(`Refusing non-HTTPS download URL: '${currentUrl.href}'`);
+  }
+
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    const res = await fetchImpl(currentUrl.href, {
+      redirect: "manual",
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: { "User-Agent": "axiom-gate-node/0.1.2" },
+    });
+
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get("location");
+      if (!loc) {
+        throw new Error(`Redirect HTTP ${res.status} without Location header from ${currentUrl.href}`);
+      }
+      const nextUrl = new URL(loc, currentUrl);
+      if (nextUrl.protocol !== "https:") {
+        throw new Error(
+          `Refusing non-HTTPS redirect from '${currentUrl.href}' to '${nextUrl.href}'`,
+        );
+      }
+      if (hop === maxRedirects) {
+        throw new Error(`Exceeded maximum HTTPS redirects (${maxRedirects})`);
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+
+    if (!res.ok) {
+      throw new Error(`Failed downloading ${currentUrl.href} (HTTP ${res.status})`);
+    }
+    return Buffer.from(await res.arrayBuffer());
+  }
+
+  throw new Error(`Exceeded maximum HTTPS redirects (${maxRedirects})`);
+}
+
+async function loadSharedResolver() {
+  const binDir = path.dirname(SELF_PATH);
+  const candidates = [
+    path.resolve(binDir, "../dist/resolver.js"),
+    path.resolve(binDir, "../dist-test/src/resolver.js"),
+  ];
+  for (const cand of candidates) {
+    if (existsSync(cand)) {
+      return await import(pathToFileURL(cand).href);
+    }
+  }
+  return null;
+}
+
+function isExecutableFileFallback(filePath) {
+  if (!existsSync(filePath)) return false;
   try {
+    if (!statSync(filePath).isFile()) return false;
     accessSync(filePath, IS_WIN ? fsConstants.F_OK : fsConstants.X_OK);
     return true;
   } catch {
@@ -43,7 +159,7 @@ function isExecutableFile(filePath) {
   }
 }
 
-function isScriptShim(filePath) {
+function isScriptShimFallback(filePath) {
   const lower = filePath.toLowerCase();
   if (
     lower.endsWith(".mjs") ||
@@ -60,8 +176,8 @@ function isScriptShim(filePath) {
     return true;
   }
   try {
-    const head = readFileSync(filePath).subarray(0, 64).toString("utf8");
-    if (head.startsWith("#!") && (head.includes("node") || head.includes("python"))) {
+    const head = readFileSync(filePath).subarray(0, 128).toString("utf8").toLowerCase();
+    if (head.startsWith("#!") && (head.includes("node") || head.includes("python") || head.includes("sh"))) {
       return true;
     }
   } catch {
@@ -70,20 +186,21 @@ function isScriptShim(filePath) {
   return false;
 }
 
-function findNativeOnPath(exeName) {
+function findNativeOnPathFallback(exeName) {
   const rawPath = process.env.PATH ?? "";
   for (const dir of rawPath.split(path.delimiter)) {
     if (!dir) continue;
     const candidate = path.join(dir, exeName);
-    if (!isExecutableFile(candidate)) continue;
-    if (realpathSafe(candidate) === SELF_PATH) continue;
-    if (isScriptShim(candidate)) continue;
-    return candidate;
+    if (!isExecutableFileFallback(candidate)) continue;
+    const resolved = realpathSafe(candidate);
+    if (resolved === SELF_PATH) continue;
+    if (isScriptShimFallback(resolved)) continue;
+    return resolved;
   }
   return null;
 }
 
-function findInWorkspaceRelease(exeName) {
+function findInWorkspaceReleaseFallback(exeNames) {
   const starts = [process.cwd(), path.dirname(SELF_PATH)];
   const visited = new Set();
   for (const start of starts) {
@@ -91,9 +208,11 @@ function findInWorkspaceRelease(exeName) {
     while (true) {
       if (!visited.has(cur)) {
         visited.add(cur);
-        const candidate = path.join(cur, "target", "release", exeName);
-        if (isExecutableFile(candidate)) {
-          return candidate;
+        for (const exeName of exeNames) {
+          const candidate = path.join(cur, "target", "release", exeName);
+          if (isExecutableFileFallback(candidate) && !isScriptShimFallback(candidate)) {
+            return candidate;
+          }
         }
       }
       const parent = path.dirname(cur);
@@ -124,6 +243,29 @@ function platformArchiveName() {
   return null;
 }
 
+function atomicInstallBinary(srcFile, destFile) {
+  const destDir = path.dirname(destFile);
+  mkdirSync(destDir, { recursive: true });
+  const tmpDest = path.join(
+    destDir,
+    `.${path.basename(destFile)}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`,
+  );
+  try {
+    writeFileSync(tmpDest, readFileSync(srcFile));
+    if (!IS_WIN) {
+      chmodSync(tmpDest, 0o755);
+    }
+    renameSync(tmpDest, destFile);
+  } catch (err) {
+    try {
+      rmSync(tmpDest, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
 async function downloadVerifiedBinary() {
   const spec = platformArchiveName();
   if (!spec) {
@@ -132,8 +274,8 @@ async function downloadVerifiedBinary() {
     );
   }
 
-  const repo = process.env.AXIOM_GATE_REPO?.trim() || "Impius-Lab/axiom-gate";
-  const version = process.env.AXIOM_GATE_VERSION?.trim() || "latest";
+  const repo = validateRepo(process.env.AXIOM_GATE_REPO?.trim() || PINNED_RELEASE_REPO);
+  const version = validateVersion(process.env.AXIOM_GATE_VERSION?.trim() || PINNED_RELEASE_VERSION);
   const baseUrl =
     version === "latest"
       ? `https://github.com/${repo}/releases/latest/download`
@@ -141,28 +283,26 @@ async function downloadVerifiedBinary() {
 
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), "axiom-gate-dl-"));
   try {
-    const sumsRes = await fetch(`${baseUrl}/SHA256SUMS.txt`, { redirect: "follow" });
-    if (!sumsRes.ok) {
-      throw new Error(`Failed downloading SHA256SUMS.txt (HTTP ${sumsRes.status})`);
-    }
-    const sumsText = await sumsRes.text();
-    let expectedSha = null;
-    for (const line of sumsText.split(/\r?\n/)) {
-      const m = line.match(/^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$/);
-      if (m && m[2] === spec.archive) {
-        expectedSha = m[1].toLowerCase();
-        break;
+    const versionPins =
+      repo === PINNED_RELEASE_REPO ? PINNED_RELEASE_SHA256_BY_VERSION[version] : undefined;
+    let expectedSha = versionPins?.[spec.archive] ?? null;
+
+    if (!expectedSha) {
+      const sumsBuf = await fetchHttpsBuffer(`${baseUrl}/SHA256SUMS.txt`, { timeoutMs: 30_000 });
+      const sumsText = sumsBuf.toString("utf8");
+      for (const line of sumsText.split(/\r?\n/)) {
+        const m = line.match(/^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$/);
+        if (m && m[2] === spec.archive) {
+          expectedSha = m[1].toLowerCase();
+          break;
+        }
+      }
+      if (!expectedSha) {
+        throw new Error(`${spec.archive} missing from SHA256SUMS.txt; refusing unverified download`);
       }
     }
-    if (!expectedSha) {
-      throw new Error(`${spec.archive} missing from SHA256SUMS.txt; refusing unverified download`);
-    }
 
-    const binRes = await fetch(`${baseUrl}/${spec.archive}`, { redirect: "follow" });
-    if (!binRes.ok) {
-      throw new Error(`Failed downloading ${spec.archive} (HTTP ${binRes.status})`);
-    }
-    const buf = Buffer.from(await binRes.arrayBuffer());
+    const buf = await fetchHttpsBuffer(`${baseUrl}/${spec.archive}`, { timeoutMs: 120_000 });
     const actualSha = createHash("sha256").update(buf).digest("hex").toLowerCase();
     if (actualSha !== expectedSha) {
       throw new Error(
@@ -175,23 +315,61 @@ async function downloadVerifiedBinary() {
     mkdirSync(extractDir, { recursive: true });
     writeFileSync(archivePath, buf);
 
+    const extractedBin = path.join(extractDir, GATE_EXE);
     if (spec.format === "tar.gz") {
-      const tar = spawnSync("tar", ["-xzf", archivePath, "-C", extractDir], {
+      const list = spawnSync("tar", ["-tzf", archivePath], {
+        stdio: "pipe",
+        encoding: "utf8",
+      });
+      if (list.status !== 0) {
+        throw new Error(`tar listing failed: ${list.stderr || list.stdout}`);
+      }
+      const entries = list.stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      let targetEntry = null;
+      for (const entry of entries) {
+        if (!isSafeArchiveMember(entry)) {
+          throw new Error(`Unsafe archive member in ${spec.archive}: '${entry}'`);
+        }
+        const norm = entry.replace(/^\.\//, "");
+        if (norm === GATE_EXE) {
+          targetEntry = entry;
+        }
+      }
+      if (!targetEntry) {
+        throw new Error(`Archive ${spec.archive} missing ${GATE_EXE}`);
+      }
+      const tar = spawnSync("tar", ["-xzf", archivePath, "-C", extractDir, "--", targetEntry], {
         stdio: "pipe",
         encoding: "utf8",
       });
       if (tar.status !== 0) {
         throw new Error(`tar extraction failed: ${tar.stderr || tar.stdout}`);
       }
+      if (!existsSync(extractedBin) || !lstatSync(extractedBin).isFile()) {
+        throw new Error(`Extracted ${GATE_EXE} is missing or not a regular file`);
+      }
     } else {
+      const psScript = [
+        "$ErrorActionPreference = 'Stop'",
+        "Add-Type -AssemblyName System.IO.Compression.FileSystem",
+        `$zip = [System.IO.Compression.ZipFile]::OpenRead('${archivePath.replace(/'/g, "''")}')`,
+        "try {",
+        "  $target = $null",
+        "  foreach ($e in $zip.Entries) {",
+        "    $n = $e.FullName -replace '\\\\', '/'",
+        "    if ($n.StartsWith('/') -or $n.Contains('..') -or $n.Contains(':')) { throw \"Unsafe zip entry: $n\" }",
+        `    if (($n -replace '^\\./', '') -eq '${GATE_EXE}') { $target = $e }`,
+        "  }",
+        `  if ($null -eq $target) { throw 'Archive missing ${GATE_EXE}' }`,
+        `  [System.IO.Compression.ZipFileExtensions]::ExtractToFile($target, '${extractedBin.replace(/'/g, "''")}', $true)`,
+        "} finally { $zip.Dispose() }",
+      ].join("; ");
       const ps = spawnSync(
         "powershell",
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          `Expand-Archive -LiteralPath '${archivePath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`,
-        ],
+        ["-NoProfile", "-NonInteractive", "-Command", psScript],
         { stdio: "pipe", encoding: "utf8" },
       );
       if (ps.status !== 0) {
@@ -199,57 +377,51 @@ async function downloadVerifiedBinary() {
       }
     }
 
-    const extractedBin = path.join(extractDir, GATE_EXE);
-    if (!existsSync(extractedBin)) {
-      throw new Error(`Extracted archive did not contain ${GATE_EXE}`);
+    if (!existsSync(extractedBin) || !lstatSync(extractedBin).isFile()) {
+      throw new Error(`Extracted archive did not contain regular file ${GATE_EXE}`);
     }
 
     const dest = cachedBinaryPath();
-    mkdirSync(path.dirname(dest), { recursive: true });
-    copyFileSync(extractedBin, dest);
-    if (!IS_WIN) {
-      chmodSync(dest, 0o755);
-    }
+    atomicInstallBinary(extractedBin, dest);
     return dest;
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
-async function resolveBinary() {
-  const envGate = process.env.AXIOM_GATE_BIN?.trim();
-  if (envGate) {
-    const resolved = path.resolve(envGate);
-    return existsSync(resolved) ? resolved : envGate;
+export async function resolveBinary() {
+  const shared = await loadSharedResolver();
+  if (shared && typeof shared.resolveNativeGateBinary === "function") {
+    const found = shared.resolveNativeGateBinary({ selfPath: SELF_PATH });
+    if (found) return found;
+  } else {
+    for (const envVar of ["AXIOM_GATE_BIN", "AXIOM_BIN"]) {
+      const val = process.env[envVar]?.trim();
+      if (val) {
+        const resolved = path.resolve(val);
+        return isExecutableFileFallback(resolved) ? resolved : val;
+      }
+    }
+    if (process.env.AXIOM_GATE_DEV_WORKSPACE?.trim() === "1") {
+      const ws = findInWorkspaceReleaseFallback([GATE_EXE, AXIOM_EXE]);
+      if (ws) return ws;
+    }
+    const cached = cachedBinaryPath();
+    if (isExecutableFileFallback(cached) && !isScriptShimFallback(cached)) {
+      return cached;
+    }
+    for (const exeName of [GATE_EXE, AXIOM_EXE]) {
+      const onPath = findNativeOnPathFallback(exeName);
+      if (onPath) return onPath;
+    }
   }
-
-  const wsGate = findInWorkspaceRelease(GATE_EXE);
-  if (wsGate) return wsGate;
-
-  const pathGate = findNativeOnPath(GATE_EXE);
-  if (pathGate) return pathGate;
-
-  const envAxiom = process.env.AXIOM_BIN?.trim();
-  if (envAxiom) {
-    const resolved = path.resolve(envAxiom);
-    return existsSync(resolved) ? resolved : envAxiom;
-  }
-
-  const wsAxiom = findInWorkspaceRelease(AXIOM_EXE);
-  if (wsAxiom) return wsAxiom;
-
-  const pathAxiom = findNativeOnPath(AXIOM_EXE);
-  if (pathAxiom) return pathAxiom;
-
-  const cached = cachedBinaryPath();
-  if (isExecutableFile(cached)) return cached;
 
   if (process.env.AXIOM_GATE_AUTO_DOWNLOAD !== "0") {
     return await downloadVerifiedBinary();
   }
 
   throw new Error(
-    "Could not locate native 'axiom-gate' binary. Set AXIOM_GATE_BIN or install via https://axiom-gate-site.weight-space-engineering.workers.dev.",
+    "Could not locate native 'axiom-gate' binary. Set AXIOM_GATE_BIN, install to ~/.axiom-gate/bin, or set AXIOM_GATE_DEV_WORKSPACE=1 inside a local source checkout.",
   );
 }
 
@@ -289,7 +461,12 @@ async function main() {
   });
 }
 
-main().catch((err) => {
-  console.error(`[axiom-gate] ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
-});
+const isDirectExecution =
+  process.argv[1] !== undefined && realpathSafe(process.argv[1]) === SELF_PATH;
+
+if (isDirectExecution) {
+  main().catch((err) => {
+    console.error(`[axiom-gate] ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  });
+}

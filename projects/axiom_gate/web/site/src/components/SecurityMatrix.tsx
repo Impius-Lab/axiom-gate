@@ -9,8 +9,8 @@ export function SecurityMatrix() {
       <p className="section-intro section-intro--light">
         System prompts are suggestions, containers are heavy and expose mounted
         secrets, and unaudited host wrappers share process memory with tool
-        code. AXIOM Gate enforces every ceiling mathematically before a host
-        socket or file opens.
+        code. AXIOM Gate enforces signed policies, Wasm sandboxing, and
+        host-pinned bounds fail-closed before a host socket or file opens.
       </p>
 
       <div className="chalk-table-wrap">

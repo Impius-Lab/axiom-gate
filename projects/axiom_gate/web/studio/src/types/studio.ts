@@ -13,6 +13,14 @@ export interface AllowedHttpRoute {
   host_port: string;
   path_prefix: string;
   max_request_bytes?: number;
+  content_type?: string;
+}
+
+export interface HostStateArgSpec {
+  path: string;
+  format: string;
+  json_pointer?: string;
+  max_age_ms?: number;
 }
 
 export interface SecretBindingDraft {
@@ -61,6 +69,8 @@ export interface ToolSummary {
   sandbox: SandboxPolicyView;
   input_schema: Record<string, unknown>;
   arg_mapping: string[];
+  pinned_args?: Record<string, unknown>;
+  host_state_args?: Record<string, HostStateArgSpec>;
   signer_public_key: string;
   policy_verified: boolean;
   tcb_verified: boolean;
@@ -88,12 +98,13 @@ export interface PolicyDraft {
   sandbox: SandboxPolicyDraft;
   input_schema: Record<string, unknown>;
   arg_mapping: string[];
+  pinned_args?: Record<string, unknown>;
+  host_state_args?: Record<string, HostStateArgSpec>;
 }
 
 export interface SignToolRequest {
   tool_path: string;
   policy_draft: PolicyDraft;
-  key_path?: string;
 }
 
 export interface SignToolResponse {

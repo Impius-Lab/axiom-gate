@@ -23,6 +23,11 @@ use std::fmt::Write;
 pub(crate) const WASM_V70_RODATA_BASE: u32 = 4096;
 /// Exclusive upper byte bound for static `StringLit` rodata (before `$__sp` at `65536`).
 pub(crate) const WASM_V70_RODATA_LIMIT: u32 = 65536;
+/// Base byte offset in Wasm linear memory for the `VecHeader` / `StrHeader` 16B slot table.
+pub(crate) const WASM_V70_HDR_TABLE_BASE: u32 = 393216;
+/// Maximum number of pre-allocated static `StrHeader` slots reserved at module init
+/// (leaving at least half of the 8,192-slot header table for dynamic allocations).
+pub(crate) const WASM_V70_MAX_STATIC_HDR_SLOTS: u32 = 4096;
 
 /// Emits `"axiom_wasi"` Wasm host `(import ...)` declarations in deterministic order.
 /// Must be emitted BEFORE any `(memory ...)`, `(global ...)`, or `(func ...)` definitions.
@@ -147,6 +152,13 @@ fn emit_wat_v70_wasi_wrappers(wat: &mut String, used_wasi: &BTreeSet<&'static st
     (local.set $out_cap (i32.const 65536))
     (local.set $out_ptr (call $__v70_alloc_words (i32.const 8192)))
     (local.set $res (call $__imp_wasi_io_read_line (local.get $out_ptr) (local.get $out_cap)))
+    (if (i64.eq (local.get $res) (i64.const -100))
+      (then
+        (local.set $out_cap (i32.const 1048576))
+        (local.set $out_ptr (call $__v70_alloc_words (i32.const 131072)))
+        (local.set $res (call $__imp_wasi_io_read_line (local.get $out_ptr) (local.get $out_cap)))
+      )
+    )
     (if (result i32) (i64.lt_s (local.get $res) (i64.const 0))
       (then (call $__v70_make_result (i32.const 1) (i64.const 0) (i64.sub (i64.const 0) (local.get $res))))
       (else
@@ -171,7 +183,7 @@ fn emit_wat_v70_wasi_wrappers(wat: &mut String, used_wasi: &BTreeSet<&'static st
     (local.set $out_cap (i32.const 65536))
     (local.set $out_ptr (call $__v70_alloc_words (i32.const 8192)))
     (local.set $res (call $__imp_wasi_fs_read_str (local.get $p_ptr) (local.get $p_len) (local.get $out_ptr) (local.get $out_cap)))
-    (if (i64.eq (local.get $res) (i64.const -16))
+    (if (i64.eq (local.get $res) (i64.const -100))
       (then
         (local.set $out_cap (i32.const 1048576))
         (local.set $out_ptr (call $__v70_alloc_words (i32.const 131072)))
@@ -224,7 +236,7 @@ fn emit_wat_v70_wasi_wrappers(wat: &mut String, used_wasi: &BTreeSet<&'static st
     (local.set $out_cap (i32.const 65536))
     (local.set $out_ptr (call $__v70_alloc_words (i32.const 8192)))
     (local.set $res (call $__imp_wasi_http_get (local.get $u_ptr) (local.get $u_len) (local.get $out_ptr) (local.get $out_cap)))
-    (if (i64.eq (local.get $res) (i64.const -16))
+    (if (i64.eq (local.get $res) (i64.const -100))
       (then
         (local.set $out_cap (i32.const 1048576))
         (local.set $out_ptr (call $__v70_alloc_words (i32.const 131072)))
@@ -248,19 +260,38 @@ fn emit_wat_v70_wasi_wrappers(wat: &mut String, used_wasi: &BTreeSet<&'static st
             r#"
   (func $__v70_wasi_http_post (param $cap i64) (param $url i64) (param $body i64) (result i32)
     (local $u_addr i32) (local $b_addr i32)
+    (local $u_ptr i32) (local $u_len i32) (local $b_ptr i32) (local $b_len i32)
     (local $out_ptr i32) (local $out_cap i32) (local $res i64) (local $sh i64)
     (local.set $u_addr (call $__v70_hdr_addr (local.get $url)))
     (local.set $b_addr (call $__v70_hdr_addr (local.get $body)))
+    (local.set $u_ptr (i32.load offset=0 (local.get $u_addr)))
+    (local.set $u_len (i32.load offset=4 (local.get $u_addr)))
+    (local.set $b_ptr (i32.load offset=0 (local.get $b_addr)))
+    (local.set $b_len (i32.load offset=4 (local.get $b_addr)))
     (local.set $out_cap (i32.const 131072))
     (local.set $out_ptr (call $__v70_alloc_words (i32.const 16384)))
     (local.set $res (call $__imp_wasi_http_post
-      (i32.load offset=0 (local.get $u_addr))
-      (i32.load offset=4 (local.get $u_addr))
-      (i32.load offset=0 (local.get $b_addr))
-      (i32.load offset=4 (local.get $b_addr))
+      (local.get $u_ptr)
+      (local.get $u_len)
+      (local.get $b_ptr)
+      (local.get $b_len)
       (local.get $out_ptr)
       (local.get $out_cap)
     ))
+    (if (i64.eq (local.get $res) (i64.const -100))
+      (then
+        (local.set $out_cap (i32.const 1048576))
+        (local.set $out_ptr (call $__v70_alloc_words (i32.const 131072)))
+        (local.set $res (call $__imp_wasi_http_post
+          (local.get $u_ptr)
+          (local.get $u_len)
+          (local.get $b_ptr)
+          (local.get $b_len)
+          (local.get $out_ptr)
+          (local.get $out_cap)
+        ))
+      )
+    )
     (if (result i32) (i64.lt_s (local.get $res) (i64.const 0))
       (then (call $__v70_make_result (i32.const 1) (i64.const 0) (i64.sub (i64.const 0) (local.get $res))))
       (else
@@ -278,7 +309,7 @@ const WASM_V70_CORE_RUNTIME_WAT: &str = r#"
   (func $axiom_v70_reset (export "axiom_v70_reset")
     (global.set $__sp (i32.const 65536))
     (global.set $__hp (i32.const 229376))
-    (global.set $__v70_hdr_next (i32.const 1))
+    (global.set $__v70_hdr_next (global.get $__v70_hdr_base))
     (global.set $__v70_reg_sp (i32.const 1024))
     (global.set $__slice_wp (i32.const 65536))
   )
@@ -333,7 +364,7 @@ const WASM_V70_CORE_RUNTIME_WAT: &str = r#"
 
   (func $__v70_rc_dup (param $h i64)
     (local $addr i32) (local $rc i32)
-    (if (i32.and (i64.gt_u (local.get $h) (i64.const 0)) (i64.lt_u (local.get $h) (i64.extend_i32_u (global.get $__v70_hdr_next))))
+    (if (i32.and (i64.ge_u (local.get $h) (i64.extend_i32_u (global.get $__v70_hdr_base))) (i64.lt_u (local.get $h) (i64.extend_i32_u (global.get $__v70_hdr_next))))
       (then
         (local.set $addr (i32.add (i32.const 393216) (i32.shl (i32.wrap_i64 (local.get $h)) (i32.const 4))))
         (local.set $rc (i32.load offset=12 (local.get $addr)))
@@ -346,7 +377,7 @@ const WASM_V70_CORE_RUNTIME_WAT: &str = r#"
 
   (func $__v70_rc_drop (param $h i64)
     (local $addr i32) (local $rc i32)
-    (if (i32.and (i64.gt_u (local.get $h) (i64.const 0)) (i64.lt_u (local.get $h) (i64.extend_i32_u (global.get $__v70_hdr_next))))
+    (if (i32.and (i64.ge_u (local.get $h) (i64.extend_i32_u (global.get $__v70_hdr_base))) (i64.lt_u (local.get $h) (i64.extend_i32_u (global.get $__v70_hdr_next))))
       (then
         (local.set $addr (i32.add (i32.const 393216) (i32.shl (i32.wrap_i64 (local.get $h)) (i32.const 4))))
         (local.set $rc (i32.load offset=12 (local.get $addr)))

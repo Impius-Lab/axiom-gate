@@ -1,14 +1,21 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  STUDIO_TOKEN_HEADER,
   activateLicense,
+  apiFetch,
   buildSignToolPayload,
+  downloadAuditExport,
   fetchArenaScenarios,
   fetchAuditEntries,
   fetchHealth,
   fetchLicenseStatus,
   fetchMcpConfig,
   fetchTools,
+  getStudioAuthToken,
+  initStudioAuthToken,
+  normalizeToolSummary,
   runArenaScenario,
+  setStudioAuthToken,
   signToolPolicy,
   verifyAuditLedger,
   type FetchLike,
@@ -18,7 +25,11 @@ import {
   inferArenaScenarioCategory,
   parseLockNumber,
 } from "./locks";
-import { WORKSPACE_TOOL_TEMPLATES } from "../data/workspaceTools";
+import {
+  FORBIDDEN_LLM_INPUT_ARGS,
+  WORKSPACE_TOOL_TEMPLATES,
+  toolSummaryToDraft,
+} from "../data/workspaceTools";
 
 function mockJsonFetch(
   status: number,
@@ -244,14 +255,19 @@ describe("Studio API client parsing (live Rust studio.rs envelopes & flat shapes
     const built = buildSignToolPayload({
       tool_path: tpl.tool_path,
       policy_draft: tpl.draft,
-      key_path: "   ",
+      // Runtime-injected disallowed fields must be stripped unconditionally
+      ...({ key_path: "/etc/evil.key", out_dir: "/tmp/evil" } as Record<string, unknown>),
     });
-    expect(built.key_path).toBeUndefined();
+    expect("key_path" in built).toBe(false);
+    expect("out_dir" in built).toBe(false);
+    expect(built.policy_draft.pinned_args).toEqual(tpl.draft.pinned_args);
 
     const rustRes = await signToolPolicy(built, rustSignFetch);
     expect(rustRes.ok).toBe(true);
     expect(capturedBody).not.toContain("env_present");
     expect(capturedBody).not.toContain("key_path");
+    expect(capturedBody).not.toContain("out_dir");
+    expect(capturedBody).toContain("max_refund_cents");
     if (rustRes.ok) {
       expect(rustRes.data.tcb_verify_us).toBe(185);
       expect(rustRes.data.module_blake3).toBe("blake3:998877");
@@ -535,22 +551,30 @@ describe("Studio API client parsing (live Rust studio.rs envelopes & flat shapes
       expect(rustInactive.data.tier).toBe("core");
     }
 
+    let activateBody = "";
     const rustActive = await activateLicense(
       "GATE-PRO-V1.abc.def",
-      undefined,
-      mockJsonFetch(200, {
-        ok: true,
-        license: {
-          active: true,
-          payload: {
-            tier: "pro_all",
-            license_id: "lic_9981",
-            expires_at_ms: 1900000000000,
-          },
-        },
-      }),
+      (async (_url: RequestInfo | URL, init?: RequestInit) => {
+        activateBody = String(init?.body ?? "");
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            license: {
+              active: true,
+              payload: {
+                tier: "pro_all",
+                license_id: "lic_9981",
+                expires_at_ms: 1900000000000,
+              },
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as unknown as FetchLike,
     );
     expect(rustActive.ok).toBe(true);
+    expect(JSON.parse(activateBody)).toEqual({ token: "GATE-PRO-V1.abc.def" });
+    expect(activateBody).not.toContain("pubkey");
     if (rustActive.ok) {
       expect(rustActive.data.licensed).toBe(true);
       expect(rustActive.data.tier).toBe("pro_all");
@@ -560,7 +584,6 @@ describe("Studio API client parsing (live Rust studio.rs envelopes & flat shapes
 
     const rejected = await activateLicense(
       "GATE-PRO-V1.bad.sig",
-      undefined,
       mockJsonFetch(400, { ok: false, error: "Ed25519 signature invalid" }),
     );
     expect(rejected.ok).toBe(false);
@@ -630,5 +653,320 @@ describe("Lock parser & Arena category classification", () => {
     expect(inferArenaScenarioCategory("over_leverage_trade")).toBe("Z3 Math & Secret Guards");
     expect(inferArenaScenarioCategory("tampered_signature")).toBe("Cryptographic Tamper");
     expect(classifyArenaCategory("SSRF & Redirect")).toBe("Network, SSRF & Redirects");
+  });
+});
+
+describe("AG-17: pinned_args, host_state_args round-trip & hardened templates", () => {
+  it("preserves pinned_args, host_state_args, and route content_type across normalizeToolSummary -> toolSummaryToDraft -> buildSignToolPayload", () => {
+    const rawRustTool = {
+      tool_name: "quant_order_guard",
+      pack_tier: "pro_quant",
+      license_unlocked: true,
+      description: "OMS signer-proxy risk guard",
+      entry_function: "submit_guarded_order",
+      manifest_id: "axiom_gate_quant_order_guard_test",
+      module_blake3: "blake3:aabbccddeeff0011",
+      policy_path: "quant_order_guard.gate.policy.json",
+      fuel_limit: 50_000_000,
+      rate_limit_per_minute: 20,
+      allowed_capabilities: ["net.http", "fs.read", "fs.write", "clock"],
+      allow_dirs: ["../data/journals"],
+      allow_hosts: [],
+      allow_routes: [
+        {
+          scheme: "https",
+          method: "POST",
+          host_port: "oms.example.internal:443",
+          path_prefix: "/v1/orders",
+          max_request_bytes: 16384,
+          content_type: "application/json",
+        },
+      ],
+      block_private_ips: true,
+      secret_bindings: [
+        {
+          scheme: "https",
+          host_port: "oms.example.internal:443",
+          path_prefix: "/v1/orders",
+          header_name: "Authorization",
+          env_var: "OMS_SIGNER_PROXY_API_KEY",
+          value_prefix: "Bearer ",
+          env_present: true,
+        },
+      ],
+      input_schema: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          symbol: { type: "string" },
+          side_code: { type: "integer", enum: [1, 2] },
+          notional_usd_cents: { type: "integer", minimum: 1 },
+          leverage_bps: { type: "integer", minimum: 1 },
+        },
+        required: ["symbol", "side_code", "notional_usd_cents", "leverage_bps"],
+      },
+      arg_mapping: [
+        "symbol",
+        "side_code",
+        "notional_usd_cents",
+        "max_position_usd_cents",
+        "leverage_bps",
+        "max_leverage_bps",
+        "daily_loss_usd_cents",
+        "max_daily_drawdown_cents",
+        "exchange_url",
+        "journal_path",
+      ],
+      pinned_args: {
+        max_position_usd_cents: 500000,
+        max_leverage_bps: 50000,
+        max_daily_drawdown_cents: 25000,
+        exchange_url: "https://oms.example.internal/v1/orders",
+        journal_path: "quant_order_journal.jsonl",
+      },
+      host_state_args: {
+        daily_loss_usd_cents: {
+          path: "../data/state/quant_risk_state.json",
+          format: "u64_json",
+          json_pointer: "/daily_loss_usd_cents",
+          max_age_ms: 300000,
+        },
+      },
+      signer_public_key: "ed25519:112233",
+    };
+
+    const summary = normalizeToolSummary(rawRustTool);
+    expect(summary).not.toBeNull();
+    expect(summary!.pinned_args).toEqual(rawRustTool.pinned_args);
+    expect(summary!.host_state_args).toEqual(rawRustTool.host_state_args);
+    expect(summary!.sandbox.allow_routes[0].content_type).toBe("application/json");
+
+    const { toolPath, draft } = toolSummaryToDraft(summary!);
+    expect(draft.pinned_args).toEqual(rawRustTool.pinned_args);
+    expect(draft.host_state_args).toEqual(rawRustTool.host_state_args);
+    expect(draft.sandbox.allow_routes[0].content_type).toBe("application/json");
+
+    // Verify deep clone isolation between summary and draft
+    (draft.pinned_args as Record<string, unknown>).max_leverage_bps = 25000;
+    expect(summary!.pinned_args?.max_leverage_bps).toBe(50000);
+    (draft.pinned_args as Record<string, unknown>).max_leverage_bps = 50000;
+
+    const payload = buildSignToolPayload({
+      tool_path: toolPath,
+      policy_draft: draft,
+    });
+    expect(payload.policy_draft.pinned_args).toEqual(rawRustTool.pinned_args);
+    expect(payload.policy_draft.host_state_args).toEqual(rawRustTool.host_state_args);
+    expect(payload.policy_draft.sandbox.allow_routes[0].content_type).toBe(
+      "application/json",
+    );
+    expect("key_path" in payload).toBe(false);
+    expect("out_dir" in payload).toBe(false);
+  });
+
+  it("ensures NONE of WORKSPACE_TOOL_TEMPLATES expose security ceilings, URLs, or host state in input_schema", () => {
+    const forbidden = new Set<string>(FORBIDDEN_LLM_INPUT_ARGS);
+
+    for (const tpl of WORKSPACE_TOOL_TEMPLATES) {
+      const schema = tpl.draft.input_schema as {
+        properties?: Record<string, unknown>;
+        required?: string[];
+        additionalProperties?: boolean;
+      };
+      const propKeys = Object.keys(schema.properties ?? {});
+      const requiredKeys = schema.required ?? [];
+
+      expect(schema.additionalProperties, `${tpl.tool_name} additionalProperties`).toBe(false);
+
+      for (const key of propKeys) {
+        expect(
+          forbidden.has(key),
+          `${tpl.tool_name} exposed forbidden arg '${key}' in input_schema.properties`,
+        ).toBe(false);
+      }
+      for (const key of requiredKeys) {
+        expect(
+          forbidden.has(key),
+          `${tpl.tool_name} exposed forbidden arg '${key}' in input_schema.required`,
+        ).toBe(false);
+      }
+
+      // Pinned and host-state keys must be mapped in arg_mapping and absent from input_schema
+      for (const key of Object.keys(tpl.draft.pinned_args ?? {})) {
+        expect(tpl.draft.arg_mapping).toContain(key);
+        expect(propKeys).not.toContain(key);
+        expect(requiredKeys).not.toContain(key);
+      }
+      for (const key of Object.keys(tpl.draft.host_state_args ?? {})) {
+        expect(tpl.draft.arg_mapping).toContain(key);
+        expect(propKeys).not.toContain(key);
+        expect(requiredKeys).not.toContain(key);
+      }
+
+      // Segregated data dirs: no tool may ever list ../data/state in allow_dirs
+      for (const dir of tpl.draft.sandbox.allow_dirs) {
+        expect(dir).not.toContain("data/state");
+        expect(dir).not.toContain("quant_risk_state");
+      }
+    }
+
+    const byName = new Map(WORKSPACE_TOOL_TEMPLATES.map((t) => [t.tool_name, t]));
+
+    expect(byName.get("secret_safe_reader")?.draft.sandbox.allow_dirs).toEqual([
+      "../data/input",
+    ]);
+    expect(byName.get("csv_pii_reader")?.draft.sandbox.allow_dirs).toEqual([
+      "../data/input",
+    ]);
+    expect(byName.get("jailed_report_writer")?.draft.sandbox.allow_dirs).toEqual([
+      "../data/reports",
+    ]);
+    expect(byName.get("jailed_report_writer")?.draft.pinned_args).toEqual({
+      max_bytes: 65536,
+    });
+
+    const webhook = byName.get("allowlisted_webhook_sender")!.draft;
+    expect(webhook.pinned_args?.webhook_url).toBeTypeOf("string");
+    expect(webhook.pinned_args?.max_bytes).toBe(2048);
+    expect(webhook.sandbox.secret_bindings).toEqual([]);
+
+    const refund = byName.get("capped_refund_guard")!.draft;
+    expect(refund.sandbox.allow_dirs).toEqual(["../data/journals"]);
+    expect(refund.sandbox.allow_routes[0].content_type).toBe(
+      "application/x-www-form-urlencoded",
+    );
+    expect(refund.pinned_args).toEqual({
+      max_refund_cents: 50000,
+      billing_url: "https://api.stripe.com/v1/refunds",
+      journal_path: "refund_journal.jsonl",
+    });
+
+    const quant = byName.get("quant_order_guard")!.draft;
+    expect(quant.sandbox.allow_dirs).toEqual(["../data/journals"]);
+    expect(quant.sandbox.allow_routes[0].host_port).toBe("oms.example.internal:443");
+    expect(quant.sandbox.allow_routes[0].path_prefix).toBe("/v1/orders");
+    expect(JSON.stringify(quant)).not.toContain("api.hyperliquid.xyz");
+    expect(quant.pinned_args).toEqual({
+      max_position_usd_cents: 500000,
+      max_leverage_bps: 50000,
+      max_daily_drawdown_cents: 25000,
+      exchange_url: "https://oms.example.internal/v1/orders",
+      journal_path: "quant_order_journal.jsonl",
+    });
+    expect(quant.host_state_args).toEqual({
+      daily_loss_usd_cents: {
+        path: "../data/state/quant_risk_state.json",
+        format: "u64_json",
+        json_pointer: "/daily_loss_usd_cents",
+      },
+    });
+
+    const github = byName.get("github_devops_guard")!.draft;
+    expect(github.sandbox.allow_dirs).toEqual(["../data/input"]);
+    expect(github.pinned_args?.repo_api_base).toBeTypeOf("string");
+    expect(github.pinned_args?.max_body_bytes).toBe(4096);
+    expect(github.arg_mapping).toContain("repo_api_base");
+    expect(github.arg_mapping).not.toContain("api_url");
+  });
+});
+
+describe("AG-08: Studio auth token discovery, URL scrubbing & POST header invariants", () => {
+  const originalWindow = (globalThis as Record<string, unknown>).window;
+  const originalDocument = (globalThis as Record<string, unknown>).document;
+
+  afterEach(() => {
+    setStudioAuthToken(null);
+    if (originalWindow === undefined) {
+      delete (globalThis as Record<string, unknown>).window;
+    } else {
+      (globalThis as Record<string, unknown>).window = originalWindow;
+    }
+    if (originalDocument === undefined) {
+      delete (globalThis as Record<string, unknown>).document;
+    } else {
+      (globalThis as Record<string, unknown>).document = originalDocument;
+    }
+  });
+
+  it("reads token from <meta name='axiom-studio-token'> and attaches X-Axiom-Studio-Token + Content-Type on POST", async () => {
+    (globalThis as Record<string, unknown>).document = {
+      querySelector: (selector: string) =>
+        selector === 'meta[name="axiom-studio-token"]'
+          ? { getAttribute: (attr: string) => (attr === "content" ? "meta-csprng-token-99" : null) }
+          : null,
+    };
+
+    expect(initStudioAuthToken()).toBe("meta-csprng-token-99");
+    expect(getStudioAuthToken()).toBe("meta-csprng-token-99");
+
+    const seenHeaders: Array<Record<string, string>> = [];
+    const spyFetch: FetchLike = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      seenHeaders.push((init?.headers ?? {}) as Record<string, string>);
+      return new Response(JSON.stringify({ ok: true, results: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as FetchLike;
+
+    await fetchHealth(spyFetch);
+    await apiFetch("/api/arena/run", { method: "POST" }, spyFetch);
+
+    expect(seenHeaders).toHaveLength(2);
+    expect(seenHeaders[0][STUDIO_TOKEN_HEADER]).toBe("meta-csprng-token-99");
+    expect(seenHeaders[1][STUDIO_TOKEN_HEADER]).toBe("meta-csprng-token-99");
+    expect(seenHeaders[1]["Content-Type"]).toBe("application/json");
+  });
+
+  it("extracts ?token= into module memory and immediately scrubs it via window.history.replaceState", async () => {
+    const replaceState = vi.fn();
+    const localStorageSetItem = vi.fn();
+    (globalThis as Record<string, unknown>).window = {
+      location: {
+        pathname: "/studio",
+        search: "?tab=vault&token=dev-ephemeral-token-42&view=compact",
+        hash: "#top",
+      },
+      history: {
+        state: { idx: 0 },
+        replaceState,
+      },
+      localStorage: { setItem: localStorageSetItem },
+    };
+
+    const resolved = initStudioAuthToken();
+    expect(resolved).toBe("dev-ephemeral-token-42");
+    expect(replaceState).toHaveBeenCalledTimes(1);
+    expect(replaceState).toHaveBeenCalledWith(
+      { idx: 0 },
+      "",
+      "/studio?tab=vault&view=compact#top",
+    );
+    expect(localStorageSetItem).not.toHaveBeenCalled();
+
+    let capturedHeaders: Record<string, string> = {};
+    const captureFetch: FetchLike = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
+      return new Response(JSON.stringify({ ok: true, results: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as FetchLike;
+
+    await runArenaScenario("all", captureFetch);
+    expect(capturedHeaders[STUDIO_TOKEN_HEADER]).toBe("dev-ephemeral-token-42");
+    expect(capturedHeaders["Content-Type"]).toBe("application/json");
+
+    // Verify GET /api/audit/export also attaches X-Axiom-Studio-Token
+    let exportHeaders: Record<string, string> = {};
+    const exportFailFetch: FetchLike = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      exportHeaders = (init?.headers ?? {}) as Record<string, string>;
+      return new Response(JSON.stringify({ ok: false, error: "unauthorized test" }), {
+        status: 401,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as FetchLike;
+    const exportRes = await downloadAuditExport("json", exportFailFetch);
+    expect(exportRes.ok).toBe(false);
+    expect(exportHeaders[STUDIO_TOKEN_HEADER]).toBe("dev-ephemeral-token-42");
   });
 });

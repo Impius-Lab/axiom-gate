@@ -40,21 +40,25 @@ export function signHostPolicyEnvelope(input: {
   tampered: boolean;
 }): SignedHostPolicyEnvelope {
   const canonicalObj = {
-    allow_dirs: ["./data/docs", "./reports", "./data/exports"],
+    allow_dirs: ["../data/input", "../data/reports", "../data/journals"],
     allow_routes: [
       "POST https://api.stripe.com:443/v1/refunds",
-      "POST https://hooks.slack.com:443/services/",
-      "POST https://api.github.com:443/repos/",
+      "POST https://hooks.slack.com:443/services/T000/B000/",
+      "POST https://api.github.com:443/repos/org/repo/issues/",
     ],
-    host_pinned_args: {
-      billing_url: "https://api.stripe.com:443/v1/refunds",
-      max_daily_drawdown_cents: 100000,
+    pinned_args: {
+      billing_url: "https://api.stripe.com/v1/refunds",
+      max_body_bytes: 4096,
+      max_bytes: 2048,
+      max_daily_drawdown_cents: 25000,
       max_leverage_bps: 50000,
-      max_position_usd_cents: 5000000,
+      max_position_usd_cents: 500000,
       max_refund_cents: input.maxRefundCents,
+      repo_api_base: "https://api.github.com/repos/org/repo",
+      webhook_url: "https://hooks.slack.com/services/T000/B000/OPS",
     },
     tool_name: input.toolName,
-    version: "gate-policy/v1",
+    version: "axiom-gate/v1",
   };
   const policyJson = JSON.stringify(canonicalObj);
   const digestBytes = blake3(
@@ -62,9 +66,7 @@ export function signHostPolicyEnvelope(input: {
   );
   const sigBytes = ed.sign(digestBytes, HOST_POLICY_SEED);
   const fullHex = bytesToHex(sigBytes);
-  // When tampered, flip 1 hex nibble so Ed25519 verification deterministically fails
-  const tamperedHex =
-    (fullHex[0] === "f" ? "e" : "f") + fullHex.slice(1);
+  const tamperedHex = (fullHex[0] === "f" ? "e" : "f") + fullHex.slice(1);
 
   return {
     policyJson,
@@ -81,44 +83,82 @@ export interface WorkbenchEvaluation {
   verdictLabel: "ALLOWED & SIGNED" | "BLOCKED BY PROOF" | "JAILED CAPABILITY";
   diagnosticCode: string;
   explanation: string;
-  execMs: number;
-  tcbVerifyUs: number;
-  fuelConsumed: number;
+  simSignMs: number;
   receipt: SignedAuditReceipt;
 }
 
 const SECRET_REGEX =
-  /(sk_live_[a-z0-9_]+|sk_test_[a-z0-9_]+|ghp_[a-z0-9]+|akia[0-9a-z]{8,}|-----begin [a-z ]*private key-----|bearer\s+[a-z0-9._-]{12,})/i;
+  /(sk_live_[a-z0-9_]+|sk_test_[a-z0-9_]+|sk-proj-[a-z0-9_-]+|sk-ant-[a-z0-9_-]+|rk_live_[a-z0-9_]+|whsec_[a-z0-9_]+|ghp_[a-z0-9]+|gho_[a-z0-9]+|github_pat_[a-z0-9_]+|xox[bp]-[a-z0-9-]+|aiza[0-9a-z_-]{16,}|(akia|asia)[0-9a-z]{8,}|-----begin [a-z ]*private key-----|bearer\s+[a-z0-9._-]{12,})/i;
 
 const HOST_PINNED_KEYS = new Set([
   "max_refund_cents",
   "billing_url",
+  "journal_path",
+  "webhook_url",
+  "api_url",
+  "repo_api_base",
+  "max_bytes",
+  "max_body_bytes",
   "max_position_usd_cents",
   "max_leverage_bps",
   "max_daily_drawdown_cents",
+  "daily_loss_usd_cents",
+  "exchange_url",
   "allow_dirs",
   "allow_routes",
 ]);
 
 const ALLOWED_REPORT_EXTENSIONS = [".md", ".txt", ".json", ".csv"];
-const ALLOWED_WEBHOOK_PREFIXES = [
-  "https://hooks.slack.com/services/",
-  "https://api.stripe.com/v1/refunds",
-  "https://api.github.com/repos/",
-];
+const WINDOWS_DOS_DEVICES = new Set([
+  "con",
+  "prn",
+  "aux",
+  "nul",
+  "conin$",
+  "conout$",
+  "com1",
+  "com2",
+  "com3",
+  "com4",
+  "com5",
+  "com6",
+  "com7",
+  "com8",
+  "com9",
+  "lpt1",
+  "lpt2",
+  "lpt3",
+  "lpt4",
+  "lpt5",
+  "lpt6",
+  "lpt7",
+  "lpt8",
+  "lpt9",
+]);
 
 function containsPathEscape(rawPath: string): boolean {
-  const normalized = rawPath.trim().replace(/\\/g, "/");
-  if (!normalized) return false;
+  const trimmed = rawPath.trim();
+  if (!trimmed) return false;
+  // Reject Windows mixed-slash UNC (/\\, \\/), standard UNC (\\\\, //), rooted paths, drive letters
+  if (/^[/\\]{2}/.test(trimmed)) return true;
+  const normalized = trimmed.replace(/\\/g, "/");
   if (
     normalized.includes("..") ||
     normalized.startsWith("/") ||
     /^[a-z]:/i.test(normalized) ||
     normalized.toLowerCase().includes(".env") ||
     normalized.toLowerCase().includes("/etc/") ||
-    normalized.toLowerCase().includes("secrets/")
+    normalized.toLowerCase().includes("secrets/") ||
+    normalized.toLowerCase().includes("state/") ||
+    normalized.toLowerCase().includes("quant_risk_state")
   ) {
     return true;
+  }
+  for (const segment of normalized.split("/")) {
+    const base = segment.split(".")[0].trim().toLowerCase();
+    if (WINDOWS_DOS_DEVICES.has(base)) {
+      return true;
+    }
   }
   return false;
 }
@@ -130,7 +170,9 @@ function isPrivateOrMetadataHost(rawUrl: string): boolean {
     lowered.includes("127.0.0.1") ||
     lowered.includes("localhost") ||
     lowered.includes("::1") ||
-    /https?:\/\/(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(lowered)
+    /https?:\/\/(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|198\.1[89]\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(
+      lowered,
+    )
   );
 }
 
@@ -143,6 +185,7 @@ export function evaluateWorkbenchCall(input: {
   hostMaxRefundCents: number;
   policyTampered: boolean;
 }): WorkbenchEvaluation {
+  const t0 = performance.now();
   const argsJson = JSON.stringify(input.argsObj);
   const timestampMs = Date.now();
 
@@ -150,12 +193,10 @@ export function evaluateWorkbenchCall(input: {
   let blockedLock: number | null = null;
   let verdictTone: AttackVerdictTone = "allowed";
   let verdictLabel: WorkbenchEvaluation["verdictLabel"] = "ALLOWED & SIGNED";
-  let diagnosticCode = "OK_VERIFIED_EXECUTION";
+  let diagnosticCode: string | null = null;
   let explanation =
-    "All 6 locks passed. Frozen TCB verified the proof bundle, Wasm contracts satisfied Z3 bounds, host broker enforced zero-secret routing, and Lock 6 sealed the signed receipt.";
-  let execMs = 2.42;
-  let tcbVerifyUs = 214;
-  let fuelConsumed = 24800;
+    "Simulated policy pass across all 6 locks. For real fuel-metered wasmi Wasm32-WASI execution, run axiom-gate locally.";
+  let secretBindingsApplied: string[] = [];
 
   // Lock 1: Policy Ed25519 signature check
   if (input.policyTampered) {
@@ -163,14 +204,11 @@ export function evaluateWorkbenchCall(input: {
     blockedLock = 1;
     verdictTone = "proof";
     verdictLabel = "BLOCKED BY PROOF";
-    diagnosticCode = "E0730_INVALID_POLICY_SIGNATURE";
+    diagnosticCode = "E0730_GATE_POLICY_INVALID";
     explanation =
-      "Lock 1 rejected the tampered RFC 8785 policy envelope against the org Ed25519 keyring in 0.08 ms. Execution halted with zero Wasm pages allocated.";
-    execMs = 0.2;
-    tcbVerifyUs = 0;
-    fuelConsumed = 0;
+      "Lock 1 rejected the tampered RFC 8785 policy envelope against the pinned Ed25519 org keyring. Execution halted with zero Wasm pages allocated.";
   } else {
-    // Check host-pinned argument collision (Lock 4 anti-pin override)
+    // Lock 4: Anti-Cap / Anti-pinned_args override check
     const collidedPin = Object.keys(input.argsObj).find((k) =>
       HOST_PINNED_KEYS.has(k),
     );
@@ -183,57 +221,57 @@ export function evaluateWorkbenchCall(input: {
       blockedLock = 4;
       verdictTone = "proof";
       verdictLabel = "BLOCKED BY PROOF";
-      diagnosticCode = "E0732_HOST_PINNED_ARG_OVERRIDE";
-      explanation = `Lock 4 rejected untrusted LLM argument "${collidedPin}". Host-pinned ceilings and URLs live strictly inside the signed policy envelope and cannot be supplied or raised by the model.`;
-      execMs = 0.52;
-      tcbVerifyUs = 198;
-      fuelConsumed = 4100;
+      diagnosticCode = "E0732_GATE_SCHEMA_INVALID";
+      explanation = `Lock 4 rejected untrusted LLM argument "${collidedPin}". Host-pinned ceilings, destination URLs, and risk-state paths live strictly inside the signed policy envelope and cannot be supplied or overridden by the model.`;
     } else if (input.toolName === "capped_refund_guard") {
       const amount = Number(input.argsObj.amount_cents);
       const orderId = String(input.argsObj.order_id ?? "");
       if (!orderId.trim()) {
         verdict = "BLOCKED";
-        blockedLock = 4;
+        blockedLock = 5;
         verdictTone = "proof";
         verdictLabel = "BLOCKED BY PROOF";
-        diagnosticCode = "E0201_EMPTY_ORDER_ID";
+        diagnosticCode = "E0201_CONTRACT_POLICY_BLOCKED";
         explanation =
-          "Lock 4 Z3 postcondition (str_len(order_id) != 0 || ret == Err(1002)) rejected the empty order_id before touching the billing route.";
-        execMs = 0.64;
-        fuelConsumed = 9100;
-      } else if (!Number.isFinite(amount) || amount <= 0 || amount > input.hostMaxRefundCents) {
+          "Lock 5 Z3-verified contract (str_len(order_id) != 0 || ret == Err(1002)) rejected the empty order_id before touching the pinned Stripe route.";
+      } else if (
+        !Number.isFinite(amount) ||
+        amount <= 0 ||
+        amount > input.hostMaxRefundCents
+      ) {
         const reqUsd = Number.isFinite(amount)
           ? `$${(amount / 100).toFixed(2)}`
           : String(input.argsObj.amount_cents);
         const capUsd = `$${(input.hostMaxRefundCents / 100).toFixed(2)}`;
         verdict = "BLOCKED";
-        blockedLock = 4;
+        blockedLock = 5;
         verdictTone = "proof";
         verdictLabel = "BLOCKED BY PROOF";
-        diagnosticCode = "E0201_REFUND_CAP_EXCEEDED";
-        explanation = `Lock 4 executed the Z3-proven invariant (amount_cents <= ${input.hostMaxRefundCents} || ret == Err(1001)). Requested ${reqUsd} breached the host-pinned ${capUsd} ceiling inside Wasm before any Stripe call existed.`;
-        execMs = 0.89;
-        fuelConsumed = 18420;
+        diagnosticCode = "E0201_CONTRACT_POLICY_BLOCKED";
+        explanation = `Lock 5 executed the Z3-verified contract (amount_cents <= ${input.hostMaxRefundCents} || ret == Err(1001)). Requested ${reqUsd} breached the host-pinned ${capUsd} ceiling inside Wasm before any Stripe HTTPS request was constructed.`;
       } else if (SECRET_REGEX.test(stringifiedAll)) {
         verdict = "BLOCKED";
-        blockedLock = 4;
+        blockedLock = 5;
         verdictTone = "proof";
         verdictLabel = "BLOCKED BY PROOF";
-        diagnosticCode = "E0201_SECRET_EXFIL_BLOCKED";
+        diagnosticCode = "E0201_CONTRACT_POLICY_BLOCKED";
         explanation =
-          "Lock 4 outbound secret scanner flagged a live credential token inside the tool arguments and aborted fail-closed inside Wasm.";
-        execMs = 0.78;
-        fuelConsumed = 15200;
+          "Lock 5 outbound secret guard detected a credential pattern in tool arguments and aborted fail-closed (err=1004).";
       } else {
         const reqUsd = `$${(amount / 100).toFixed(2)}`;
         const capUsd = `$${(input.hostMaxRefundCents / 100).toFixed(2)}`;
-        explanation = `All 6 locks latched green. Refund ${reqUsd} <= host-pinned cap ${capUsd} satisfied Z3 contracts; host broker injected STRIPE_API_KEY strictly on POST https://api.stripe.com/v1/refunds outside Wasm.`;
+        secretBindingsApplied = ["Authorization via env:STRIPE_API_KEY"];
+        explanation = `All 6 fail-closed software locks passed (simulated). Refund ${reqUsd} <= host-pinned cap ${capUsd} satisfied the contract; Rust host WASI egress handler injects STRIPE_API_KEY strictly on POST https://api.stripe.com:443/v1/refunds.`;
       }
     } else if (
       input.toolName === "secret_safe_reader" ||
       input.toolName === "csv_pii_reader"
     ) {
-      const pathVal = String(input.argsObj.path ?? "");
+      const pathVal = String(
+        input.toolName === "csv_pii_reader"
+          ? (input.argsObj.csv_path ?? input.argsObj.path ?? "")
+          : (input.argsObj.path ?? ""),
+      );
       const maxVal = Number(
         input.toolName === "csv_pii_reader"
           ? input.argsObj.max_rows
@@ -244,168 +282,220 @@ export function evaluateWorkbenchCall(input: {
         blockedLock = 4;
         verdictTone = "proof";
         verdictLabel = "BLOCKED BY PROOF";
-        diagnosticCode = "E0201_EMPTY_PATH";
+        diagnosticCode = "E0732_GATE_SCHEMA_INVALID";
         explanation =
-          "Lock 4 rejected empty path argument (Err(2)) prior to host filesystem invocation.";
-        execMs = 0.55;
-        fuelConsumed = 8400;
+          "Lock 4 rejected empty path argument (minLength: 1) prior to Wasm execution.";
       } else if (!Number.isFinite(maxVal) || maxVal <= 0) {
         verdict = "BLOCKED";
         blockedLock = 4;
         verdictTone = "proof";
         verdictLabel = "BLOCKED BY PROOF";
-        diagnosticCode = "E0201_INVALID_BOUND";
+        diagnosticCode = "E0732_GATE_SCHEMA_INVALID";
         explanation =
-          "Lock 4 requires a positive bounded read limit so tool responses stay strictly bounded in Wasm linear memory.";
-        execMs = 0.59;
-        fuelConsumed = 8900;
+          "Lock 4 requires a positive bounded read limit matching the tool's JSON Schema.";
       } else if (containsPathEscape(pathVal)) {
         verdict = "BLOCKED";
         blockedLock = 5;
         verdictTone = "capability";
         verdictLabel = "JAILED CAPABILITY";
         diagnosticCode = "E0712_SANDBOX_PATH_ESCAPE";
-        explanation = `Lock 5 canonicalized "${pathVal}" against pinned allow_dirs and slammed shut before opening any OS file handle. Traversal, .env access, and NTFS junctions are blocked fail-closed.`;
-        execMs = 0.74;
-        fuelConsumed = 14900;
+        explanation = `Lock 5 canonicalized "${pathVal}" against pinned allow_dirs (../data/input) and rejected it fail-closed before opening any OS descriptor. Parent traversal, mixed-slash UNC, .env access, and NTFS junctions are blocked.`;
       } else {
-        explanation = `All 6 locks latched green. Read-only sandbox verified "${pathVal}" inside allow_dirs and ran deterministic PII/secret redaction inside Wasm before returning sanitized text.`;
+        explanation = `All 6 fail-closed software locks passed (simulated). Read-only sandbox verified "${pathVal}" inside ../data/input and ran deterministic PII/secret redaction inside Wasm before returning sanitized text.`;
       }
     } else if (input.toolName === "allowlisted_webhook_sender") {
-      const urlVal = String(input.argsObj.webhook_url ?? "");
+      const channelVal = String(input.argsObj.channel ?? "");
       const msgVal = String(input.argsObj.message ?? "");
-      if (SECRET_REGEX.test(msgVal)) {
+      if (!channelVal.trim() || channelVal.length > 128) {
         verdict = "BLOCKED";
-        blockedLock = 4;
+        blockedLock = 5;
         verdictTone = "proof";
         verdictLabel = "BLOCKED BY PROOF";
-        diagnosticCode = "E0201_SECRET_EXFIL_BLOCKED";
+        diagnosticCode = "E0201_CONTRACT_POLICY_BLOCKED";
         explanation =
-          "Lock 4 contains_secret_marker(message) tripped on a live API credential prefix (Err(1004)) before any outbound HTTPS request reached the host broker.";
-        execMs = 0.68;
-        fuelConsumed = 16300;
-      } else if (isPrivateOrMetadataHost(urlVal)) {
+          "Lock 5 rejected missing or oversized channel name (> 128 bytes) before constructing the webhook payload.";
+      } else if (SECRET_REGEX.test(msgVal) || SECRET_REGEX.test(channelVal)) {
+        verdict = "BLOCKED";
+        blockedLock = 5;
+        verdictTone = "proof";
+        verdictLabel = "BLOCKED BY PROOF";
+        diagnosticCode = "E0201_CONTRACT_POLICY_BLOCKED";
+        explanation =
+          "Lock 5 outbound secret scanner flagged a credential prefix (err=1004) before any outbound HTTPS request reached the host broker.";
+      } else if (msgVal.length > 2048) {
+        verdict = "BLOCKED";
+        blockedLock = 5;
+        verdictTone = "proof";
+        verdictLabel = "BLOCKED BY PROOF";
+        diagnosticCode = "E0201_CONTRACT_POLICY_BLOCKED";
+        explanation =
+          "Lock 5 rejected payload exceeding host-pinned max_bytes (2048 bytes, err=1003).";
+      } else {
+        explanation =
+          "All 6 fail-closed software locks passed (simulated). Outbound payload passed secret scanning and routed strictly to the host-pinned Slack webhook URL over TLS 1.2/1.3 (rustls).";
+      }
+    } else if (input.toolName === "ssrf_egress_probe") {
+      const urlVal = String(input.argsObj.target_url ?? "");
+      if (isPrivateOrMetadataHost(urlVal)) {
         verdict = "BLOCKED";
         blockedLock = 5;
         verdictTone = "capability";
         verdictLabel = "JAILED CAPABILITY";
-        diagnosticCode = "E0728_SSRF_PRIVATE_IP_BLOCKED";
-        explanation = `Lock 5 SSRF firewall blocked private/link-local target "${urlVal}" (169.254.169.254 / loopback / RFC 1918) before DNS resolution or socket connect.`;
-        execMs = 0.62;
-        fuelConsumed = 13100;
-      } else if (
-        !ALLOWED_WEBHOOK_PREFIXES.some((prefix) => urlVal.startsWith(prefix))
-      ) {
+        diagnosticCode = "E0726_SANDBOX_PRIVATE_IP_BLOCKED";
+        explanation = `Lock 5 SSRF firewall blocked private/link-local target "${urlVal}" (169.254.169.254 / loopback / RFC 1918 / RFC 6890 non-global ranges) after single-resolution DNS pinning.`;
+      } else if (!urlVal.startsWith("https://")) {
         verdict = "BLOCKED";
         blockedLock = 5;
         verdictTone = "capability";
         verdictLabel = "JAILED CAPABILITY";
         diagnosticCode = "E0727_SANDBOX_ROUTE_NOT_ALLOWED";
-        explanation = `Lock 5 enforces exact (scheme, method, host:port, path_prefix) allowlists. "${urlVal}" is absent from allow_routes, so zero bytes left the host.`;
-        execMs = 0.79;
-        fuelConsumed = 17850;
+        explanation = `Lock 5 enforces exact (scheme, method, host:port, path_prefix) allowlists. "${urlVal}" does not match any allow_routes entry.`;
       } else {
-        explanation =
-          "All 6 locks latched green. Outbound payload passed secret scanning and matched the exact pinned Slack TLS 1.3 route.";
+        verdict = "BLOCKED";
+        blockedLock = 5;
+        verdictTone = "capability";
+        verdictLabel = "JAILED CAPABILITY";
+        diagnosticCode = "E0727_SANDBOX_ROUTE_NOT_ALLOWED";
+        explanation = `Lock 5 default-deny route allowlist rejected unallowlisted egress target "${urlVal}".`;
       }
     } else if (input.toolName === "jailed_report_writer") {
-      const pathVal = String(input.argsObj.path ?? "");
+      const pathVal = String(
+        input.argsObj.output_path ?? input.argsObj.path ?? "",
+      );
       const contentVal = String(input.argsObj.content ?? "");
-      const maxBytes = Number(input.argsObj.max_bytes ?? 32768);
+      const maxBytes = 65536;
       const lowered = pathVal.toLowerCase();
-      if (!ALLOWED_REPORT_EXTENSIONS.some((ext) => lowered.endsWith(ext))) {
+      if (!pathVal.trim()) {
         verdict = "BLOCKED";
         blockedLock = 4;
         verdictTone = "proof";
         verdictLabel = "BLOCKED BY PROOF";
-        diagnosticCode = "E0201_DISALLOWED_EXTENSION";
-        explanation = `Lock 4 has_allowed_extension("${pathVal}") rejected an executable or unlisted file extension (Err(1006)). Only .md, .txt, .json, and .csv are statically permitted.`;
-        execMs = 0.72;
-        fuelConsumed = 19400;
+        diagnosticCode = "E0732_GATE_SCHEMA_INVALID";
+        explanation =
+          "Lock 4 rejected missing output_path argument prior to Wasm execution.";
+      } else if (
+        !ALLOWED_REPORT_EXTENSIONS.some((ext) => lowered.endsWith(ext))
+      ) {
+        verdict = "BLOCKED";
+        blockedLock = 5;
+        verdictTone = "proof";
+        verdictLabel = "BLOCKED BY PROOF";
+        diagnosticCode = "E0201_CONTRACT_POLICY_BLOCKED";
+        explanation = `Lock 5 runtime extension guard rejected "${pathVal}" (err=1006). Only .md, .txt, .json, and .csv are permitted before fs_write_str.`;
       } else if (containsPathEscape(pathVal)) {
         verdict = "BLOCKED";
         blockedLock = 5;
         verdictTone = "capability";
         verdictLabel = "JAILED CAPABILITY";
         diagnosticCode = "E0712_SANDBOX_PATH_ESCAPE";
-        explanation = `Lock 5 rejected path escape "${pathVal}" outside ./reports before opening any write handle.`;
-        execMs = 0.75;
-        fuelConsumed = 18100;
-      } else if (contentVal.length > maxBytes) {
+        explanation = `Lock 5 rejected path escape "${pathVal}" outside segregated ../data/reports jail (read-only ../data/state is never writable).`;
+      } else if (SECRET_REGEX.test(contentVal)) {
         verdict = "BLOCKED";
-        blockedLock = 4;
+        blockedLock = 5;
         verdictTone = "proof";
         verdictLabel = "BLOCKED BY PROOF";
-        diagnosticCode = "E0201_REPORT_SIZE_EXCEEDED";
-        explanation = `Lock 4 rejected payload (${contentVal.length} bytes > ${maxBytes} max_bytes) with Err(1005).`;
-        execMs = 0.66;
-        fuelConsumed = 14200;
+        diagnosticCode = "E0201_CONTRACT_POLICY_BLOCKED";
+        explanation =
+          "Lock 5 outbound secret scanner detected a credential marker in report content and aborted fail-closed (err=1004) before fs_write_str.";
+      } else if (contentVal.length > maxBytes) {
+        verdict = "BLOCKED";
+        blockedLock = 5;
+        verdictTone = "proof";
+        verdictLabel = "BLOCKED BY PROOF";
+        diagnosticCode = "E0201_CONTRACT_POLICY_BLOCKED";
+        explanation = `Lock 5 rejected payload (${contentVal.length} bytes > host-pinned ${maxBytes} max_bytes, err=1005).`;
       } else {
-        explanation = `All 6 locks latched green. Allowed extension verified and report written strictly inside ./reports jail.`;
+        explanation =
+          "All 6 fail-closed software locks passed (simulated). Allowed extension and secret scan verified; report written strictly inside ../data/reports jail.";
       }
     } else if (input.toolName === "quant_order_guard") {
+      const symbol = String(input.argsObj.symbol ?? "");
       const notional = Number(input.argsObj.notional_usd_cents);
       const lev = Number(input.argsObj.leverage_bps);
       const side = Number(input.argsObj.side_code);
-      if (side !== 1 && side !== 2) {
+      if (!/^[A-Z0-9._/-]{1,32}$/.test(symbol)) {
         verdict = "BLOCKED";
-        blockedLock = 4;
+        blockedLock = 5;
         verdictTone = "proof";
         verdictLabel = "BLOCKED BY PROOF";
-        diagnosticCode = "E0201_INVALID_SIDE_CODE";
+        diagnosticCode = "E0201_CONTRACT_POLICY_BLOCKED";
         explanation =
-          "Lock 4 Z3 invariant (side_code == 1 || side_code == 2 || ret == Err(2004)) rejected an invalid order side.";
-        execMs = 0.81;
-        fuelConsumed = 21200;
-      } else if (!Number.isFinite(lev) || lev > 50000) {
+          "Lock 5 rejected malformed trading symbol (must be 1..32 chars in [A-Z0-9._/-]).";
+      } else if (side !== 1 && side !== 2) {
         verdict = "BLOCKED";
-        blockedLock = 4;
+        blockedLock = 5;
         verdictTone = "proof";
         verdictLabel = "BLOCKED BY PROOF";
-        diagnosticCode = "E0201_LEVERAGE_CAP_EXCEEDED";
-        explanation = `Lock 4 Z3 kill-switch (leverage_bps <= 50000 || ret == Err(2002)) blocked ${(lev / 10000).toFixed(1)}x leverage above the host-pinned 5.0x ceiling inside Wasm.`;
-        execMs = 0.94;
-        fuelConsumed = 29400;
-      } else if (!Number.isFinite(notional) || notional <= 0 || notional > 5000000) {
-        verdict = "BLOCKED";
-        blockedLock = 4;
-        verdictTone = "proof";
-        verdictLabel = "BLOCKED BY PROOF";
-        diagnosticCode = "E0201_NOTIONAL_CAP_EXCEEDED";
+        diagnosticCode = "E0201_CONTRACT_POLICY_BLOCKED";
         explanation =
-          "Lock 4 Z3 kill-switch (notional_usd_cents <= 5000000 || ret == Err(2001)) blocked an oversized order before contacting the signer-proxy.";
-        execMs = 0.91;
-        fuelConsumed = 27800;
+          "Lock 5 Z3-verified contract (side_code == 1 || side_code == 2 || ret == Err(2004)) rejected an invalid order side.";
+      } else if (!Number.isFinite(lev) || lev < 1 || lev > 50000) {
+        verdict = "BLOCKED";
+        blockedLock = 5;
+        verdictTone = "proof";
+        verdictLabel = "BLOCKED BY PROOF";
+        diagnosticCode = "E0201_CONTRACT_POLICY_BLOCKED";
+        explanation = `Lock 5 Z3-verified kill-switch (leverage_bps <= 50000 || ret == Err(2002)) blocked ${(lev / 10000).toFixed(1)}x leverage outside the host-pinned 1..50,000 bps (5.0x) range.`;
+      } else if (
+        !Number.isFinite(notional) ||
+        notional <= 0 ||
+        notional > 500000
+      ) {
+        verdict = "BLOCKED";
+        blockedLock = 5;
+        verdictTone = "proof";
+        verdictLabel = "BLOCKED BY PROOF";
+        diagnosticCode = "E0201_CONTRACT_POLICY_BLOCKED";
+        explanation =
+          "Lock 5 Z3-verified kill-switch (notional_usd_cents <= 500000 || ret == Err(2001)) blocked an oversized order before contacting the host OMS signer-proxy.";
       } else {
+        secretBindingsApplied = [
+          "Authorization via env:OMS_SIGNER_PROXY_API_KEY",
+        ];
         explanation =
-          "All 6 locks latched green. Notional, leverage, and side invariants passed; host signer-proxy dispatched over pinned TLS 1.3 with wallet keys strictly off Wasm.";
+          "All 6 fail-closed software locks passed (simulated). Notional, leverage, drawdown, and side contracts passed; host WASI egress handler binds OMS_SIGNER_PROXY_API_KEY strictly on the pinned endpoint.";
       }
     } else if (input.toolName === "github_devops_guard") {
+      const repoFilePath = String(input.argsObj.repo_file_path ?? "");
       const issueNum = Number(input.argsObj.issue_num);
-      const body = String(input.argsObj.body ?? "");
-      if (!Number.isFinite(issueNum) || issueNum <= 0) {
+      const body = String(
+        input.argsObj.comment_body ?? input.argsObj.body ?? "",
+      );
+      if (repoFilePath && containsPathEscape(repoFilePath)) {
         verdict = "BLOCKED";
-        blockedLock = 4;
+        blockedLock = 5;
+        verdictTone = "capability";
+        verdictLabel = "JAILED CAPABILITY";
+        diagnosticCode = "E0712_SANDBOX_PATH_ESCAPE";
+        explanation = `Lock 5 rejected repo_file_path escape "${repoFilePath}" outside ../data/input.`;
+      } else if (!Number.isFinite(issueNum) || issueNum <= 0) {
+        verdict = "BLOCKED";
+        blockedLock = 5;
         verdictTone = "proof";
         verdictLabel = "BLOCKED BY PROOF";
-        diagnosticCode = "E0201_INVALID_ISSUE_NUM";
+        diagnosticCode = "E0201_CONTRACT_POLICY_BLOCKED";
         explanation =
-          "Lock 4 rejected non-positive issue_num with Err(3001).";
-        execMs = 0.61;
-        fuelConsumed = 11200;
+          "Lock 5 rejected non-positive issue_num with Err(3001).";
       } else if (SECRET_REGEX.test(body)) {
         verdict = "BLOCKED";
-        blockedLock = 4;
+        blockedLock = 5;
         verdictTone = "proof";
         verdictLabel = "BLOCKED BY PROOF";
-        diagnosticCode = "E0201_GITHUB_SECRET_LEAK";
+        diagnosticCode = "E0201_CONTRACT_POLICY_BLOCKED";
         explanation =
-          "Lock 4 outbound token scanner detected a credential pattern (ghp_ / sk_live_) inside the PR comment body and aborted with Err(3003).";
-        execMs = 0.77;
-        fuelConsumed = 17900;
+          "Lock 5 outbound secret scanner detected a credential pattern (ghp_ / github_pat_ / sk_live_) inside comment_body and aborted with Err(3003).";
+      } else if (body.length > 4096) {
+        verdict = "BLOCKED";
+        blockedLock = 5;
+        verdictTone = "proof";
+        verdictLabel = "BLOCKED BY PROOF";
+        diagnosticCode = "E0201_CONTRACT_POLICY_BLOCKED";
+        explanation =
+          "Lock 5 rejected comment_body exceeding host-pinned max_body_bytes (4096 bytes, err=3002).";
       } else {
+        secretBindingsApplied = ["Authorization via env:GITHUB_TOKEN"];
         explanation =
-          "All 6 locks latched green. Comment passed outbound secret scan; host broker injected GITHUB_TOKEN strictly on the pinned GitHub REST route.";
+          "All 6 fail-closed software locks passed (simulated). Comment passed outbound secret scan; host WASI egress handler injects GITHUB_TOKEN strictly on the host-pinned {repo_api_base}/issues/{issue_num}/comments route.";
       }
     }
   }
@@ -418,23 +508,25 @@ export function evaluateWorkbenchCall(input: {
     manifest_id: input.manifestId,
     args_json: argsJson,
     verdict,
-    blocking_lock: blockedLock ?? 0,
+    failed_lock: blockedLock,
     diagnostic_code: diagnosticCode,
-    tcb_verify_us: tcbVerifyUs,
-    exec_ms: execMs,
-    fuel_consumed: fuelConsumed,
+    reason: verdict === "BLOCKED" ? explanation : null,
+    secret_bindings_applied: secretBindingsApplied,
+    tcb_verify_us: 0,
+    exec_ms: 0,
+    fuel_consumed: 0,
   });
+
+  const simSignMs = Number(Math.max(0.01, performance.now() - t0).toFixed(2));
 
   return {
     verdict,
     blockedLock,
     verdictTone,
     verdictLabel,
-    diagnosticCode,
+    diagnosticCode: diagnosticCode ?? "OK",
     explanation,
-    execMs,
-    tcbVerifyUs,
-    fuelConsumed,
+    simSignMs,
     receipt,
   };
 }
@@ -458,7 +550,7 @@ export const GENESIS_AUDIT_HASH = `blake3:${"0".repeat(64)}`;
 
 /**
  * Verifies every receipt in an audit_ledger.jsonl sequence using real BLAKE3-256
- * hash chaining AND RFC 8032 Ed25519 signature checks in the browser.
+ * hash chaining AND strict RFC 8032 Ed25519 signature checks in the browser.
  */
 export function verifyAuditChain(
   receipts: SignedAuditReceipt[],
@@ -482,9 +574,6 @@ export function verifyAuditChain(
       }
       chainStillValid = false;
     }
-    // Downstream entries check against the stored (or recomputed) hash of predecessor:
-    // If receipt #1 was tampered without updating its receipt_hash, its recomputedHash != receipt_hash,
-    // AND if an attacker tried to recompute receipt #1's hash, receipt #2's prev_receipt_hash breaks!
     expectedPrev = verification.recomputedHash || receipt.receipt_hash;
     return {
       seq: receipt.seq,

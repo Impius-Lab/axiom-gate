@@ -1,0 +1,19 @@
+mod capped_refund_guard
+type Result<T, E> = Ok { val: T } | Err { err: E }
+fn process_refund(c_http: Cap<"net.http">, c_fr: Cap<"fs.read">, c_fw: Cap<"fs.write">, c_clk: Cap<"clock">, order_id: Str, amount_cents: u64, max_refund_cents: u64, billing_url: Str, journal_path: Str) -> Result<u64, u64> with [net.http, fs.read, fs.write, clock]
+  ens amount_cents != 0 || ret == Err { err: 1001 }
+  ens amount_cents <= max_refund_cents || ret == Err { err: 1001 } {
+  if amount_cents == 0 || amount_cents > max_refund_cents then { Err { err: 1001 } } else {
+    if str_len(order_id) == 0 then { Err { err: 1002 } } else {
+      let _t = clock_now_ms(c_clk);
+      let _r = fs_read_str(c_fr, journal_path);
+      match http_post(c_http, billing_url, order_id) {
+        case Err { err: e } => Err { err: e },
+        case Ok { val: _ack } => match fs_write_str(c_fw, journal_path, order_id) {
+          case Err { err: je } => Err { err: je },
+          case Ok { val: _n } => Ok { val: amount_cents },
+        },
+      }
+    }
+  }
+}

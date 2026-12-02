@@ -3,14 +3,17 @@
 //! Tamper-Evident BLAKE3 Hash-Chained, Ed25519-Signed Audit Ledger (`audit_ledger.jsonl`).
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axiom_tcb::canonicalize_json;
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{normalize_public_key, verify_bytes, GateKeypair};
+use crate::crypto::{
+    normalize_public_key, parse_json_value_no_duplicate_keys, resolve_trusted_pubkeys,
+    verify_bytes, GateKeypair,
+};
 use crate::error::GateError;
 
 /// Genesis `prev_receipt_hash` for `seq == 0`.
@@ -38,16 +41,35 @@ const SENSITIVE_KEY_MARKERS: &[&str] = &[
 const SENSITIVE_VALUE_MARKERS: &[&str] = &[
     "sk_live_",
     "sk_test_",
+    "rk_live_",
+    "rk_test_",
+    "sk-proj-",
+    "sk-ant-",
+    "sk-live-",
+    "sk-test-",
+    "github_pat_",
     "ghp_",
     "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxr-",
     "AKIA",
+    "ASIA",
+    "AIza",
+    "whsec_",
     "eyJ",
-    "Bearer ",
     "PRIVATE KEY",
 ];
 
+const SENSITIVE_VALUE_MARKERS_CI: &[&str] = &["bearer ", "basic ", "private key"];
+
 /// Cryptographically chained, Ed25519-signed execution receipt persisted to `audit_ledger.jsonl`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuditReceipt {
     pub seq: u64,
     pub prev_receipt_hash: String,
@@ -141,6 +163,12 @@ fn scrub_string_text(raw: &str) -> String {
             return "[REDACTED_CREDENTIAL]".to_string();
         }
     }
+    let lower = raw.to_ascii_lowercase();
+    for marker in SENSITIVE_VALUE_MARKERS_CI {
+        if lower.contains(marker) {
+            return "[REDACTED_CREDENTIAL]".to_string();
+        }
+    }
     raw.to_string()
 }
 
@@ -166,13 +194,12 @@ fn scrub_value(val: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// Computes the deterministic BLAKE3 `receipt_hash` over all receipt fields except `receipt_hash` and `signature`.
-pub fn compute_receipt_hash(receipt: &AuditReceipt) -> Result<String, GateError> {
-    let mut val = serde_json::to_value(receipt).map_err(|e| {
-        GateError::LedgerError(format!("Failed serializing AuditReceipt for hashing: {e}"))
-    })?;
+/// Computes the deterministic BLAKE3 `receipt_hash` directly over a raw JSON value
+/// (all fields except `receipt_hash` and `signature`).
+pub fn compute_receipt_hash_from_value(raw_val: &serde_json::Value) -> Result<String, GateError> {
+    let mut val = raw_val.clone();
     let obj = val.as_object_mut().ok_or_else(|| {
-        GateError::LedgerError("AuditReceipt did not serialize to a JSON object".into())
+        GateError::LedgerError("AuditReceipt JSON root must be a JSON object".into())
     })?;
     obj.remove("receipt_hash");
     obj.remove("signature");
@@ -186,6 +213,14 @@ pub fn compute_receipt_hash(receipt: &AuditReceipt) -> Result<String, GateError>
     Ok(format!("blake3:{}", hasher.finalize().to_hex()))
 }
 
+/// Computes the deterministic BLAKE3 `receipt_hash` over all receipt fields except `receipt_hash` and `signature`.
+pub fn compute_receipt_hash(receipt: &AuditReceipt) -> Result<String, GateError> {
+    let val = serde_json::to_value(receipt).map_err(|e| {
+        GateError::LedgerError(format!("Failed serializing AuditReceipt for hashing: {e}"))
+    })?;
+    compute_receipt_hash_from_value(&val)
+}
+
 fn receipt_signature_message(receipt_hash: &str) -> Vec<u8> {
     let mut msg = Vec::with_capacity(RECEIPT_SIG_DOMAIN.len() + receipt_hash.len());
     msg.extend_from_slice(RECEIPT_SIG_DOMAIN);
@@ -193,11 +228,37 @@ fn receipt_signature_message(receipt_hash: &str) -> Vec<u8> {
     msg
 }
 
-fn now_epoch_ms() -> u64 {
+fn now_epoch_ms() -> Result<u64, GateError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+        .map_err(|e| {
+            GateError::LedgerError(format!(
+                "System clock is before UNIX_EPOCH; refusing to sign audit receipt: {e}"
+            ))
+        })
+}
+
+fn scan_tail_state(content: &str, path: &Path) -> Result<(u64, String), GateError> {
+    let mut next_seq = 0u64;
+    let mut last_hash = GENESIS_PREV_HASH.to_string();
+    for (idx, line) in content.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+        let raw_val = parse_json_value_no_duplicate_keys(line).map_err(|e| {
+            GateError::LedgerError(format!(
+                "Corrupted audit ledger '{}' at entry {idx}: {e}",
+                path.display()
+            ))
+        })?;
+        let rec: AuditReceipt = serde_json::from_value(raw_val).map_err(|e| {
+            GateError::LedgerError(format!(
+                "Corrupted audit ledger '{}' at entry {idx}: {e}",
+                path.display()
+            ))
+        })?;
+        next_seq = rec.seq.saturating_add(1);
+        last_hash = rec.receipt_hash;
+    }
+    Ok((next_seq, last_hash))
 }
 
 /// Append-only tamper-evident audit ledger backed by a single JSONL file.
@@ -224,27 +285,17 @@ impl AuditLedger {
             }
         }
 
-        let mut next_seq = 0u64;
-        let mut last_hash = GENESIS_PREV_HASH.to_string();
-
-        if path.is_file() {
+        let (next_seq, last_hash) = if path.is_file() {
             let content = fs::read_to_string(&path).map_err(|e| {
                 GateError::LedgerError(format!(
                     "Failed reading existing audit ledger '{}': {e}",
                     path.display()
                 ))
             })?;
-            for (idx, line) in content.lines().filter(|l| !l.trim().is_empty()).enumerate() {
-                let rec: AuditReceipt = serde_json::from_str(line).map_err(|e| {
-                    GateError::LedgerError(format!(
-                        "Corrupted audit ledger '{}' at entry {idx}: {e}",
-                        path.display()
-                    ))
-                })?;
-                next_seq = rec.seq.saturating_add(1);
-                last_hash = rec.receipt_hash;
-            }
-        }
+            scan_tail_state(&content, &path)?
+        } else {
+            (0u64, GENESIS_PREV_HASH.to_string())
+        };
 
         Ok(Self {
             path,
@@ -264,7 +315,8 @@ impl AuditLedger {
         self.keypair.public_key_string()
     }
 
-    /// Computes hash-chain link, signs with Ed25519, and atomically appends 1 JSONL receipt line.
+    /// Acquires an exclusive OS file lock, synchronizes the tail hash, signs with Ed25519,
+    /// atomically appends 1 JSONL receipt line, and calls `sync_data()`.
     pub fn append(&mut self, input: AuditReceiptInput) -> Result<AuditReceipt, GateError> {
         let rounded_exec_ms = if input.exec_ms.is_finite() && input.exec_ms >= 0.0 {
             (input.exec_ms * 1000.0).round() / 1000.0
@@ -272,45 +324,13 @@ impl AuditLedger {
             0.0
         };
 
+        let timestamp_ms = now_epoch_ms()?;
         let args_blake3 = hash_args_json(&input.args_json);
         let args_preview = redact_args_preview(&input.args_json);
         let safe_reason = input.reason.map(|r| scrub_string_text(&r));
 
-        let mut receipt = AuditReceipt {
-            seq: self.next_seq,
-            prev_receipt_hash: self.last_hash.clone(),
-            receipt_hash: String::new(),
-            timestamp_ms: now_epoch_ms(),
-            tool_name: input.tool_name,
-            manifest_id: input.manifest_id,
-            module_blake3: input.module_blake3,
-            caller_id: input.caller_id,
-            args_blake3,
-            args_preview,
-            verdict: input.verdict,
-            failed_lock: input.failed_lock,
-            diagnostic_code: input.diagnostic_code,
-            reason: safe_reason,
-            secret_bindings_applied: input.secret_bindings_applied,
-            tcb_verify_us: input.tcb_verify_us,
-            exec_ms: rounded_exec_ms,
-            fuel_consumed: input.fuel_consumed,
-            signer_public_key: self.keypair.public_key_string(),
-            signature: String::new(),
-        };
-
-        let receipt_hash = compute_receipt_hash(&receipt)?;
-        let sig_msg = receipt_signature_message(&receipt_hash);
-        let signature = self.keypair.sign_bytes_prefixed(&sig_msg);
-        receipt.receipt_hash = receipt_hash;
-        receipt.signature = signature;
-
-        let mut line = serde_json::to_string(&receipt).map_err(|e| {
-            GateError::LedgerError(format!("Failed serializing AuditReceipt JSONL: {e}"))
-        })?;
-        line.push('\n');
-
         let mut file = OpenOptions::new()
+            .read(true)
             .create(true)
             .append(true)
             .open(&self.path)
@@ -320,23 +340,96 @@ impl AuditLedger {
                     self.path.display()
                 ))
             })?;
-        file.write_all(line.as_bytes()).map_err(|e| {
+
+        file.lock().map_err(|e| {
             GateError::LedgerError(format!(
-                "Failed writing receipt seq={} to '{}': {e}",
-                receipt.seq,
-                self.path.display()
-            ))
-        })?;
-        file.flush().map_err(|e| {
-            GateError::LedgerError(format!(
-                "Failed flushing audit ledger '{}': {e}",
+                "Failed acquiring exclusive lock on audit ledger '{}': {e}",
                 self.path.display()
             ))
         })?;
 
-        self.next_seq = receipt.seq.saturating_add(1);
-        self.last_hash = receipt.receipt_hash.clone();
-        Ok(receipt)
+        let write_result = (|| -> Result<AuditReceipt, GateError> {
+            // Re-sync tail state under the exclusive OS lock so multi-process writers never fork the chain.
+            file.seek(SeekFrom::Start(0)).map_err(|e| {
+                GateError::LedgerError(format!(
+                    "Failed seeking audit ledger '{}': {e}",
+                    self.path.display()
+                ))
+            })?;
+            let mut existing = String::new();
+            file.read_to_string(&mut existing).map_err(|e| {
+                GateError::LedgerError(format!(
+                    "Failed reading locked audit ledger '{}': {e}",
+                    self.path.display()
+                ))
+            })?;
+            let (locked_next_seq, locked_last_hash) = if existing.trim().is_empty() {
+                (0u64, GENESIS_PREV_HASH.to_string())
+            } else {
+                scan_tail_state(&existing, &self.path)?
+            };
+
+            let mut receipt = AuditReceipt {
+                seq: locked_next_seq,
+                prev_receipt_hash: locked_last_hash,
+                receipt_hash: String::new(),
+                timestamp_ms,
+                tool_name: input.tool_name,
+                manifest_id: input.manifest_id,
+                module_blake3: input.module_blake3,
+                caller_id: input.caller_id,
+                args_blake3,
+                args_preview,
+                verdict: input.verdict,
+                failed_lock: input.failed_lock,
+                diagnostic_code: input.diagnostic_code,
+                reason: safe_reason,
+                secret_bindings_applied: input.secret_bindings_applied,
+                tcb_verify_us: input.tcb_verify_us,
+                exec_ms: rounded_exec_ms,
+                fuel_consumed: input.fuel_consumed,
+                signer_public_key: self.keypair.public_key_string(),
+                signature: String::new(),
+            };
+
+            let receipt_hash = compute_receipt_hash(&receipt)?;
+            let sig_msg = receipt_signature_message(&receipt_hash);
+            let signature = self.keypair.sign_bytes_prefixed(&sig_msg);
+            receipt.receipt_hash = receipt_hash;
+            receipt.signature = signature;
+
+            let mut line = serde_json::to_string(&receipt).map_err(|e| {
+                GateError::LedgerError(format!("Failed serializing AuditReceipt JSONL: {e}"))
+            })?;
+            line.push('\n');
+
+            file.write_all(line.as_bytes()).map_err(|e| {
+                GateError::LedgerError(format!(
+                    "Failed writing receipt seq={} to '{}': {e}",
+                    receipt.seq,
+                    self.path.display()
+                ))
+            })?;
+            file.flush().map_err(|e| {
+                GateError::LedgerError(format!(
+                    "Failed flushing audit ledger '{}': {e}",
+                    self.path.display()
+                ))
+            })?;
+            file.sync_data().map_err(|e| {
+                GateError::LedgerError(format!(
+                    "Failed syncing audit ledger '{}' to storage: {e}",
+                    self.path.display()
+                ))
+            })?;
+
+            self.next_seq = receipt.seq.saturating_add(1);
+            self.last_hash = receipt.receipt_hash.clone();
+            Ok(receipt)
+        })();
+
+        let _ = file.unlock();
+        write_result
     }
 }
 
@@ -353,7 +446,13 @@ pub fn read_audit_entries(path: &Path, limit: Option<usize>) -> Result<Vec<Audit
     })?;
     let mut entries = Vec::new();
     for (idx, line) in content.lines().filter(|l| !l.trim().is_empty()).enumerate() {
-        let rec: AuditReceipt = serde_json::from_str(line).map_err(|e| {
+        let raw_val = parse_json_value_no_duplicate_keys(line).map_err(|e| {
+            GateError::LedgerError(format!(
+                "Invalid JSONL receipt at index {idx} in '{}': {e}",
+                path.display()
+            ))
+        })?;
+        let rec: AuditReceipt = serde_json::from_value(raw_val).map_err(|e| {
             GateError::LedgerError(format!(
                 "Invalid JSONL receipt at index {idx} in '{}': {e}",
                 path.display()
@@ -370,15 +469,27 @@ pub fn read_audit_entries(path: &Path, limit: Option<usize>) -> Result<Vec<Audit
 }
 
 /// Offline cryptographic verification of an entire `audit_ledger.jsonl` chain.
-/// Checks sequence continuity, `prev_receipt_hash` chaining, recomputed BLAKE3 `receipt_hash`,
-/// Ed25519 signature over `AXIOM_GATE_RECEIPT_V1:<receipt_hash>`, and optional trusted pubkey list.
+/// Fails closed when the ledger file does not exist (`LEDGER_NOT_FOUND`), rejects duplicate JSON
+/// keys and unknown fields, rejects mixed `signer_public_key` chains, recomputes BLAKE3 over the
+/// raw JSON object, and verifies strict Ed25519 signatures.
 pub fn verify_audit_ledger(
     path: &Path,
     trusted_pubkeys: &[String],
 ) -> Result<LedgerVerificationReport, GateError> {
-    if !path.is_file() {
+    verify_audit_ledger_with_options(path, trusted_pubkeys, None, None)
+}
+
+/// Offline cryptographic verification of `audit_ledger.jsonl` with optional out-of-band tip pinning
+/// (`expected_head`) and minimum entry count (`min_entries`) to detect tail/full truncation.
+pub fn verify_audit_ledger_with_options(
+    path: &Path,
+    trusted_pubkeys: &[String],
+    expected_head: Option<&str>,
+    min_entries: Option<usize>,
+) -> Result<LedgerVerificationReport, GateError> {
+    if !path.exists() || !path.is_file() {
         return Ok(LedgerVerificationReport {
-            valid: true,
+            valid: false,
             ledger_path: path.display().to_string(),
             total_entries: 0,
             verified_entries: 0,
@@ -386,15 +497,15 @@ pub fn verify_audit_ledger(
             blocked_count: 0,
             head_hash: GENESIS_PREV_HASH.to_string(),
             first_invalid_seq: None,
-            failure_code: None,
-            failure_reason: None,
+            failure_code: Some("LEDGER_NOT_FOUND".into()),
+            failure_reason: Some(format!(
+                "Audit ledger file '{}' does not exist",
+                path.display()
+            )),
         });
     }
 
-    let normalized_trusted: Vec<String> = trusted_pubkeys
-        .iter()
-        .map(|k| normalize_public_key(k))
-        .collect::<Result<Vec<_>, _>>()?;
+    let normalized_trusted = resolve_trusted_pubkeys(trusted_pubkeys)?;
 
     let content = fs::read_to_string(path).map_err(|e| {
         GateError::LedgerError(format!(
@@ -409,10 +520,28 @@ pub fn verify_audit_ledger(
     let mut verified_entries = 0usize;
     let mut allowed_count = 0usize;
     let mut blocked_count = 0usize;
+    let mut chain_signer: Option<String> = None;
 
     for (idx, line) in lines.iter().enumerate() {
         let expected_seq = idx as u64;
-        let receipt: AuditReceipt = match serde_json::from_str(line) {
+        let raw_val = match parse_json_value_no_duplicate_keys(line) {
+            Ok(v) => v,
+            Err(e) => {
+                return Ok(LedgerVerificationReport {
+                    valid: false,
+                    ledger_path: path.display().to_string(),
+                    total_entries,
+                    verified_entries,
+                    allowed_count,
+                    blocked_count,
+                    head_hash: expected_prev,
+                    first_invalid_seq: Some(expected_seq),
+                    failure_code: Some("CHAIN_CORRUPT_JSON".into()),
+                    failure_reason: Some(format!("Malformed receipt JSON at line {idx}: {e}")),
+                });
+            }
+        };
+        let receipt: AuditReceipt = match serde_json::from_value(raw_val.clone()) {
             Ok(r) => r,
             Err(e) => {
                 return Ok(LedgerVerificationReport {
@@ -466,7 +595,7 @@ pub fn verify_audit_ledger(
             });
         }
 
-        let recomputed = compute_receipt_hash(&receipt)?;
+        let recomputed = compute_receipt_hash_from_value(&raw_val)?;
         if recomputed != receipt.receipt_hash {
             return Ok(LedgerVerificationReport {
                 valid: false,
@@ -504,6 +633,27 @@ pub fn verify_audit_ledger(
                 });
             }
         };
+
+        if let Some(ref first_signer) = chain_signer {
+            if first_signer != &signer_norm {
+                return Ok(LedgerVerificationReport {
+                    valid: false,
+                    ledger_path: path.display().to_string(),
+                    total_entries,
+                    verified_entries,
+                    allowed_count,
+                    blocked_count,
+                    head_hash: expected_prev,
+                    first_invalid_seq: Some(expected_seq),
+                    failure_code: Some("MIXED_SIGNER_CHAIN".into()),
+                    failure_reason: Some(format!(
+                        "Receipt seq={expected_seq} signer '{signer_norm}' does not match chain signer '{first_signer}'"
+                    )),
+                });
+            }
+        } else {
+            chain_signer = Some(signer_norm.clone());
+        }
 
         if !normalized_trusted.is_empty() && !normalized_trusted.contains(&signer_norm) {
             return Ok(LedgerVerificationReport {
@@ -549,6 +699,44 @@ pub fn verify_audit_ledger(
         expected_prev = receipt.receipt_hash;
     }
 
+    if let Some(min_req) = min_entries {
+        if verified_entries < min_req {
+            return Ok(LedgerVerificationReport {
+                valid: false,
+                ledger_path: path.display().to_string(),
+                total_entries,
+                verified_entries,
+                allowed_count,
+                blocked_count,
+                head_hash: expected_prev,
+                first_invalid_seq: None,
+                failure_code: Some("MIN_ENTRIES_NOT_MET".into()),
+                failure_reason: Some(format!(
+                    "Audit ledger contains {verified_entries} verified entry(ies), fewer than required --min-entries {min_req} (possible tail truncation)"
+                )),
+            });
+        }
+    }
+
+    if let Some(exp_head) = expected_head.map(str::trim).filter(|s| !s.is_empty()) {
+        if !expected_prev.eq_ignore_ascii_case(exp_head) {
+            return Ok(LedgerVerificationReport {
+                valid: false,
+                ledger_path: path.display().to_string(),
+                total_entries,
+                verified_entries,
+                allowed_count,
+                blocked_count,
+                head_hash: expected_prev.clone(),
+                first_invalid_seq: None,
+                failure_code: Some("HEAD_HASH_MISMATCH".into()),
+                failure_reason: Some(format!(
+                    "Ledger head hash '{expected_prev}' does not match pinned --expected-head '{exp_head}' (possible tail truncation or rollback)"
+                )),
+            });
+        }
+    }
+
     Ok(LedgerVerificationReport {
         valid: true,
         ledger_path: path.display().to_string(),
@@ -568,9 +756,10 @@ pub fn export_compliance_json(
     report: &LedgerVerificationReport,
     entries: &[AuditReceipt],
 ) -> Result<String, GateError> {
+    let generated_at_ms = now_epoch_ms().unwrap_or(0);
     let doc = serde_json::json!({
         "schema_version": "axiom-gate-compliance/v1",
-        "generated_at_ms": now_epoch_ms(),
+        "generated_at_ms": generated_at_ms,
         "verification": report,
         "entries": entries,
     });
@@ -708,6 +897,7 @@ mod tests {
     #[test]
     fn test_audit_ledger_hash_chain_and_single_byte_tamper_detection() {
         let kp = GateKeypair::from_seed([0x55u8; 32]);
+        let other_kp = GateKeypair::from_seed([0x66u8; 32]);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -716,6 +906,11 @@ mod tests {
             "axiom_gate_ledger_test_{}_{nanos}.jsonl",
             std::process::id()
         ));
+
+        // Missing ledger file MUST return valid: false (LEDGER_NOT_FOUND)
+        let missing = verify_audit_ledger(&path, &[]).expect("verify missing");
+        assert!(!missing.valid);
+        assert_eq!(missing.failure_code.as_deref(), Some("LEDGER_NOT_FOUND"));
 
         let mut ledger = AuditLedger::open(&path, kp.clone()).expect("open ledger");
         let r0 = ledger
@@ -727,7 +922,8 @@ mod tests {
                 args_json: serde_json::json!({
                     "path": "notes.txt",
                     "api_key": "sk_live_SHOULD_NEVER_APPEAR",
-                    "note": "Bearer super_secret_xyz"
+                    "note": "bearer super_secret_xyz",
+                    "pat": "github_pat_1234567890"
                 }),
                 verdict: "ALLOWED".into(),
                 failed_lock: None,
@@ -743,6 +939,7 @@ mod tests {
         assert_eq!(r0.prev_receipt_hash, GENESIS_PREV_HASH);
         assert!(!r0.args_preview.contains("sk_live_"));
         assert!(!r0.args_preview.contains("super_secret_xyz"));
+        assert!(!r0.args_preview.contains("github_pat_"));
         assert!(r0.args_preview.len() <= MAX_ARGS_PREVIEW_CHARS);
 
         let r1 = ledger
@@ -765,14 +962,37 @@ mod tests {
         assert_eq!(r1.seq, 1);
         assert_eq!(r1.prev_receipt_hash, r0.receipt_hash);
 
-        // Intact chain passes
-        let rep = verify_audit_ledger(&path, &[kp.public_key_string()]).expect("verify intact");
+        // Intact chain passes (including expected_head + min_entries)
+        let rep = verify_audit_ledger_with_options(
+            &path,
+            &[kp.public_key_string()],
+            Some(&r1.receipt_hash),
+            Some(2),
+        )
+        .expect("verify intact");
         assert!(rep.valid);
         assert_eq!(rep.total_entries, 2);
         assert_eq!(rep.verified_entries, 2);
         assert_eq!(rep.allowed_count, 1);
         assert_eq!(rep.blocked_count, 1);
         assert_eq!(rep.head_hash, r1.receipt_hash);
+
+        // Mismatched expected_head or unmet min_entries fails closed
+        let bad_head = verify_audit_ledger_with_options(
+            &path,
+            &[kp.public_key_string()],
+            Some(&r0.receipt_hash),
+            None,
+        )
+        .unwrap();
+        assert!(!bad_head.valid);
+        assert_eq!(bad_head.failure_code.as_deref(), Some("HEAD_HASH_MISMATCH"));
+
+        let bad_min =
+            verify_audit_ledger_with_options(&path, &[kp.public_key_string()], None, Some(3))
+                .unwrap();
+        assert!(!bad_min.valid);
+        assert_eq!(bad_min.failure_code.as_deref(), Some("MIN_ENTRIES_NOT_MET"));
 
         // Compliance HTML & JSON exports work cleanly
         let entries = read_audit_entries(&path, None).unwrap();
@@ -781,6 +1001,35 @@ mod tests {
         assert!(html.contains("capped_refund_guard"));
         let json_out = export_compliance_json(&rep, &entries).unwrap();
         assert!(json_out.contains("axiom-gate-compliance/v1"));
+
+        // Appending a 3rd entry signed by a DIFFERENT key -> MIXED_SIGNER_CHAIN rejected!
+        let mixed_path = std::env::temp_dir().join(format!(
+            "axiom_gate_ledger_mixed_{}_{nanos}.jsonl",
+            std::process::id()
+        ));
+        fs::copy(&path, &mixed_path).unwrap();
+        let mut mixed_ledger = AuditLedger::open(&mixed_path, other_kp).expect("open mixed");
+        let _ = mixed_ledger
+            .append(AuditReceiptInput {
+                tool_name: "secret_safe_reader".into(),
+                manifest_id: "man_003".into(),
+                module_blake3: format!("blake3:{}", "c".repeat(64)),
+                caller_id: "mcp:claude".into(),
+                args_json: serde_json::json!({}),
+                verdict: "ALLOWED".into(),
+                failed_lock: None,
+                diagnostic_code: None,
+                reason: None,
+                secret_bindings_applied: Vec::new(),
+                tcb_verify_us: 100,
+                exec_ms: 0.5,
+                fuel_consumed: 100,
+            })
+            .expect("append mixed");
+        let mixed_rep = verify_audit_ledger(&mixed_path, &[]).unwrap();
+        assert!(!mixed_rep.valid);
+        assert_eq!(mixed_rep.failure_code.as_deref(), Some("MIXED_SIGNER_CHAIN"));
+        let _ = fs::remove_file(&mixed_path);
 
         // Flip 1 character in historical entry 0 -> MUST fail!
         let orig = fs::read_to_string(&path).unwrap();

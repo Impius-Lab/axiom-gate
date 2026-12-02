@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Z3 SMT solver (authoring & signing tests)
         run: |
@@ -27,21 +27,21 @@ jobs:
           z3 --version
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy, rustfmt
 
       - name: Cache Cargo registry & build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Clippy (-D warnings) on Gate crates (keeping frozen axiom-tcb untouched)
         run: |
           cargo clippy --no-deps -p axiom-ffi -p axiom-gate -p axiom-gate-cli --all-targets -- -D warnings
 
-      - name: Verify Frozen TCB (< 2,000 LoC & zero deps)
+      - name: Verify Frozen TCB (< 2,000 LoC, 0 solver/compiler deps)
         run: cargo test --release -p axiom-tcb -- --test-threads=1
 
-      - name: Test WASI sandbox, TLS 1.3 zero-secret broker & SSRF guards
+      - name: Test WASI sandbox, TLS 1.2/1.3 zero-secret broker & SSRF guards
         run: cargo test -p axiom-ffi --test v70_wasi_sandbox_policy_tests
 
       - name: Test AXIOM Gate 6-lock engine, MCP server & Studio API
@@ -62,7 +62,7 @@ jobs:
         run: python3 projects/axiom_gate/scripts/export_public_repo.py --verify-only
 
       - name: Upload release axiom-gate binary for offline runtime & SDK jobs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: axiom-gate-release-bin
           path: target/release/axiom-gate
@@ -74,10 +74,10 @@ jobs:
     needs: rust-core-and-tcb
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Download release axiom-gate binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: axiom-gate-release-bin
           path: target/release
@@ -89,11 +89,12 @@ jobs:
         run: |
           ! command -v z3
 
-      - name: Prove verify, pack verify-license, and run work 100% offline with zero Z3
+      - name: Prove verify, pack verify-license, run, and arena work 100% offline with zero Z3
         run: |
           ./target/release/axiom-gate --version
           ./target/release/axiom-gate verify \
             --policy projects/axiom_gate/policies/secret_safe_reader.gate.policy.json \
+            --pubkey projects/axiom_gate/policies/demo_org.pub \
             --json
           ./target/release/axiom-gate pack verify-license \
             --token "GATE-PRO-V1.eyJleHBpcmVzX2F0X21zIjpudWxsLCJob2xkZXJfZW1haWxfaGFzaCI6ImJsYWtlMzpjZjg2MTVlNmMxZjhlYjJhMTM1NjNjMWQ5ZTBiMGM5Y2RkMDNhNDlmZmUwMDQzMmFjY2MxOTk1OGFhMjRhNmY2IiwiaXNzdWVkX2F0X21zIjoxNzY3MjI1NjAwMDAwLCJsaWNlbnNlX2lkIjoibGljX2dvbGRlbl92MV8wMDAxIiwidGllciI6InByb19hbGwiLCJ2ZXJzaW9uIjoxLCJ3aG9wX21lbWJlcnNoaXBfaWQiOiJtZW1fd2hvcF9nb2xkZW5fMDAwMSJ9.0c-tcIyCdDihTAdytoWGPqrUTyQIZz4hiVAGpGI06BQLud1qOPWX3s8nj3-qsZUrdmTranyAU1LkopPAoeuHAA" \
@@ -101,8 +102,10 @@ jobs:
             --json
           ./target/release/axiom-gate run \
             --policy projects/axiom_gate/policies/secret_safe_reader.gate.policy.json \
+            --pubkey projects/axiom_gate/policies/demo_org.pub \
             --args '{"path":"orders_sample.txt","max_chars":512}' \
             --json
+          ./target/release/axiom-gate arena --json
 
   sdks:
     name: Python & TypeScript SDKs
@@ -110,10 +113,10 @@ jobs:
     needs: rust-core-and-tcb
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Download release axiom-gate binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: axiom-gate-release-bin
           path: target/release
@@ -121,18 +124,13 @@ jobs:
       - name: Mark axiom-gate binary executable
         run: chmod +x target/release/axiom-gate
 
-      - name: Install Z3 SMT solver (for Arena signing scenarios in SDK tests)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y z3
-
       - name: Setup Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
 
@@ -165,10 +163,10 @@ jobs:
           - projects/axiom_gate/web/site
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: npm

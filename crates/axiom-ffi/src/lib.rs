@@ -25,14 +25,15 @@ pub use sanitizer::{
 };
 pub use sandbox::{
     LinkedModuleSpec, SandboxedInstance, SandboxConfig, SandboxExecutionStats, SandboxStoreData,
-    WasmMemory32, WitHost,
+    WasmMemory32, WitHost, ERR_GUEST_OUTPUT_BUFFER_TOO_SMALL,
 };
 pub use value::FfiValue;
 pub use wasi_policy::{
     is_private_or_internal_ip, AllowedHttpRoute, CapabilitySandboxPolicy, HttpResponse,
     SandboxPolicyError, SecretHeaderBinding, WasiCapabilityHost, CAP_CLOCK, CAP_FS_READ,
     CAP_FS_WRITE, CAP_IO, CAP_NET_HTTP, DEFAULT_HTTP_TIMEOUT_MS, DEFAULT_MAX_FILE_BYTES,
-    DEFAULT_MAX_HTTP_REDIRECTS, DEFAULT_MAX_HTTP_RESPONSE_BYTES, DEFAULT_MAX_STDIO_BYTES,
+    DEFAULT_MAX_FS_OPS, DEFAULT_MAX_HTTP_REDIRECTS, DEFAULT_MAX_HTTP_REQUESTS,
+    DEFAULT_MAX_HTTP_RESPONSE_BYTES, DEFAULT_MAX_STDIO_BYTES, DEFAULT_MAX_TOTAL_WRITTEN_BYTES,
     HARD_MAX_FILE_BYTES, HARD_MAX_HTTP_RESPONSE_BYTES, HARD_MAX_HTTP_TIMEOUT_MS,
 };
 pub use wasmi::{Val as WasmVal, ValType as WasmValType};

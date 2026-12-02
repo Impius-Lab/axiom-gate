@@ -1,0 +1,24 @@
+mod allowlisted_webhook_sender
+type Option<T> = None | Some { val: T }
+type Result<T, E> = Ok { val: T } | Err { err: E }
+fn send_alert_webhook(c_http: Cap<"net.http">, c_io: Cap<"io">, c_clk: Cap<"clock">, webhook_url: Str, channel: Str, message: Str, max_bytes: u64) -> Result<u64, u64> with [net.http, io, clock]
+  ens str_len(webhook_url) != 0 || ret == Err { err: 9 } {
+  if str_len(webhook_url) == 0 then { Err { err: 9 } } else {
+    if str_len(message) == 0 || str_len(message) > max_bytes then { Err { err: 1003 } } else {
+      match str_find(message, "sk_live_") {
+        case Some { val: _pos } => Err { err: 1004 },
+        case None => {
+          let _t = clock_now_ms(c_clk);
+          let _c = str_len(channel);
+          match http_post(c_http, webhook_url, message) {
+            case Err { err: e } => Err { err: e },
+            case Ok { val: _v } => {
+              let _p = io_print(c_io, "sent");
+              Ok { val: str_len(message) }
+            },
+          }
+        },
+      }
+    }
+  }
+}

@@ -12,12 +12,23 @@
 use axiom_tcb::canonicalize_json;
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{normalize_public_key, verify_bytes, GateKeypair};
+use crate::crypto::{
+    normalize_public_key, parse_json_value_no_duplicate_keys, verify_bytes, GateKeypair,
+};
 use crate::error::GateError;
 use crate::policy::{is_valid_blake3_string, PackTier};
 
 /// Token prefix for v1 AXIOM Gate offline Pro licenses.
 pub const LICENSE_TOKEN_PREFIX: &str = "GATE-PRO-V1";
+
+/// Hard upper bound on accepted license token byte length before base64url decode (`8 KiB`).
+pub const MAX_LICENSE_TOKEN_BYTES: usize = 8 * 1024;
+
+/// IEEE-754 / JavaScript `Number.MAX_SAFE_INTEGER` (`2^53 - 1`) for cross-language timestamp parity.
+pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+/// Maximum permitted future clock skew for `issued_at_ms` (`5 minutes`).
+pub const MAX_LICENSE_CLOCK_SKEW_MS: u64 = 300_000;
 
 /// Domain separation prefix prepended before Ed25519 signing/verification.
 pub const LICENSE_SIGNING_DOMAIN: &[u8] = b"AXIOM_GATE_LICENSE_V1:";
@@ -191,6 +202,25 @@ pub fn validate_license_payload(payload: &ProLicensePayload) -> Result<(), GateE
             "Invalid whop_membership_id length (must be 1..=128 chars)".into(),
         ));
     }
+    if payload.issued_at_ms == 0 || payload.issued_at_ms > MAX_SAFE_INTEGER {
+        return Err(GateError::LicenseRequired(format!(
+            "Invalid issued_at_ms {} (must be in 1..={MAX_SAFE_INTEGER})",
+            payload.issued_at_ms
+        )));
+    }
+    if let Some(exp) = payload.expires_at_ms {
+        if exp > MAX_SAFE_INTEGER {
+            return Err(GateError::LicenseRequired(format!(
+                "Invalid expires_at_ms {exp} (exceeds MAX_SAFE_INTEGER {MAX_SAFE_INTEGER})"
+            )));
+        }
+        if exp <= payload.issued_at_ms {
+            return Err(GateError::LicenseRequired(format!(
+                "Invalid license validity window: expires_at_ms ({exp}) must be strictly greater than issued_at_ms ({})",
+                payload.issued_at_ms
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -232,11 +262,25 @@ pub fn verify_license(
     pubkey_str: &str,
     now_ms: u64,
 ) -> Result<ProLicensePayload, GateError> {
+    if now_ms == 0 || now_ms > MAX_SAFE_INTEGER {
+        return Err(GateError::LicenseRequired(
+            "System clock invalid (before UNIX_EPOCH or exceeds MAX_SAFE_INTEGER); failing closed"
+                .into(),
+        ));
+    }
+
     let norm_pub = normalize_public_key(pubkey_str).map_err(|e| {
         GateError::LicenseRequired(format!("Invalid license authority public key: {e}"))
     })?;
 
     let trimmed = token.trim();
+    if trimmed.len() > MAX_LICENSE_TOKEN_BYTES {
+        return Err(GateError::LicenseRequired(format!(
+            "License token byte length {} exceeds maximum allowed {} bytes",
+            trimmed.len(),
+            MAX_LICENSE_TOKEN_BYTES
+        )));
+    }
     let parts: Vec<&str> = trimmed.split('.').collect();
     if parts.len() != 3 {
         return Err(GateError::LicenseRequired(
@@ -262,7 +306,10 @@ pub fn verify_license(
         GateError::LicenseRequired("License payload segment is not valid UTF-8".into())
     })?;
 
-    let payload: ProLicensePayload = serde_json::from_str(&payload_json).map_err(|e| {
+    let raw_val = parse_json_value_no_duplicate_keys(&payload_json).map_err(|e| {
+        GateError::LicenseRequired(format!("License payload JSON invalid: {e}"))
+    })?;
+    let payload: ProLicensePayload = serde_json::from_value(raw_val).map_err(|e| {
         GateError::LicenseRequired(format!("License payload JSON invalid: {e}"))
     })?;
     let canonical = canonicalize_license_payload(&payload)?;
@@ -279,6 +326,13 @@ pub fn verify_license(
     verify_bytes(&norm_pub, &signing_msg, &sig_hex).map_err(|_| {
         GateError::LicenseRequired("Ed25519 license signature verification failed".into())
     })?;
+
+    if payload.issued_at_ms > now_ms.saturating_add(MAX_LICENSE_CLOCK_SKEW_MS) {
+        return Err(GateError::LicenseRequired(format!(
+            "License '{}' is not yet valid (issued_at_ms={} > now_ms={} + skew)",
+            payload.license_id, payload.issued_at_ms, now_ms
+        )));
+    }
 
     if let Some(exp) = payload.expires_at_ms {
         if now_ms > exp {
@@ -552,5 +606,56 @@ mod tests {
         assert!(!expired_report.active);
         assert!(expired_report.expired);
         assert_eq!(expired_report.unlocked_packs, vec!["core".to_string()]);
+    }
+
+    #[test]
+    fn test_license_enforces_token_cap_clock_epoch_future_skew_and_safe_int_bounds() {
+        let kp = GateKeypair::from_seed([0x33u8; 32]);
+        let pub_s = kp.public_key_string();
+
+        // Oversized token > 8 KiB rejected before decode
+        let huge = format!("GATE-PRO-V1.{}.{}", "A".repeat(MAX_LICENSE_TOKEN_BYTES), "B".repeat(86));
+        assert!(verify_license(&huge, &pub_s, 1_767_225_700_000).is_err());
+
+        // Clock before UNIX_EPOCH (now_ms == 0) fails closed
+        assert!(verify_license(GOLDEN_EXPECTED_TOKEN, GOLDEN_EXPECTED_PUBKEY, 0).is_err());
+
+        // Future-dated issued_at_ms > now_ms + 300_000 rejected
+        let future_payload = ProLicensePayload {
+            version: 1,
+            license_id: "lic_future".into(),
+            tier: "pro_all".into(),
+            holder_email_hash: hash_holder_email("future@example.com"),
+            issued_at_ms: 1_767_225_600_000,
+            expires_at_ms: None,
+            whop_membership_id: "mem_future".into(),
+        };
+        let future_tok = mint_license(&future_payload, &kp).unwrap();
+        assert!(verify_license(&future_tok, &pub_s, 1_767_225_600_000 - 300_001).is_err());
+        assert!(verify_license(&future_tok, &pub_s, 1_767_225_600_000 - 300_000).is_ok());
+
+        // expires_at_ms <= issued_at_ms rejected
+        let bad_window = ProLicensePayload {
+            version: 1,
+            license_id: "lic_bad_win".into(),
+            tier: "pro_all".into(),
+            holder_email_hash: hash_holder_email("win@example.com"),
+            issued_at_ms: 1_767_225_600_000,
+            expires_at_ms: Some(1_767_225_600_000),
+            whop_membership_id: "mem_bad_win".into(),
+        };
+        assert!(mint_license(&bad_window, &kp).is_err());
+
+        // expires_at_ms > MAX_SAFE_INTEGER rejected
+        let overflow_exp = ProLicensePayload {
+            version: 1,
+            license_id: "lic_over".into(),
+            tier: "pro_all".into(),
+            holder_email_hash: hash_holder_email("over@example.com"),
+            issued_at_ms: 1_767_225_600_000,
+            expires_at_ms: Some(MAX_SAFE_INTEGER + 1),
+            whop_membership_id: "mem_over".into(),
+        };
+        assert!(mint_license(&overflow_exp, &kp).is_err());
     }
 }

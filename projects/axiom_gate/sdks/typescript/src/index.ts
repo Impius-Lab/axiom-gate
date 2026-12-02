@@ -2,8 +2,11 @@ export {
   AxiomGate,
   AxiomGateError,
   AxiomGateRpcError,
+  DEFAULT_RPC_TIMEOUT_MS,
   MCP_PROTOCOL_VERSION,
+  findNativeOnPath,
   resolveAxiomBinary,
+  resolveNativeGateBinary,
 } from "./client.js";
 export type {
   ArenaReport,

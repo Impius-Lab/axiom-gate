@@ -105,9 +105,13 @@ mod tests {
     }
 
     #[test]
-    fn test_version_flag_outputs_axiom_gate_0_1_0() {
+    fn test_version_flag_outputs_axiom_gate_version() {
         let err = parse_standalone_args(["axiom-gate", "--version"]).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DisplayVersion);
-        assert_eq!(err.to_string().trim(), "axiom-gate 0.1.0");
+        assert_eq!(
+            err.to_string().trim(),
+            format!("axiom-gate {}", env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(err.to_string().trim(), "axiom-gate 0.1.1");
     }
 }

@@ -29,18 +29,18 @@ function buildInitialSeedState(): {
     toolName: p1.toolName,
     manifestId: p1.manifestId,
     argsObj: p1.defaultArgs,
-    hostMaxRefundCents: 10000,
+    hostMaxRefundCents: 50000,
     policyTampered: false,
   });
 
-  const p2 = WORKBENCH_PRESETS[3]; // evil.io exfil
+  const p2 = WORKBENCH_PRESETS[3]; // pinned URL spoof
   const e2 = evaluateWorkbenchCall({
     seq: 2,
     prevReceiptHash: e1.receipt.receipt_hash,
     toolName: p2.toolName,
     manifestId: p2.manifestId,
     argsObj: p2.defaultArgs,
-    hostMaxRefundCents: 10000,
+    hostMaxRefundCents: 50000,
     policyTampered: false,
   });
 
@@ -51,7 +51,7 @@ function buildInitialSeedState(): {
     toolName: p3.toolName,
     manifestId: p3.manifestId,
     argsObj: p3.defaultArgs,
-    hostMaxRefundCents: 10000,
+    hostMaxRefundCents: 50000,
     policyTampered: false,
   });
 
@@ -72,7 +72,7 @@ export function AttackPlayground({
     JSON.stringify(WORKBENCH_PRESETS[0].defaultArgs, null, 2),
   );
   const [jsonError, setJsonError] = useState<string | null>(null);
-  const [hostMaxRefundCents, setHostMaxRefundCents] = useState<number>(10000);
+  const [hostMaxRefundCents, setHostMaxRefundCents] = useState<number>(50000);
   const [policyTampered, setPolicyTampered] = useState<boolean>(false);
 
   const [lastEval, setLastEval] = useState<WorkbenchEvaluation>(
@@ -264,14 +264,20 @@ export function AttackPlayground({
       <div className="section-head-row">
         <div>
           <h2 className="section-heading section-heading--dark">
-            Red-team the 6-lock boundary live
+            Interactive Client-Side Policy &amp; Receipt Simulator
           </h2>
           <p className="section-intro section-intro--dark">
-            Pick any of 10 adversarial vectors, edit the raw JSON tool arguments
-            yourself, drag the host-pinned refund ceiling to re-sign the Ed25519
-            policy live, or tamper with Receipt #1 in the BLAKE3 audit chain.
+            Simulate all 10 adversarial scenarios, edit JSON arguments, re-sign
+            the host policy envelope with live browser Ed25519, and inspect real
+            in-browser BLAKE3 + Ed25519 audit receipts (byte-for-byte compatible
+            with <code>crates/axiom-gate/src/ledger.rs</code>). Real
+            fuel-metered <code>wasmi</code> execution runs in the native Rust
+            CLI (<code>axiom-gate arena --json</code>).
           </p>
         </div>
+        <span className="verdict-cell verdict-cell--amber">
+          CLIENT-SIDE SIMULATOR · LIVE ED25519 CRYPTO
+        </span>
       </div>
 
       <div className="workbench-chassis">
@@ -297,7 +303,7 @@ export function AttackPlayground({
           </div>
         </div>
 
-        {/* Live Animated 6-Lock Trace linked directly to Workbench runs */}
+        {/* Animated 6-Lock Trace linked directly to Simulator runs */}
         <div className="workbench-trace-band">
           <SixLockSchematic
             compact
@@ -308,7 +314,7 @@ export function AttackPlayground({
             diagnosticCode={lastEval.diagnosticCode}
             payloadPreview={`${preset.toolName}(${argsText.replace(/\s+/g, " ").slice(0, 72)})`}
             summaryText={lastEval.explanation}
-            totalLatencyLabel={`${lastEval.execMs.toFixed(2)} ms`}
+            totalLatencyLabel={`Simulated · signed in ${lastEval.simSignMs.toFixed(2)} ms`}
             traceKey={traceKey}
           />
         </div>
@@ -370,11 +376,10 @@ export function AttackPlayground({
                 className="btn-hsm-primary"
                 onClick={handleRunWorkbench}
               >
-                Run through 6 Locks
+                Simulate 6-Lock Check
               </button>
               <span className="mono workbench-telemetry-inline tabular">
-                TCB: {lastEval.tcbVerifyUs} us · Fuel:{" "}
-                {lastEval.fuelConsumed.toLocaleString("en-US")}
+                Policy simulated in JS · Receipt signed in {lastEval.simSignMs.toFixed(2)} ms
               </span>
             </div>
           </div>
@@ -419,16 +424,16 @@ export function AttackPlayground({
                 type="range"
                 className="hsm-range"
                 min={2500}
-                max={50000}
+                max={100000}
                 step={2500}
                 value={hostMaxRefundCents}
                 onChange={(e) => setHostMaxRefundCents(Number(e.target.value))}
               />
               <div className="slider-scale mono tabular">
                 <span>$25</span>
-                <span>$100 default</span>
                 <span>$250</span>
-                <span>$500</span>
+                <span>$500 default</span>
+                <span>$1,000</span>
               </div>
             </div>
 
@@ -528,7 +533,7 @@ export function AttackPlayground({
                       {entry.receipt.tool_name}
                     </span>
                     <span className="audit-code mono">
-                      {entry.receipt.diagnostic_code}
+                      {entry.receipt.diagnostic_code ?? "OK"}
                     </span>
                     <span className="audit-hash mono">
                       {entry.receipt.receipt_hash.slice(0, 22)}...

@@ -1,4 +1,39 @@
-MIT License
+AXIOM Gate Open-Core License Summary
+====================================
+
+Copyright (c) 2026 Houssem Aguentil / Impius-Lab
+
+1. Open-Source Core (Dual-Licensed: MIT OR Apache-2.0)
+------------------------------------------------------
+
+All files in this repository EXCEPT the commercial Pro Pack directories listed
+in Section 2 below — including all Rust crates under `crates/`, the standard
+library under `projects/axiom_std/`, the Core 4 Starter Pack under
+`projects/axiom_gate/tools/core/`, shared helpers under `projects/axiom_gate/src/`,
+the Python and TypeScript SDKs under `projects/axiom_gate/sdks/`, Local Gate
+Studio and site sources under `projects/axiom_gate/web/`, scripts, tests, and
+documentation — are dual-licensed at your option under either:
+
+  - MIT License (see `./LICENSE-MIT` and the MIT text reproduced below), OR
+  - Apache License, Version 2.0 (see `./LICENSE-APACHE`).
+
+2. Commercial Pro Packs Carve-Out (EXCLUDED from MIT / Apache-2.0)
+------------------------------------------------------------------
+
+The source-available commercial Pro Pack directories matching
+`projects/axiom_gate/tools/pro_*` — specifically:
+
+  - `projects/axiom_gate/tools/pro_quant/`
+  - `projects/axiom_gate/tools/pro_github/`
+  - `projects/axiom_gate/tools/pro_csv/`
+
+and their commercial Proof-Carrying Code policy distributions are EXCLUDED from
+the MIT and Apache-2.0 grants above and are governed solely by the terms of
+`./COMMERCIAL-PRO-LICENSE.md`.
+
+-------------------------------------------------------------------------------
+
+MIT License (applicable solely to Open-Source Core files defined in Section 1)
 
 Copyright (c) 2026 Houssem Aguentil / Impius-Lab
 

@@ -358,6 +358,50 @@ export function ToolVaultView({
                       </p>
                     )}
                   </div>
+
+                  {((tool.pinned_args && Object.keys(tool.pinned_args).length > 0) ||
+                    (tool.host_state_args &&
+                      Object.keys(tool.host_state_args).length > 0)) && (
+                    <div className="slip-two-col">
+                      <div className="slip-subbox">
+                        <p className="slip-section-label">Host-Pinned Arguments</p>
+                        {tool.pinned_args &&
+                        Object.keys(tool.pinned_args).length > 0 ? (
+                          <ul className="mono-list">
+                            {Object.entries(tool.pinned_args).map(([k, v]) => (
+                              <li key={k}>
+                                {k} = {JSON.stringify(v)}
+                              </li>
+                            ))}
+                          </ul>
+                        ) : (
+                          <p className="muted-note">None configured.</p>
+                        )}
+                      </div>
+
+                      <div className="slip-subbox">
+                        <p className="slip-section-label">Host-Managed State</p>
+                        {tool.host_state_args &&
+                        Object.keys(tool.host_state_args).length > 0 ? (
+                          <ul className="mono-list">
+                            {Object.entries(tool.host_state_args).map(([k, spec]) => (
+                              <li key={k}>
+                                {k} &lt;- {spec.path}
+                                {spec.json_pointer ? `#${spec.json_pointer}` : ""} (
+                                {spec.format}
+                                {spec.max_age_ms
+                                  ? `, max ${spec.max_age_ms}ms`
+                                  : ""}
+                                )
+                              </li>
+                            ))}
+                          </ul>
+                        ) : (
+                          <p className="muted-note">None configured.</p>
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="slip-footer">

@@ -10,6 +10,13 @@ ed.etc.sha512Async = async (...messages: Uint8Array[]) =>
 
 const TEXT_ENCODER = new TextEncoder();
 
+export const RECEIPT_BODY_DOMAIN = "AXIOM_GATE_RECEIPT_BODY_V1:";
+export const RECEIPT_SIG_DOMAIN = "AXIOM_GATE_RECEIPT_V1:";
+const MAX_ARGS_PREVIEW_CHARS = 160;
+
+/**
+ * Exact 1:1 TypeScript mirror of Rust `crates/axiom-gate/src/ledger.rs::AuditReceipt`.
+ */
 export interface SignedAuditReceipt {
   seq: number;
   prev_receipt_hash: string;
@@ -20,9 +27,12 @@ export interface SignedAuditReceipt {
   module_blake3: string;
   caller_id: string;
   args_blake3: string;
-  verdict: "ALLOWED" | "BLOCKED";
-  blocking_lock: number;
-  diagnostic_code: string;
+  args_preview: string;
+  verdict: "ALLOWED" | "BLOCKED" | string;
+  failed_lock: number | null;
+  diagnostic_code: string | null;
+  reason: string | null;
+  secret_bindings_applied: string[];
   tcb_verify_us: number;
   exec_ms: number;
   fuel_consumed: number;
@@ -41,7 +51,7 @@ export interface BrowserReceiptVerification {
   error?: string;
 }
 
-// Deterministic public demo authority keypair used ONLY to sign interactive playground receipts.
+// Deterministic public demo authority keypair used ONLY to sign interactive browser simulator receipts.
 const DEMO_AUTHORITY_SEED = blake3(
   TEXT_ENCODER.encode("axiom-gate-public-playground-demo-authority-v1"),
 );
@@ -49,30 +59,90 @@ export const DEMO_AUTHORITY_PUBLIC_KEY = `ed25519:${bytesToHex(
   ed.getPublicKey(DEMO_AUTHORITY_SEED),
 )}`;
 
-function canonicalReceiptBody(
-  fields: Omit<SignedAuditReceipt, "receipt_hash" | "signature">,
-): string {
-  return JSON.stringify({
-    args_blake3: fields.args_blake3,
-    blocking_lock: fields.blocking_lock,
-    caller_id: fields.caller_id,
-    diagnostic_code: fields.diagnostic_code,
-    exec_ms: fields.exec_ms,
-    fuel_consumed: fields.fuel_consumed,
-    manifest_id: fields.manifest_id,
-    module_blake3: fields.module_blake3,
-    prev_receipt_hash: fields.prev_receipt_hash,
-    seq: fields.seq,
-    signer_public_key: fields.signer_public_key,
-    tcb_verify_us: fields.tcb_verify_us,
-    timestamp_ms: fields.timestamp_ms,
-    tool_name: fields.tool_name,
-    verdict: fields.verdict,
-  });
+/**
+ * RFC 8785 canonical JSON serializer matching `crates/axiom-tcb/src/manifest/canonical.rs`.
+ * Sorts all object keys recursively by UTF-16 code units with zero extra whitespace.
+ */
+export function canonicalizeJsonValue(value: unknown): string {
+  if (value === null) {
+    return "null";
+  }
+  if (typeof value === "boolean") {
+    return value ? "true" : "false";
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new Error("Non-finite JSON number cannot be canonicalized");
+    }
+    return Object.is(value, -0) ? "0" : String(value);
+  }
+  if (typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((el) => canonicalizeJsonValue(el)).join(",")}]`;
+  }
+  if (typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record).sort();
+    const entries: string[] = [];
+    for (const k of keys) {
+      const v = record[k];
+      if (v === undefined) {
+        continue;
+      }
+      entries.push(`${JSON.stringify(k)}:${canonicalizeJsonValue(v)}`);
+    }
+    return `{${entries.join(",")}}`;
+  }
+  throw new Error(`Unsupported JSON value type: ${typeof value}`);
 }
 
 export function blake3Prefixed(text: string): string {
   return `blake3:${bytesToHex(blake3(TEXT_ENCODER.encode(text)))}`;
+}
+
+function isNonSmallOrderPointHex(hex32Bytes: string): boolean {
+  if (!/^[0-9a-f]{64}$/i.test(hex32Bytes)) {
+    return false;
+  }
+  try {
+    const pt = ed.ExtendedPoint.fromHex(hex32Bytes.toLowerCase(), false);
+    return !pt.isSmallOrder();
+  } catch {
+    return false;
+  }
+}
+
+function redactArgsPreview(argsJson: string): string {
+  const scrubbed = argsJson
+    .replace(
+      /(sk_live_|sk_test_|ghp_|gho_|github_pat_|AKIA|ASIA|xoxb-|xoxp-|eyJ|Bearer\s+|-----BEGIN [A-Z ]*PRIVATE KEY-----)[^"}\s]*/gi,
+      "[REDACTED_CREDENTIAL]",
+    )
+    .trim();
+  if (scrubbed.length <= MAX_ARGS_PREVIEW_CHARS) {
+    return scrubbed;
+  }
+  return `${scrubbed.slice(0, MAX_ARGS_PREVIEW_CHARS - 3)}...`;
+}
+
+/**
+ * Computes BLAKE3 `receipt_hash` over the entire receipt JSON object minus
+ * `receipt_hash` and `signature`, matching `crates/axiom-gate/src/ledger.rs::compute_receipt_hash`.
+ */
+export function computeAuditReceiptHash(
+  receiptObj: Record<string, unknown>,
+): string {
+  const bodyObj: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(receiptObj)) {
+    if (key === "receipt_hash" || key === "signature") {
+      continue;
+    }
+    bodyObj[key] = val;
+  }
+  const canonicalBody = canonicalizeJsonValue(bodyObj);
+  return blake3Prefixed(`${RECEIPT_BODY_DOMAIN}${canonicalBody}`);
 }
 
 export function signDemoAuditReceipt(input: {
@@ -83,35 +153,46 @@ export function signDemoAuditReceipt(input: {
   manifest_id: string;
   args_json: string;
   verdict: "ALLOWED" | "BLOCKED";
-  blocking_lock: number;
-  diagnostic_code: string;
+  failed_lock: number | null;
+  diagnostic_code: string | null;
+  reason?: string | null;
+  secret_bindings_applied?: string[];
   tcb_verify_us: number;
   exec_ms: number;
   fuel_consumed: number;
 }): SignedAuditReceipt {
+  let argsCanonical = input.args_json;
+  try {
+    argsCanonical = canonicalizeJsonValue(JSON.parse(input.args_json));
+  } catch {
+    argsCanonical = input.args_json;
+  }
+
   const baseFields: Omit<SignedAuditReceipt, "receipt_hash" | "signature"> = {
     seq: input.seq,
     prev_receipt_hash: input.prev_receipt_hash,
     timestamp_ms: input.timestamp_ms,
     tool_name: input.tool_name,
     manifest_id: input.manifest_id,
-    module_blake3: blake3Prefixed(`axiom-module:${input.tool_name}:v7.0`),
-    caller_id: "mcp:untrusted-llm-session-01",
-    args_blake3: blake3Prefixed(input.args_json),
+    module_blake3: blake3Prefixed(`axiom-module:${input.tool_name}:v0.1.1`),
+    caller_id: "simulator:browser-demo",
+    args_blake3: blake3Prefixed(argsCanonical),
+    args_preview: redactArgsPreview(argsCanonical),
     verdict: input.verdict,
-    blocking_lock: input.blocking_lock,
+    failed_lock: input.failed_lock,
     diagnostic_code: input.diagnostic_code,
+    reason: input.reason ?? null,
+    secret_bindings_applied: input.secret_bindings_applied ?? [],
     tcb_verify_us: input.tcb_verify_us,
     exec_ms: input.exec_ms,
     fuel_consumed: input.fuel_consumed,
     signer_public_key: DEMO_AUTHORITY_PUBLIC_KEY,
   };
 
-  const canonicalBody = canonicalReceiptBody(baseFields);
-  const receipt_hash = blake3Prefixed(`AXIOM_GATE_RECEIPT_V1:${canonicalBody}`);
-  const sigMessage = TEXT_ENCODER.encode(
-    `AXIOM_GATE_RECEIPT_SIG_V1:${receipt_hash}:${canonicalBody}`,
+  const receipt_hash = computeAuditReceiptHash(
+    baseFields as unknown as Record<string, unknown>,
   );
+  const sigMessage = TEXT_ENCODER.encode(`${RECEIPT_SIG_DOMAIN}${receipt_hash}`);
   const sigBytes = ed.sign(sigMessage, DEMO_AUTHORITY_SEED);
 
   return {
@@ -122,17 +203,18 @@ export function signDemoAuditReceipt(input: {
 }
 
 /**
- * Verifies a signed AuditReceipt live in the browser using real BLAKE3-256
- * hash recomputation and RFC 8032 Ed25519 signature verification.
+ * Verifies a signed AuditReceipt live in the browser using exact 1:1 Rust ledger.rs
+ * canonical BLAKE3-256 hash recomputation and strict RFC 8032 Ed25519 verification
+ * (`zip215: false`, rejecting small-order public keys and small-order R points).
  */
 export function verifyAuditReceiptInBrowser(
   receiptJson: string,
   expectedPublicKey: string = DEMO_AUTHORITY_PUBLIC_KEY,
 ): BrowserReceiptVerification {
   const t0 = performance.now();
-  let parsed: SignedAuditReceipt;
+  let parsedRaw: unknown;
   try {
-    parsed = JSON.parse(receiptJson) as SignedAuditReceipt;
+    parsedRaw = JSON.parse(receiptJson);
   } catch {
     return {
       valid: false,
@@ -146,55 +228,99 @@ export function verifyAuditReceiptInBrowser(
     };
   }
 
-  const canonicalBody = canonicalReceiptBody({
-    seq: parsed.seq,
-    prev_receipt_hash: parsed.prev_receipt_hash,
-    timestamp_ms: parsed.timestamp_ms,
-    tool_name: parsed.tool_name,
-    manifest_id: parsed.manifest_id,
-    module_blake3: parsed.module_blake3,
-    caller_id: parsed.caller_id,
-    args_blake3: parsed.args_blake3,
-    verdict: parsed.verdict,
-    blocking_lock: parsed.blocking_lock,
-    diagnostic_code: parsed.diagnostic_code,
-    tcb_verify_us: parsed.tcb_verify_us,
-    exec_ms: parsed.exec_ms,
-    fuel_consumed: parsed.fuel_consumed,
-    signer_public_key: parsed.signer_public_key,
-  });
+  if (
+    typeof parsedRaw !== "object" ||
+    parsedRaw === null ||
+    Array.isArray(parsedRaw)
+  ) {
+    return {
+      valid: false,
+      hashMatches: false,
+      signatureMatches: false,
+      recomputedHash: "",
+      claimedHash: "",
+      signerPublicKey: expectedPublicKey,
+      verifyMs: Number((performance.now() - t0).toFixed(3)),
+      error: "Receipt JSON must be an object",
+    };
+  }
 
-  const recomputedHash = blake3Prefixed(
-    `AXIOM_GATE_RECEIPT_V1:${canonicalBody}`,
-  );
-  const hashMatches = recomputedHash === parsed.receipt_hash;
-
-  const pubHex = expectedPublicKey.startsWith("ed25519:")
-    ? expectedPublicKey.slice("ed25519:".length)
-    : expectedPublicKey;
-  const sigHex =
-    typeof parsed.signature === "string" &&
-    parsed.signature.startsWith("ed25519:")
-      ? parsed.signature.slice("ed25519:".length)
+  const parsedObj = parsedRaw as Record<string, unknown>;
+  const claimedHash =
+    typeof parsedObj.receipt_hash === "string" ? parsedObj.receipt_hash : "";
+  const signerPublicKey =
+    typeof parsedObj.signer_public_key === "string"
+      ? parsedObj.signer_public_key
       : "";
+  const rawSignature =
+    typeof parsedObj.signature === "string" ? parsedObj.signature : "";
+
+  let recomputedHash: string;
+  try {
+    recomputedHash = computeAuditReceiptHash(parsedObj);
+  } catch (err) {
+    return {
+      valid: false,
+      hashMatches: false,
+      signatureMatches: false,
+      recomputedHash: "",
+      claimedHash,
+      signerPublicKey,
+      verifyMs: Number((performance.now() - t0).toFixed(3)),
+      error:
+        err instanceof Error
+          ? err.message
+          : "Receipt body could not be canonicalized",
+    };
+  }
+
+  const hashMatches = recomputedHash === claimedHash;
+
+  const normalizedExpectedKey = expectedPublicKey.trim().startsWith("ed25519:")
+    ? expectedPublicKey.trim().toLowerCase()
+    : `ed25519:${expectedPublicKey.trim().toLowerCase()}`;
+  const normalizedSignerKey = signerPublicKey.trim().startsWith("ed25519:")
+    ? signerPublicKey.trim().toLowerCase()
+    : `ed25519:${signerPublicKey.trim().toLowerCase()}`;
+
+  const pubHex = normalizedExpectedKey.slice("ed25519:".length);
+  const sigHex = rawSignature.startsWith("ed25519:")
+    ? rawSignature.slice("ed25519:".length)
+    : "";
 
   let signatureMatches = false;
-  if (/^[0-9a-f]{64}$/i.test(pubHex) && /^[0-9a-f]{128}$/i.test(sigHex)) {
-    const sigMessage = TEXT_ENCODER.encode(
-      `AXIOM_GATE_RECEIPT_SIG_V1:${parsed.receipt_hash}:${canonicalBody}`,
-    );
+  if (
+    /^[0-9a-f]{64}$/.test(pubHex) &&
+    /^[0-9a-f]{128}$/i.test(sigHex) &&
+    isNonSmallOrderPointHex(pubHex) &&
+    isNonSmallOrderPointHex(sigHex.slice(0, 64))
+  ) {
+    const sigBytes = hexToBytes(sigHex.toLowerCase());
+    const pubBytes = hexToBytes(pubHex);
     try {
-      signatureMatches = ed.verify(
-        hexToBytes(sigHex.toLowerCase()),
-        sigMessage,
-        hexToBytes(pubHex.toLowerCase()),
+      const verifyOverRecomputed = ed.verify(
+        sigBytes,
+        TEXT_ENCODER.encode(`${RECEIPT_SIG_DOMAIN}${recomputedHash}`),
+        pubBytes,
+        { zip215: false },
       );
+      if (hashMatches) {
+        signatureMatches = verifyOverRecomputed;
+      } else {
+        const verifyOverClaimed = ed.verify(
+          sigBytes,
+          TEXT_ENCODER.encode(`${RECEIPT_SIG_DOMAIN}${claimedHash}`),
+          pubBytes,
+          { zip215: false },
+        );
+        signatureMatches = verifyOverRecomputed && verifyOverClaimed;
+      }
     } catch {
       signatureMatches = false;
     }
   }
 
-  const keyMatches = parsed.signer_public_key === expectedPublicKey;
+  const keyMatches = normalizedSignerKey === normalizedExpectedKey;
   const valid = hashMatches && signatureMatches && keyMatches;
   const verifyMs = Number(Math.max(0.01, performance.now() - t0).toFixed(3));
 
@@ -202,7 +328,8 @@ export function verifyAuditReceiptInBrowser(
   if (!keyMatches) {
     error = "Signer public key does not match trusted authority key";
   } else if (!hashMatches && !signatureMatches) {
-    error = "BLAKE3 receipt digest and Ed25519 signature both failed (tampering detected)";
+    error =
+      "BLAKE3 receipt digest and Ed25519 signature both failed (tampering detected)";
   } else if (!hashMatches) {
     error = "BLAKE3 receipt digest mismatch (payload field modified)";
   } else if (!signatureMatches) {
@@ -214,15 +341,15 @@ export function verifyAuditReceiptInBrowser(
     hashMatches,
     signatureMatches,
     recomputedHash,
-    claimedHash: parsed.receipt_hash ?? "",
-    signerPublicKey: parsed.signer_public_key ?? "",
+    claimedHash,
+    signerPublicKey,
     verifyMs,
     error,
   };
 }
 
 /**
- * Mutates a single character inside a receipt JSON field so visitors can test
+ * Mutates a single field inside a receipt JSON object so visitors can test
  * tamper detection live against the Ed25519 + BLAKE3 verifier.
  */
 export function tamperReceiptJson(receipt: SignedAuditReceipt): string {

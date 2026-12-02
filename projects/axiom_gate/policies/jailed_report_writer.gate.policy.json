@@ -2,19 +2,21 @@
   "schema_version": "axiom-gate/v1",
   "tool_name": "jailed_report_writer",
   "pack_tier": "core",
-  "description": "Write markdown, text, JSON, or CSV reports inside a jailed output directory with host-pinned size ceiling while blocking scripts and credential leaks",
+  "description": "Write markdown, text, JSON, or CSV reports inside a segregated ../data/reports directory with host-pinned size ceiling while blocking scripts and credential leaks",
   "entry_function": "write_safe_report",
   "module_path": "../tools/core/jailed_report_writer.axiom",
   "trust_manifest_path": "jailed_report_writer.trust.jsonld",
   "pcc_bundle_path": "jailed_report_writer.pcc.json",
-  "module_blake3": "blake3:733c14f046a8623bcb09db0be1117183326695ec21fdf321bfe0ce85de8dcf3e",
-  "manifest_id": "axiom_gate_jailed_report_writer_733c14f046a8623b",
+  "module_blake3": "blake3:1cc57993eebef904d5fc5d538b900f87059d6d3735a940fa602278105b7aeb2e",
+  "pcc_blake3": "blake3:972d5937cf6091fe773a3edcfdf4c58fc02913c5aff19425165b71c883bea1f5",
+  "trust_manifest_blake3": "blake3:849e7eb23590e67718c5f8d421b566a631a535bb2f003dcd143b391b43c6c9dd",
+  "manifest_id": "axiom_gate_jailed_report_writer_1cc57993eebef904",
   "execution_backend": "wasm",
   "fuel_limit": 50000000,
   "rate_limit_per_minute": 60,
   "sandbox": {
     "allow_dirs": [
-      "../data/output"
+      "../data/reports"
     ],
     "allow_hosts": [],
     "allow_routes": [],
@@ -25,9 +27,12 @@
     "additionalProperties": false,
     "properties": {
       "content": {
+        "maxLength": 65536,
         "type": "string"
       },
       "output_path": {
+        "maxLength": 256,
+        "minLength": 1,
         "type": "string"
       }
     },
@@ -46,5 +51,5 @@
     "max_bytes": 65536
   },
   "signer_public_key": "ed25519:7d1f2eeda04dcad42460262c125586c242432c2050139e76e62034dafeb52f4d",
-  "signature": "ed25519:3d1ff0e9d11466d80bce49bd1e8264601bb9d97af94cd92a3c04a25fd0fed10fa0f887601b382e8b2f8105f056ee360592c4a6b9a8f42f913ae3b90f083e7005"
+  "signature": "ed25519:9ce196880919526d73ba5005e124b19b8f7281501fe9f5a67c109edf4e29c882c3ec39e92a8f7a4b15b1c852810d2a259d4bbf02f8bb1f712f36598a76c3730f"
 }

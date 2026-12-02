@@ -1,18 +1,31 @@
 # `@impius/axiom-gate` TypeScript / Node.js SDK
 
-Zero-dependency TypeScript / ESM SDK and OpenAI + Vercel AI adapters for **AXIOM Gate** — the Proof-Carrying AI Agent Tool Firewall.
+Zero-dependency TypeScript / ESM SDK, CLI launcher (`npx @impius/axiom-gate`), and OpenAI + Vercel AI adapters for **AXIOM Gate** — the Proof-Carrying AI Agent Tool Firewall.
 
-- **Zero runtime dependencies**: uses Node.js built-ins (`node:child_process`, `node:readline`, `node:fs`, `node:path`) only.
-- **Persistent stdio MCP pool**: spawns `axiom gate mcp-serve --transport stdio` once per `AxiomGate.connect(...)` session for sub-5ms warm calls.
-- **Fail-closed 6-lock verification**: Ed25519 policy signatures, frozen `axiom-tcb` PCC verification, BLAKE3 source pinning, strict schema + anti-`Cap<...>` spoofing, fuel-metered `wasmi` sandbox, and BLAKE3 + Ed25519 audit ledgers.
+- **Zero runtime dependencies**: uses Node.js `>=18.18.0` built-ins (`node:child_process`, `node:readline`, `node:fs`, `node:path`) only.
+- **Persistent stdio MCP pool**: spawns `axiom-gate mcp-serve --transport=stdio` once per `AxiomGate.connect(...)` session to avoid per-call startup overhead.
+- **Fail-closed 6-lock verification**: Ed25519 policy signatures against a pinned keyring (`pubkey`), frozen `axiom-tcb` PCC verification, BLAKE3 source pinning, strict schema + anti-`Cap<...>` spoofing, fuel-metered `wasmi` sandbox, and BLAKE3 + Ed25519 audit ledgers.
+- **Trusted binary resolution**: resolves `axiomBin` -> `AXIOM_GATE_BIN` -> `~/.axiom-gate/bin/axiom-gate` -> native `axiom-gate` on `PATH` (skipping shims). Local workspace `target/release` discovery is opt-in via `AXIOM_GATE_DEV_WORKSPACE=1`.
+
+## Install
+
+```bash
+npm install @impius/axiom-gate
+```
+
+Prebuilt native binaries are distributed for `macOS (arm64/x86_64)`, `Linux (x86_64)`, and `Windows (x86_64)`.
 
 ## Quickstart
 
 ```ts
+import { readFileSync } from "node:fs";
 import { AxiomGate, asOpenAiTools, asVercelAiTools } from "@impius/axiom-gate";
+
+const demoPubkey = readFileSync("projects/axiom_gate/policies/demo_org.pub", "utf8").trim();
 
 const gate = await AxiomGate.connect({
   policyDir: "projects/axiom_gate/policies",
+  pubkey: demoPubkey,
   ledgerPath: "audit_ledger.jsonl",
 });
 
@@ -53,5 +66,5 @@ try {
 npm install
 npm run typecheck
 npm run build
-npm test
+AXIOM_GATE_DEV_WORKSPACE=1 npm test
 ```

@@ -20,8 +20,11 @@ serde_json = "1.0"
 thiserror = "1.0"
 blake3 = { version = "1.5", features = ["std"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1.10", features = ["std"] }
 webpki-roots = "0.26"
-rustls-pemfile = "2.2"
+zeroize = "1.8"
+getrandom = "0.2"
+base64 = "0.22"
 
 [dev-dependencies]
 axiom-codec = { path = "../axiom-codec" }

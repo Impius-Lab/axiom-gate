@@ -162,11 +162,13 @@ export function isValidLicenseTier(value: unknown): value is LicenseTier {
 }
 
 /**
- * Computes BLAKE3-256 over lowercased, trimmed UTF-8 email bytes,
- * matching Rust `blake3::hash(email.trim().to_lowercase().as_bytes())`.
+ * Computes BLAKE3-256 over ASCII-lowercased, trimmed UTF-8 email bytes,
+ * matching Rust `blake3::hash(email.trim().to_ascii_lowercase().as_bytes())`.
  */
 export function hashHolderEmail(email: string): string {
-  const normalized = email.trim().toLowerCase();
+  const normalized = email
+    .trim()
+    .replace(/[A-Z]/g, (ch) => ch.toLowerCase());
   const digest = blake3(TEXT_ENCODER.encode(normalized));
   return `blake3:${bytesToHex(digest)}`;
 }
@@ -225,11 +227,11 @@ export function validateLicensePayload(
     obj.expires_at_ms !== null &&
     (typeof obj.expires_at_ms !== "number" ||
       !Number.isSafeInteger(obj.expires_at_ms) ||
-      obj.expires_at_ms < 0)
+      obj.expires_at_ms <= obj.issued_at_ms)
   ) {
     return {
       ok: false,
-      error: "expires_at_ms must be null or a non-negative integer",
+      error: "expires_at_ms must be null or a safe integer greater than issued_at_ms",
     };
   }
   if (
@@ -327,19 +329,47 @@ export function mintLicenseToken(
   };
 }
 
+const MAX_LICENSE_TOKEN_BYTES = 8 * 1024;
+
+function isStrictEd25519PointNonSmallOrder(bytes32: Uint8Array): boolean {
+  if (bytes32.length !== 32) {
+    return false;
+  }
+  try {
+    const point = ed.ExtendedPoint.fromHex(bytesToHex(bytes32), false);
+    return !point.isSmallOrder();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Verifies a GATE-PRO-V1 token offline against an Ed25519 public key.
- * Checks structure, canonical JCS payload, Ed25519 signature, and expiration.
+ * Checks structure, canonical JCS payload, strict RFC 8032 Ed25519 signature
+ * (non-small-order public key & R point, zip215: false), and expiration.
  */
 export function verifyLicenseToken(
   token: string,
   pubKey: string,
   nowMs: number = Date.now(),
 ): LicenseVerifyResult {
+  if (!Number.isFinite(nowMs) || nowMs <= 0) {
+    return {
+      valid: false,
+      expired: false,
+      payload: null,
+      public_key: null,
+      error: "Invalid verification clock timestamp",
+    };
+  }
+
   let pubBytes: Uint8Array;
   let formattedPubKey: string;
   try {
     pubBytes = parseKeyHex32(pubKey, "Public key");
+    if (!isStrictEd25519PointNonSmallOrder(pubBytes)) {
+      throw new Error("Public key is invalid or small-order");
+    }
     formattedPubKey = `ed25519:${bytesToHex(pubBytes)}`;
   } catch (err) {
     return {
@@ -352,6 +382,15 @@ export function verifyLicenseToken(
   }
 
   const trimmed = token.trim();
+  if (trimmed.length > MAX_LICENSE_TOKEN_BYTES) {
+    return {
+      valid: false,
+      expired: false,
+      payload: null,
+      public_key: formattedPubKey,
+      error: "License token exceeds maximum allowed size",
+    };
+  }
   const parts = trimmed.split(".");
   if (parts.length !== 3) {
     return {
@@ -451,7 +490,10 @@ export function verifyLicenseToken(
   );
   let sigValid = false;
   try {
-    sigValid = ed.verify(sigBytes, signingMessage, pubBytes);
+    const rBytes = sigBytes.subarray(0, 32);
+    if (isStrictEd25519PointNonSmallOrder(rBytes)) {
+      sigValid = ed.verify(sigBytes, signingMessage, pubBytes, { zip215: false });
+    }
   } catch {
     sigValid = false;
   }
@@ -460,7 +502,7 @@ export function verifyLicenseToken(
     return {
       valid: false,
       expired: false,
-      payload: validated.payload,
+      payload: null,
       public_key: formattedPubKey,
       error: "Ed25519 signature verification failed",
     };

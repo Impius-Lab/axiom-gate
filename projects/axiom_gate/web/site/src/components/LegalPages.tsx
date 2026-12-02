@@ -12,6 +12,9 @@ const LEGAL_TABS: Array<{ id: LegalPageId; label: string; path: string }> = [
   { id: "refunds", label: "Refund Policy", path: "/refunds" },
 ];
 
+const SITE_ORIGIN =
+  "https://axiom-gate-site.weight-space-engineering.workers.dev";
+
 export function LegalPages({
   page,
   onNavigateLegal,
@@ -71,7 +74,7 @@ export function LegalPages({
           <h2 className="chalk-subheading">Publisher and scope</h2>
           <p>
             AXIOM Gate (&ldquo;Software&rdquo;) and{" "}
-            <code>axiom-gate.dev</code> are published and operated by{" "}
+            <code>{SITE_ORIGIN}</code> are published and operated by{" "}
             <strong>Houssem Aguentil (Impius-Lab)</strong>, Independent
             Auto-Entrepreneur based in Algiers, Algeria (contact:{" "}
             <a href="mailto:2aghous94@gmail.com">2aghous94@gmail.com</a>). By
@@ -87,10 +90,10 @@ export function LegalPages({
               <strong>Open-Source Core (Permanent, MIT OR Apache-2.0):</strong>{" "}
               The AXIOM Gate CLI, frozen <code>axiom-tcb</code> proof checker
               (1,764 code LoC), MCP server, Python and TypeScript SDKs, Local
-              Gate Studio, and the 4 Core tool packs are permanently licensed
-              under <strong>MIT OR Apache-2.0</strong> at your option. The Core
-              will never be relicensed to a restrictive source-available
-              license.
+              Gate Studio, HTML/JSON <code>audit export</code>, and the 4 Core
+              tool packs are permanently licensed under{" "}
+              <strong>MIT OR Apache-2.0</strong> at your option. The Core will
+              never be relicensed to a restrictive source-available license.
             </li>
             <li>
               <strong>
@@ -110,11 +113,11 @@ export function LegalPages({
               or public redistribution of commercial pack sources or binaries).
             </li>
             <li>
-              <strong>Team / Org Annual License ($299/yr):</strong> Covers up
-              to ten (10) developers within a single legal organization, shared
-              CI/CD runners, and compliance report export workflows. Issued as
-              an annual offline-verifiable <code>team_org</code> Ed25519 token
-              valid for 365 days per billing cycle.
+              <strong>Team / Org Annual License ($299/yr):</strong> Covers
+              commercial use of all 3 Pro Packs for up to ten (10) developers
+              within a single legal organization plus shared CI/CD runners.
+              Issued as an annual offline-verifiable <code>team_org</code>{" "}
+              Ed25519 token valid for 365 days per billing cycle.
             </li>
             <li>
               <strong>Enterprise Agreements:</strong> Custom Z3-verified{" "}
@@ -143,7 +146,7 @@ export function LegalPages({
           </h2>
           <p>
             AXIOM Gate enforces deterministic Wasm sandboxing, route-pinned host
-            credential brokering, and Z3-verified tool postconditions within the
+            credential brokering, and sign-time Z3-verified contracts within the
             documented trust boundary (see{" "}
             <a
               href="https://github.com/Impius-Lab/axiom-gate/blob/main/SECURITY.md"
@@ -196,7 +199,7 @@ export function LegalPages({
             Cookie-less website analytics (zero consent popup)
           </h2>
           <p>
-            <code>axiom-gate.dev</code> uses strictly cookie-less{" "}
+            <code>{SITE_ORIGIN}</code> uses strictly cookie-less{" "}
             <strong>Cloudflare Web Analytics</strong> to measure aggregate page
             views and performance. We set zero tracking cookies, store zero
             cross-site identifiers, run zero advertising pixels, and never sell
@@ -215,8 +218,8 @@ export function LegalPages({
           <ul className="chalk-list">
             <li>
               <code>holder_email_hash</code>: irreversible{" "}
-              <code>blake3(email.trim().toLowerCase())</code> digest (no raw
-              email address is stored in <code>LICENSE_KV</code>)
+              <code>blake3(email.trim().to_ascii_lowercase())</code> digest (no
+              raw email address is stored in <code>LICENSE_KV</code>)
             </li>
             <li>
               <code>whop_membership_id</code>, <code>license_id</code>,{" "}
@@ -248,8 +251,8 @@ export function LegalPages({
               tax/VAT fulfillment, and membership lifecycle webhooks.
             </li>
             <li>
-              <strong>Resend, Inc.:</strong> Transactional email delivery of
-              purchased offline Ed25519 license tokens.
+              <strong>Resend, Inc.:</strong> Optional transactional email
+              delivery of purchased offline Ed25519 license tokens.
             </li>
           </ul>
 
@@ -289,7 +292,10 @@ export function LegalPages({
             signed offline <code>GATE-PRO-V1</code> license token or any
             purchased Pro Pack fails its documented cryptographic verification (
             <code>axiom-gate pack verify-license</code>) or documented execution
-            behavior on a supported <strong>Linux, macOS, or Windows</strong>{" "}
+            behavior on a supported{" "}
+            <strong>
+              Linux (x86_64), macOS (arm64/x86_64), or Windows (x86_64)
+            </strong>{" "}
             environment, and we cannot resolve the defect promptly, we will
             issue a <strong>100% full refund</strong> directly through Whop.
           </p>
@@ -328,7 +334,8 @@ export function LegalPages({
             <li>
               Once processed, Whop refunds the original payment method and the
               associated membership is deactivated and marked revoked in our
-              online license verification index.
+              online license verification index (and your commercial right to
+              use the refunded Pro Pack terminates).
             </li>
           </ul>
         </article>

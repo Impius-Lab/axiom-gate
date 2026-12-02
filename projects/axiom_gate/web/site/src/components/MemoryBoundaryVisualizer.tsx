@@ -86,12 +86,42 @@ export function MemoryBoundaryVisualizer() {
   const [scanning, setScanning] = useState<boolean>(false);
   const [scanComplete, setScanComplete] = useState<boolean>(true);
   const [activeRowIdx, setActiveRowIdx] = useState<number>(0);
-  const [wirePhase, setWirePhase] = useState<number>(0);
+  const [wirePhase, setWirePhase] = useState<number>(0.65);
+  const [isInView, setIsInView] = useState<boolean>(false);
+  const sectionRef = useRef<HTMLElement | null>(null);
   const scanRafRef = useRef<number | null>(null);
   const wireRafRef = useRef<number | null>(null);
 
-  // Subtle continuous wire telemetry motion (honors prefers-reduced-motion)
+  // Gate continuous rAF telemetry strictly on viewport visibility (0 CPU when off-screen)
   useEffect(() => {
+    const node = sectionRef.current;
+    if (!node || typeof IntersectionObserver === "undefined") {
+      setIsInView(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (entry) {
+          setIsInView(entry.isIntersecting);
+        }
+      },
+      { threshold: 0.05 },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+
+  // Subtle continuous wire telemetry motion (honors prefers-reduced-motion & pauses off-screen)
+  useEffect(() => {
+    if (!isInView) {
+      if (wireRafRef.current !== null) {
+        cancelAnimationFrame(wireRafRef.current);
+        wireRafRef.current = null;
+      }
+      return;
+    }
+
     const prefersReduced =
       typeof window !== "undefined" &&
       typeof window.matchMedia === "function" &&
@@ -113,9 +143,10 @@ export function MemoryBoundaryVisualizer() {
     return () => {
       if (wireRafRef.current !== null) {
         cancelAnimationFrame(wireRafRef.current);
+        wireRafRef.current = null;
       }
     };
-  }, [mode]);
+  }, [mode, isInView]);
 
   useEffect(() => {
     return () => {
@@ -175,9 +206,10 @@ export function MemoryBoundaryVisualizer() {
 
   return (
     <section
+      ref={sectionRef}
       id="memory-xray"
       className="lab-section reveal-section"
-      aria-label="Zero-Secret Memory Isolation X-Ray"
+      aria-label="Schematic Boundary View: Guest Linear Memory vs. Host Broker"
     >
       <div className="section-head-row">
         <div>
@@ -185,9 +217,9 @@ export function MemoryBoundaryVisualizer() {
             Your API keys never touch the sandbox
           </h2>
           <p className="section-intro section-intro--dark">
-            Inspect the memory boundary between the host process and untrusted
-            tool execution. Switch modes to compare shared-process MCP servers
-            against the AXIOM Gate host-only TLS 1.3 bulkhead.
+            Schematic Boundary View (Guest Linear Memory vs. Host Broker):
+            compare shared-process MCP servers against the AXIOM Gate host-only
+            TLS 1.2/1.3 (rustls) WASI egress broker.
           </p>
         </div>
 
@@ -406,21 +438,25 @@ export function MemoryBoundaryVisualizer() {
                 </div>
                 <div>
                   <dt>Header binding</dt>
-                  <dd>Authorization injected strictly on TLS 1.3 wire post-Wasm</dd>
+                  <dd>
+                    Authorization injected inside the Rust host WASI egress
+                    handler over TLS 1.2/1.3 (zero secret bytes enter Wasm
+                    memory)
+                  </dd>
                 </div>
               </dl>
 
               {/* Animated Host-Wire Outbound Dispatch Rail */}
               <div className="host-wire-box">
                 <div className="host-wire-head mono">
-                  <span>Host TLS 1.3 egress wire</span>
+                  <span>Host TLS 1.2/1.3 (rustls) egress wire</span>
                   <span className="text-emerald">Exact allowlist match</span>
                 </div>
                 <svg
                   className="host-wire-svg"
                   viewBox="0 0 420 54"
                   role="img"
-                  aria-label="Outbound HTTPS packet receiving host-only Authorization header strictly outside Wasm"
+                  aria-label="Outbound HTTPS packet receiving host-only Authorization header inside the Rust host WASI egress handler"
                 >
                   <line x1="16" y1="27" x2="404" y2="27" stroke="#26302c" strokeWidth="3" />
                   <line
@@ -447,28 +483,28 @@ export function MemoryBoundaryVisualizer() {
                   />
                 </svg>
                 <p className="host-wire-caption mono">
-                  Authorization: Bearer [bound_on_host_socket_only] · TLS 1.3
+                  Authorization: Bearer [bound_in_host_wasi_egress] · TLS 1.2/1.3
                 </p>
               </div>
             </div>
 
-            {/* Center Steel Bulkhead Wall */}
+            {/* Center Bulkhead Divider */}
             <div className="bulkhead-wall" aria-hidden="true">
               <div className="bulkhead-rivets" />
               <div className="bulkhead-spine mono">
-                RUST TLS 1.3 BULKHEAD · ZERO SHARED HEAP
+                RUST WASI EGRESS BULKHEAD · ZERO SHARED HEAP
               </div>
               <div className="bulkhead-rivets" />
             </div>
 
-            {/* Right Bay: Pure-Rust wasmi Linear Memory */}
+            {/* Right Bay: Pure-Rust wasmi Linear Memory Schematic */}
             <div className="bulkhead-bay">
               <div className="xray-pane-head">
                 <h3 className="xray-pane-title">
-                  Pure-Rust wasmi Linear Memory (64 KiB)
+                  Schematic Boundary View (Guest Linear Memory vs. Host Broker)
                 </h3>
                 <span className="verdict-cell verdict-cell--amber">
-                  FUEL-METERED JAIL
+                  SCHEMATIC VIEW
                 </span>
               </div>
 
@@ -483,7 +519,7 @@ export function MemoryBoundaryVisualizer() {
                 <div
                   className="hex-viewer"
                   role="region"
-                  aria-label="Live Wasm linear memory hex dump"
+                  aria-label="Schematic Boundary View of Wasm guest linear memory layout"
                 >
                   {WASM_HEX_ROWS.map((row, idx) => (
                     <button
@@ -503,7 +539,7 @@ export function MemoryBoundaryVisualizer() {
               </div>
 
               <p className="hex-footnote mono">
-                Inspecting {focusedRow.offset}: {focusedRow.note}
+                Schematic row {focusedRow.offset}: {focusedRow.note}
               </p>
 
               <div className="scan-action-bar">
@@ -514,8 +550,8 @@ export function MemoryBoundaryVisualizer() {
                   disabled={scanning}
                 >
                   {scanning
-                    ? `Scanning pages (${scannedHexAddress})...`
-                    : "Scan Wasm Memory for Secrets"}
+                    ? `Inspecting layout (${scannedHexAddress})...`
+                    : "Inspect Schematic Memory Layout"}
                 </button>
 
                 <span
@@ -526,8 +562,8 @@ export function MemoryBoundaryVisualizer() {
                   aria-live="polite"
                 >
                   {scanning
-                    ? `Sweeping 0x0000..${scannedHexAddress}`
-                    : "0 secret bytes found (0x0000..0xFFFF)"}
+                    ? `Sweeping schematic 0x0000..${scannedHexAddress}`
+                    : "Illustrative layout: 0 secret bytes cross into Wasm memory"}
                 </span>
               </div>
             </div>

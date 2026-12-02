@@ -1,14 +1,14 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=84.1.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "axiom-gate"
-version = "0.1.0"
+version = "0.1.1"
 description = "Zero-dependency Python SDK, CLI launcher & LLM framework adapters for AXIOM Gate (Proof-Carrying AI Agent Tool Firewall)"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = { text = "MIT OR Apache-2.0" }
 authors = [{ name = "Houssem Aguentil", email = "2aghous94@gmail.com" }]
 keywords = ["ai-agents", "mcp", "security", "firewall", "wasm", "proof-carrying-code", "axiom-gate"]
 classifiers = [

@@ -314,14 +314,15 @@ TEXT_EXTENSIONS: Set[str] = {
     ".example",
 }
 
-# Built dynamically so this script itself never triggers its own literal scanners.
-_LOCAL_USER_PREFIX = "Users"
-_LOCAL_USER_NAME = "Houssem"
+# Generic local developer home-directory path detector (zero hardcoded usernames or internal repo names).
+_PLACEHOLDER_USERS = (
+    r"(?:Public|Default|All Users|user|you|alice|bob|example|runner|dev|axiom|yourname)"
+)
 LOCAL_PATH_RE = re.compile(
-    rf"(?:[A-Za-z]:[/\\])?{_LOCAL_USER_PREFIX}[/\\]{_LOCAL_USER_NAME}\b",
+    rf"(?:[A-Za-z]:[/\\]Users[/\\](?!{_PLACEHOLDER_USERS}\b)[A-Za-z0-9_.-]+|"
+    rf"(?<![A-Za-z0-9_])/(?:Users|home)/(?!{_PLACEHOLDER_USERS}\b)[A-Za-z0-9_.-]+)",
     flags=re.IGNORECASE,
 )
-AIRGAP_FORBIDDEN_TOKEN = "zk-soundness-" + "private"
 PRIVKEY_FIELD_NAME = "private_key_" + "hex"
 PRIVKEY_HEX_LITERAL_RE = re.compile(
     rf'"{PRIVKEY_FIELD_NAME}"\s*:\s*"[0-9a-fA-F]{{64}}"'
@@ -330,13 +331,29 @@ PEM_PRIVATE_KEY_BLOCK_RE = re.compile(
     r"-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+|ENCRYPTED\s+)?PRIVATE\s+KEY-----\s+[A-Za-z0-9+/=]{16,}"
 )
 
-# Known monorepo developer fallback line inside axiom-cli that is stripped on public export
-_RSI_DEV_FALLBACK_LINE = (
-    f'        PathBuf::from("c:/{_LOCAL_USER_PREFIX}/{_LOCAL_USER_NAME}/AI_PROGRAMMING_LANGUAGE"),'
-)
-_RSI_DEV_FALLBACK_ALT = (
-    f'        PathBuf::from("c:/{_LOCAL_USER_PREFIX}/{_LOCAL_USER_NAME}/Documents/AI_PROGRAMMING_LANGUAGE"),'
-)
+LOCAL_DENYLIST_FILENAME = "export_denylist.local.json"
+
+
+def _load_optional_denylist_tokens(root: Path) -> List[str]:
+    """Loads optional extra denylist strings from non-exported local config or env var."""
+    tokens: List[str] = []
+    env_raw = os.environ.get("AXIOM_GATE_EXPORT_DENYLIST", "").strip()
+    if env_raw:
+        for item in env_raw.split(","):
+            cleaned = item.strip().lower()
+            if cleaned:
+                tokens.append(cleaned)
+    local_cfg = root / "projects" / "axiom_gate" / "scripts" / LOCAL_DENYLIST_FILENAME
+    if local_cfg.is_file():
+        try:
+            data = json.loads(local_cfg.read_text(encoding="utf-8"))
+            raw_list = data.get("forbidden_tokens", []) if isinstance(data, dict) else []
+            for item in raw_list:
+                if isinstance(item, str) and item.strip():
+                    tokens.append(item.strip().lower())
+        except Exception:
+            pass
+    return sorted(set(tokens))
 
 # Safe-Rust audit regexes (matching experiments/validate_deliverables.py)
 UNSAFE_ITEM_OR_BLOCK_RE = re.compile(
@@ -844,7 +861,7 @@ def _is_excluded_path(rel_parts: Tuple[str, ...]) -> bool:
         if _is_excluded_dir(part, parent):
             return True
     fname = rel_parts[-1]
-    if fname.endswith(".pyc") or fname.endswith(".pyo"):
+    if fname.endswith(".pyc") or fname.endswith(".pyo") or fname.endswith(".local.json"):
         return True
     return False
 
@@ -891,8 +908,10 @@ def _iter_export_scope_files(root: Path, is_mirror: bool) -> Iterable[Path]:
             "README.md",
             "SECURITY.md",
             "COMMERCIAL-PRO-LICENSE.md",
+            "LICENSE",
             "LICENSE-MIT",
             "LICENSE-APACHE",
+            "Dockerfile",
             "glama.json",
             "server.json",
             "smithery.yaml",
@@ -937,15 +956,90 @@ def _iter_export_scope_files(root: Path, is_mirror: bool) -> Iterable[Path]:
                     yield fp
 
 
+def _audit_layout_gitignore_and_licenses(root: Path, is_mirror: bool) -> List[str]:
+    """Verifies segregated data/ directories, policies/.gitignore *.key.json protection, and Open-Core license files."""
+    errs: List[str] = []
+    gate_dir = root / "projects" / "axiom_gate"
+    data_dir = gate_dir / "data"
+
+    # 1. Segregated data/ layout (AG-03): read-only input & host-managed state separated from writable reports/journals
+    required_data_files = (
+        data_dir / "input" / "orders_sample.txt",
+        data_dir / "input" / "analytics_sample.csv",
+        data_dir / "state" / "quant_risk_state.json",
+    )
+    for req_file in required_data_files:
+        if not req_file.is_file():
+            errs.append(f"Missing segregated data file: {req_file.relative_to(root).as_posix()}")
+
+    for req_dir in (data_dir / "reports", data_dir / "journals"):
+        if not req_dir.is_dir():
+            errs.append(f"Missing segregated writable data directory: {req_dir.relative_to(root).as_posix()}")
+
+    legacy_output = data_dir / "output"
+    if legacy_output.exists():
+        errs.append("Legacy shared data/output directory must be removed in favor of segregated data/{input,reports,journals,state}")
+
+    for forbidden_state in (
+        data_dir / "reports" / "quant_risk_state.json",
+        data_dir / "journals" / "quant_risk_state.json",
+        data_dir / "output" / "quant_risk_state.json",
+    ):
+        if forbidden_state.exists():
+            errs.append(
+                f"Host risk state file must NOT reside inside writable directory: {forbidden_state.relative_to(root).as_posix()}"
+            )
+
+    # 2. policies/.gitignore must ignore *.key.json and .env (AG-34)
+    pol_gitignore = gate_dir / "policies" / ".gitignore"
+    if not pol_gitignore.is_file():
+        errs.append("Missing projects/axiom_gate/policies/.gitignore")
+    else:
+        ignore_lines = {
+            line.strip()
+            for line in pol_gitignore.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        }
+        for required_pattern in ("*.key.json", ".env"):
+            if required_pattern not in ignore_lines:
+                errs.append(
+                    f"projects/axiom_gate/policies/.gitignore missing required pattern '{required_pattern}'"
+                )
+
+    # 3. License carve-out & LICENSE-MIT / LICENSE-APACHE presence (AG-23 / C30)
+    license_roots = [gate_dir]
+    if is_mirror:
+        license_roots.append(root)
+    for lroot in license_roots:
+        for fname in ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "COMMERCIAL-PRO-LICENSE.md"):
+            lf = lroot / fname
+            if not lf.is_file():
+                errs.append(f"Missing required license file: {lf.relative_to(root).as_posix()}")
+        primary_lic = lroot / "LICENSE"
+        if primary_lic.is_file():
+            lic_text = primary_lic.read_text(encoding="utf-8")
+            if "COMMERCIAL-PRO-LICENSE.md" not in lic_text or "tools/pro_" not in lic_text:
+                errs.append(
+                    f"{primary_lic.relative_to(root).as_posix()} must explicitly carve out tools/pro_* under COMMERCIAL-PRO-LICENSE.md"
+                )
+            if "Apache-2.0" not in lic_text and "Apache License" not in lic_text:
+                errs.append(
+                    f"{primary_lic.relative_to(root).as_posix()} must document MIT OR Apache-2.0 dual-licensing for Core files"
+                )
+
+    return errs
+
+
 def audit_hygiene(root: Path, is_mirror: bool) -> Dict[str, Any]:
     """
     Scans 100% of export-scope files asserting:
       - 0 private key files (*.key.json, .env, id_rsa, etc.)
       - 0 serialized private_key_hex literals or PEM private keys
-      - 0 local user path leaks (with single known pre-export rsi.rs fallback checked strictly)
-      - 0 air-gap forbidden mentions
+      - 0 local user path leaks
+      - 0 optional private-denylist mentions
       - 0 `unsafe` blocks/items/lint overrides in `.rs` files + `#![forbid(unsafe_code)]` on crate roots
       - 0 unescaped `$` outside backticks in public Markdown docs
+      - Segregated data/ layout, policies/.gitignore *.key.json/.env, and Open-Core LICENSE carve-out
     """
     private_key_files: List[str] = []
     private_key_content_hits: List[str] = []
@@ -954,6 +1048,7 @@ def audit_hygiene(root: Path, is_mirror: bool) -> Dict[str, Any]:
     unsafe_rust_hits: List[str] = []
     missing_forbid_crates: List[str] = []
     markdown_dollar_hits: List[str] = []
+    denylist_tokens = _load_optional_denylist_tokens(root)
 
     files_scanned = 0
     rs_files_scanned = 0
@@ -1001,27 +1096,15 @@ def audit_hygiene(root: Path, is_mirror: bool) -> Dict[str, Any]:
 
         # 2. Local path leak check
         if LOCAL_PATH_RE.search(content):
-            # In-place monorepo mode: only the single known fallback line in axiom-cli/src/commands/rsi.rs
-            # is allowed prior to export sanitization; in exported mirror mode, ZERO occurrences are allowed.
-            if not is_mirror and rel_str == "crates/axiom-cli/src/commands/rsi.rs":
-                non_fallback = [
-                    line
-                    for line in content.splitlines()
-                    if LOCAL_PATH_RE.search(line)
-                    and line.strip()
-                    not in {
-                        _RSI_DEV_FALLBACK_LINE.strip(),
-                        _RSI_DEV_FALLBACK_ALT.strip(),
-                    }
-                ]
-                if non_fallback:
-                    local_path_hits.append(rel_str)
-            else:
-                local_path_hits.append(rel_str)
+            local_path_hits.append(rel_str)
 
-        # 3. Air-gap forbidden string check
-        if AIRGAP_FORBIDDEN_TOKEN in content.lower():
-            airgap_hits.append(rel_str)
+        # 3. Optional local denylist string check
+        if denylist_tokens:
+            lower_content = content.lower()
+            for token in denylist_tokens:
+                if token in lower_content:
+                    airgap_hits.append(rel_str)
+                    break
 
         # 4. Safe-Rust audit on all `.rs` files
         if fp.suffix == ".rs":
@@ -1041,6 +1124,8 @@ def audit_hygiene(root: Path, is_mirror: bool) -> Dict[str, Any]:
             for hit in find_unescaped_dollars_in_markdown(content):
                 markdown_dollar_hits.append(f"{rel_str} ({hit})")
 
+    layout_and_license_errors = _audit_layout_gitignore_and_licenses(root, is_mirror=is_mirror)
+
     ok = not (
         private_key_files
         or private_key_content_hits
@@ -1049,6 +1134,7 @@ def audit_hygiene(root: Path, is_mirror: bool) -> Dict[str, Any]:
         or unsafe_rust_hits
         or missing_forbid_crates
         or markdown_dollar_hits
+        or layout_and_license_errors
     )
 
     return {
@@ -1063,6 +1149,7 @@ def audit_hygiene(root: Path, is_mirror: bool) -> Dict[str, Any]:
         "unsafe_rust_hits": unsafe_rust_hits,
         "missing_forbid_crates": missing_forbid_crates,
         "markdown_dollar_hits": markdown_dollar_hits,
+        "layout_and_license_errors": layout_and_license_errors,
     }
 
 
@@ -1077,7 +1164,7 @@ def _should_skip_copy_entry(name: str, is_dir: bool, parent_name: str = "") -> b
     low = name.lower()
     if low in FORBIDDEN_KEY_FILENAMES or any(low.endswith(sfx) for sfx in FORBIDDEN_KEY_SUFFIXES):
         return True
-    if low.endswith(".pyc") or low.endswith(".pyo"):
+    if low.endswith(".pyc") or low.endswith(".pyo") or low.endswith(".local.json"):
         return True
     return False
 
@@ -1250,6 +1337,7 @@ def export_public_mirror(workspace_root: Path, out_dir: Path) -> Dict[str, Any]:
         "README.md",
         "SECURITY.md",
         "COMMERCIAL-PRO-LICENSE.md",
+        "LICENSE",
         "LICENSE-MIT",
         "LICENSE-APACHE",
         "glama.json",
@@ -1262,11 +1350,13 @@ def export_public_mirror(workspace_root: Path, out_dir: Path) -> Dict[str, Any]:
         if src_item.exists():
             copied_files += _copy_tree_filtered(src_item, gate_dst / item)
 
-    # Mirror root presentation files, licenses, MCP registry manifests, Dockerfile, and CI/Release workflows
+    # Mirror root presentation files, Open-Core LICENSE + LICENSE-{MIT,APACHE} (so COMMERCIAL-PRO-LICENSE.md
+    # links never 404), MCP registry manifests, Dockerfile, and CI/Release workflows
     for root_doc in (
         "README.md",
         "SECURITY.md",
         "COMMERCIAL-PRO-LICENSE.md",
+        "LICENSE",
         "LICENSE-MIT",
         "LICENSE-APACHE",
         "glama.json",
@@ -1546,6 +1636,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "unsafe_rust_hits",
                 "missing_forbid_crates",
                 "markdown_dollar_hits",
+                "layout_and_license_errors",
             ):
                 if hy.get(k):
                     print(f"  [HYGIENE ERROR] {k}: {hy[k]}", file=sys.stderr)

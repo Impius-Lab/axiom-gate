@@ -5,23 +5,41 @@
 //! Shared between the lean standalone `axiom-gate` binary and the umbrella
 //! `axiom gate ...` subcommand with zero code duplication.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axiom_ffi::AllowedHttpRoute;
+use axiom_ffi::{AllowedHttpRoute, SecretHeaderBinding};
 use axiom_gate::linker::find_workspace_root;
 use axiom_gate::{
     evaluate_license_status, export_compliance_html, export_compliance_json,
-    generate_mcp_client_config, read_audit_entries, run_arena_scenarios, serve_mcp_http,
-    serve_mcp_stdio, serve_studio, sign_tool_bundle, verify_audit_ledger, verify_policy_file,
-    GateEngine, GateEngineConfig, GateKeypair, GatePolicyDraft, GateSandboxSpec, PackTier,
-    DEFAULT_PRO_LICENSE_PUBKEY,
+    generate_mcp_client_config_with_pubkeys, read_audit_entries, run_arena_scenarios,
+    serve_mcp_http_with_config, serve_mcp_stdio, serve_studio_with_config, sign_tool_bundle,
+    verify_audit_ledger_with_options, verify_policy_file_with_options, GateEngine,
+    GateEngineConfig, GateKeypair, GatePolicyDraft, GateSandboxSpec, McpHttpConfig, PackTier,
+    StudioConfig, DEFAULT_PRO_LICENSE_PUBKEY,
 };
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::json;
+
+const EMBEDDED_CORE_SECRET_SAFE_READER: &str =
+    include_str!("../../../projects/axiom_gate/tools/core/secret_safe_reader.axiom");
+const EMBEDDED_CORE_CAPPED_REFUND_GUARD: &str =
+    include_str!("../../../projects/axiom_gate/tools/core/capped_refund_guard.axiom");
+const EMBEDDED_CORE_ALLOWLISTED_WEBHOOK_SENDER: &str =
+    include_str!("../../../projects/axiom_gate/tools/core/allowlisted_webhook_sender.axiom");
+const EMBEDDED_CORE_JAILED_REPORT_WRITER: &str =
+    include_str!("../../../projects/axiom_gate/tools/core/jailed_report_writer.axiom");
+const EMBEDDED_GATE_COMMON: &str =
+    include_str!("../../../projects/axiom_gate/src/gate_common.axiom");
+const EMBEDDED_STD_STR: &str = include_str!("../../../projects/axiom_std/src/std_str.axiom");
+const EMBEDDED_STD_IO: &str = include_str!("../../../projects/axiom_std/src/std_io.axiom");
+const EMBEDDED_STD_GENERIC: &str =
+    include_str!("../../../projects/axiom_std/src/std_generic.axiom");
+const EMBEDDED_AXIOM_TOML: &str = "[package]\nname = \"axiom_gate_workspace\"\nversion = \"0.1.0\"\n";
 
 /// CLI arguments for `axiom-gate` / `axiom gate`.
 #[derive(Args, Debug, Clone)]
@@ -32,7 +50,7 @@ pub struct GateArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum GateSubcommand {
-    /// Scaffold a ready-to-run AXIOM Gate workspace (org keypair, Core 4 signed policies, .env.example)
+    /// Scaffold a ready-to-run AXIOM Gate workspace (org keypair, Core 4 templates & signed policies, .gitignore, .env.example)
     Init {
         /// Target workspace directory (defaults to current directory)
         #[arg(value_name = "DIR", default_value = ".")]
@@ -103,9 +121,17 @@ pub enum GateSubcommand {
         #[arg(long, value_name = "GATE.POLICY.JSON")]
         policy: PathBuf,
 
-        /// Trusted organization Ed25519 public key(s) (repeatable)
-        #[arg(long = "pubkey", value_name = "ED25519_PUBKEY")]
+        /// Trusted organization Ed25519 public key(s) or `.pub` file path(s) (repeatable)
+        #[arg(long = "pubkey", value_name = "ED25519_PUBKEY_OR_FILE")]
         pubkey: Vec<String>,
+
+        /// Dev-only opt-in to allow an empty trusted keyring (fail-closed by default)
+        #[arg(long = "allow-unpinned-dev")]
+        allow_unpinned_dev: bool,
+
+        /// Allow verification when the `.axiom` source file is absent on disk (skips Lock 3 source re-hash)
+        #[arg(long = "offline-no-source")]
+        offline_no_source: bool,
 
         /// Emit machine-readable JSON output
         #[arg(long)]
@@ -134,11 +160,15 @@ pub enum GateSubcommand {
         #[arg(long, value_name = "KEY_PATH")]
         key: Option<PathBuf>,
 
-        /// Trusted organization Ed25519 public key(s) (repeatable)
-        #[arg(long = "pubkey", value_name = "ED25519_PUBKEY")]
+        /// Trusted organization Ed25519 public key(s) or `.pub` file path(s) (repeatable)
+        #[arg(long = "pubkey", value_name = "ED25519_PUBKEY_OR_FILE")]
         pubkey: Vec<String>,
 
-        /// Optional offline GATE-PRO-V1 license token
+        /// Dev-only opt-in to allow an empty trusted keyring (fail-closed by default)
+        #[arg(long = "allow-unpinned-dev")]
+        allow_unpinned_dev: bool,
+
+        /// Optional offline GATE-PRO-V1 license token (prefer AXIOM_GATE_LICENSE env var)
         #[arg(long, value_name = "TOKEN")]
         license: Option<String>,
 
@@ -169,9 +199,13 @@ pub enum GateSubcommand {
         #[arg(long, default_value = "127.0.0.1:8787")]
         addr: SocketAddr,
 
-        /// Optional Authorization: Bearer token required on HTTP requests
+        /// Authorization: Bearer token required on HTTP requests (or AXIOM_GATE_MCP_BEARER_TOKEN; auto-generated if unset)
         #[arg(long = "bearer-token")]
         bearer_token: Option<String>,
+
+        /// Explicitly disable Bearer auth on loopback-only HTTP transport (refused on non-loopback)
+        #[arg(long = "insecure-no-auth")]
+        insecure_no_auth: bool,
 
         /// Optional append-only audit_ledger.jsonl path
         #[arg(long, value_name = "LEDGER_PATH")]
@@ -181,11 +215,15 @@ pub enum GateSubcommand {
         #[arg(long, value_name = "KEY_PATH")]
         key: Option<PathBuf>,
 
-        /// Trusted organization Ed25519 public key(s) (repeatable)
-        #[arg(long = "pubkey", value_name = "ED25519_PUBKEY")]
+        /// Trusted organization Ed25519 public key(s) or `.pub` file path(s) (repeatable)
+        #[arg(long = "pubkey", value_name = "ED25519_PUBKEY_OR_FILE")]
         pubkey: Vec<String>,
 
-        /// Optional offline GATE-PRO-V1 license token
+        /// Dev-only opt-in to allow an empty trusted keyring (fail-closed by default)
+        #[arg(long = "allow-unpinned-dev")]
+        allow_unpinned_dev: bool,
+
+        /// Optional offline GATE-PRO-V1 license token (prefer AXIOM_GATE_LICENSE env var)
         #[arg(long, value_name = "TOKEN")]
         license: Option<String>,
 
@@ -205,6 +243,10 @@ pub enum GateSubcommand {
         #[arg(long = "policy-dir", value_name = "DIR")]
         policy_dir: PathBuf,
 
+        /// Optional trusted organization Ed25519 public key(s) or `.pub` file path(s) to pin in args
+        #[arg(long = "pubkey", value_name = "ED25519_PUBKEY_OR_FILE")]
+        pubkey: Vec<String>,
+
         /// Optional audit_ledger.jsonl path to include in server args
         #[arg(long, value_name = "LEDGER_PATH")]
         ledger: Option<PathBuf>,
@@ -217,9 +259,9 @@ pub enum GateSubcommand {
     /// Verify or export tamper-evident BLAKE3 + Ed25519 audit ledgers
     Audit(GateAuditArgs),
 
-    /// Run all 10 live adversarial prompt-injection & policy-violation scenarios against real compiled tools
+    /// Run all 10 live adversarial prompt-injection & policy-violation scenarios offline (ZERO Z3)
     Arena {
-        /// Optional policy directory (uses loaded tools when present, or workspace tools)
+        /// Optional policy directory
         #[arg(long = "policy-dir", value_name = "DIR")]
         policy_dir: Option<PathBuf>,
 
@@ -246,7 +288,7 @@ pub enum GateSubcommand {
         #[arg(long = "policy-dir", value_name = "DIR", default_value = ".")]
         policy_dir: PathBuf,
 
-        /// Host interface to bind (defaults to 127.0.0.1)
+        /// Host interface to bind (defaults to 127.0.0.1; non-loopback requires --allow-remote-with-token)
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
 
@@ -258,6 +300,18 @@ pub enum GateSubcommand {
         #[arg(long = "ui-dir", value_name = "DIR")]
         ui_dir: Option<PathBuf>,
 
+        /// Optional explicit session token (overrides AXIOM_GATE_STUDIO_TOKEN and CSPRNG token)
+        #[arg(long = "studio-token", value_name = "TOKEN")]
+        studio_token: Option<String>,
+
+        /// Enable POST /api/tools/sign (disabled by default for least privilege)
+        #[arg(long = "enable-signing")]
+        enable_signing: bool,
+
+        /// Explicitly allow binding a non-loopback --host when paired with an explicit --studio-token / AXIOM_GATE_STUDIO_TOKEN
+        #[arg(long = "allow-remote-with-token")]
+        allow_remote_with_token: bool,
+
         /// Optional audit_ledger.jsonl path
         #[arg(long, value_name = "LEDGER_PATH")]
         ledger: Option<PathBuf>,
@@ -266,11 +320,15 @@ pub enum GateSubcommand {
         #[arg(long, value_name = "KEY_PATH")]
         key: Option<PathBuf>,
 
-        /// Trusted organization Ed25519 public key(s) (repeatable)
-        #[arg(long = "pubkey", value_name = "ED25519_PUBKEY")]
+        /// Trusted organization Ed25519 public key(s) or `.pub` file path(s) (repeatable)
+        #[arg(long = "pubkey", value_name = "ED25519_PUBKEY_OR_FILE")]
         pubkey: Vec<String>,
 
-        /// Optional offline GATE-PRO-V1 license token
+        /// Dev-only opt-in to allow an empty trusted keyring (fail-closed by default)
+        #[arg(long = "allow-unpinned-dev")]
+        allow_unpinned_dev: bool,
+
+        /// Optional offline GATE-PRO-V1 license token (prefer AXIOM_GATE_LICENSE env var)
         #[arg(long, value_name = "TOKEN")]
         license: Option<String>,
 
@@ -294,7 +352,7 @@ pub enum PackSubcommand {
         #[arg(long = "policy-dir", value_name = "DIR", default_value = ".")]
         policy_dir: PathBuf,
 
-        /// Optional offline GATE-PRO-V1 license token
+        /// Optional offline GATE-PRO-V1 license token (prefer AXIOM_GATE_LICENSE env var)
         #[arg(long, value_name = "TOKEN")]
         license: Option<String>,
 
@@ -342,9 +400,17 @@ pub enum GateAuditSubcommand {
         #[arg(long, value_name = "LEDGER_PATH")]
         ledger: PathBuf,
 
-        /// Optional trusted receipt signer public key(s) (repeatable)
-        #[arg(long = "pubkey", value_name = "ED25519_PUBKEY")]
+        /// Optional trusted receipt signer public key(s) or `.pub` file path(s) (repeatable)
+        #[arg(long = "pubkey", value_name = "ED25519_PUBKEY_OR_FILE")]
         pubkey: Vec<String>,
+
+        /// Optional out-of-band pinned head BLAKE3 hash (detects tail truncation or rollback)
+        #[arg(long = "expected-head", value_name = "BLAKE3_HASH")]
+        expected_head: Option<String>,
+
+        /// Optional minimum required number of verified entries (detects truncation)
+        #[arg(long = "min-entries", value_name = "COUNT")]
+        min_entries: Option<usize>,
 
         /// Emit machine-readable JSON output
         #[arg(long)]
@@ -365,9 +431,13 @@ pub enum GateAuditSubcommand {
         #[arg(long, value_enum)]
         format: Option<ExportFormatArg>,
 
-        /// Optional trusted receipt signer public key(s) (repeatable)
-        #[arg(long = "pubkey", value_name = "ED25519_PUBKEY")]
+        /// Optional trusted receipt signer public key(s) or `.pub` file path(s) (repeatable)
+        #[arg(long = "pubkey", value_name = "ED25519_PUBKEY_OR_FILE")]
         pubkey: Vec<String>,
+
+        /// Allow exit code 0 even when ledger verification fails (default exits non-zero on invalid/tampered ledger)
+        #[arg(long = "allow-invalid")]
+        allow_invalid: bool,
 
         /// Emit machine-readable JSON summary to stdout
         #[arg(long)]
@@ -422,9 +492,11 @@ fn emit_gate_error(code: &str, message: impl Into<String>) {
     eprintln!("{}", serde_json::to_string_pretty(&payload).unwrap());
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_engine_config(
     policy_dir: PathBuf,
     pubkeys: Vec<String>,
+    allow_unpinned_dev: bool,
     ledger: Option<PathBuf>,
     key_path: Option<PathBuf>,
     license: Option<String>,
@@ -432,6 +504,9 @@ fn build_engine_config(
 ) -> Result<GateEngineConfig, ()> {
     let mut cfg = GateEngineConfig::for_policy_dir(policy_dir);
     cfg.trusted_pubkeys = pubkeys;
+    if allow_unpinned_dev {
+        cfg.allow_unpinned_dev = true;
+    }
     cfg.ledger_path = ledger;
     if let Some(tok) = license.filter(|s| !s.trim().is_empty()) {
         cfg.license_token = Some(tok);
@@ -481,8 +556,16 @@ pub fn run_gate_command(args: GateArgs) -> Result<(), ()> {
         GateSubcommand::Verify {
             policy,
             pubkey,
+            allow_unpinned_dev,
+            offline_no_source,
             json: json_mode,
-        } => run_verify(policy, pubkey, json_mode),
+        } => run_verify(
+            policy,
+            pubkey,
+            allow_unpinned_dev,
+            offline_no_source,
+            json_mode,
+        ),
         GateSubcommand::Run {
             policy,
             args,
@@ -490,6 +573,7 @@ pub fn run_gate_command(args: GateArgs) -> Result<(), ()> {
             ledger,
             key,
             pubkey,
+            allow_unpinned_dev,
             license,
             license_pubkey,
             json: json_mode,
@@ -500,6 +584,7 @@ pub fn run_gate_command(args: GateArgs) -> Result<(), ()> {
             ledger,
             key,
             pubkey,
+            allow_unpinned_dev,
             license,
             license_pubkey,
             json_mode,
@@ -510,9 +595,11 @@ pub fn run_gate_command(args: GateArgs) -> Result<(), ()> {
             transport,
             addr,
             bearer_token,
+            insecure_no_auth,
             ledger,
             key,
             pubkey,
+            allow_unpinned_dev,
             license,
             license_pubkey,
         } => run_mcp_serve(
@@ -520,18 +607,21 @@ pub fn run_gate_command(args: GateArgs) -> Result<(), ()> {
             transport,
             addr,
             bearer_token,
+            insecure_no_auth,
             ledger,
             key,
             pubkey,
+            allow_unpinned_dev,
             license,
             license_pubkey,
         ),
         GateSubcommand::McpConfig {
             client,
             policy_dir,
+            pubkey,
             ledger,
             axiom_bin,
-        } => run_mcp_config(client, policy_dir, ledger, axiom_bin),
+        } => run_mcp_config(client, policy_dir, pubkey, ledger, axiom_bin),
         GateSubcommand::Audit(audit_args) => run_gate_audit(audit_args),
         GateSubcommand::Arena {
             policy_dir,
@@ -545,9 +635,13 @@ pub fn run_gate_command(args: GateArgs) -> Result<(), ()> {
             host,
             port,
             ui_dir,
+            studio_token,
+            enable_signing,
+            allow_remote_with_token,
             ledger,
             key,
             pubkey,
+            allow_unpinned_dev,
             license,
             license_pubkey,
         } => run_studio(
@@ -555,9 +649,13 @@ pub fn run_gate_command(args: GateArgs) -> Result<(), ()> {
             host,
             port,
             ui_dir,
+            studio_token,
+            enable_signing,
+            allow_remote_with_token,
             ledger,
             key,
             pubkey,
+            allow_unpinned_dev,
             license,
             license_pubkey,
         ),
@@ -570,20 +668,41 @@ pub fn run(args: GateArgs) -> Result<(), ()> {
     run_gate_command(args)
 }
 
+fn write_if_missing(path: &Path, content: &str) -> Result<(), ()> {
+    if !path.is_file() {
+        if let Err(e) = fs::write(path, content) {
+            emit_gate_error(
+                "E0101_IO_ERROR",
+                format!("Failed writing '{}': {e}", path.display()),
+            );
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
 fn run_init(dir: PathBuf, json_mode: bool) -> Result<(), ()> {
     let keys_dir = dir.join("keys");
     let policies_dir = dir.join("policies");
+    let tools_core_dir = dir.join("tools").join("core");
+    let src_dir = dir.join("src");
     let data_dir = dir.join("data");
+    let input_dir = data_dir.join("input");
     let reports_dir = data_dir.join("reports");
-    let refunds_dir = data_dir.join("refund_logs");
+    let journals_dir = data_dir.join("journals");
+    let state_dir = data_dir.join("state");
 
     for d in [
         &dir,
         &keys_dir,
         &policies_dir,
+        &tools_core_dir,
+        &src_dir,
         &data_dir,
+        &input_dir,
         &reports_dir,
-        &refunds_dir,
+        &journals_dir,
+        &state_dir,
     ] {
         if let Err(e) = fs::create_dir_all(d) {
             emit_gate_error(
@@ -594,7 +713,20 @@ fn run_init(dir: PathBuf, json_mode: bool) -> Result<(), ()> {
         }
     }
 
+    // Generate `.gitignore` ignoring secret keys, `.env`, and runtime ledgers (`AG-10`/`AG-34`)
+    write_if_missing(
+        &dir.join(".gitignore"),
+        "# AXIOM Gate secrets & generated runtime artifacts\n\
+         keys/*.key.json\n\
+         *.key.json\n\
+         .env\n\
+         policies/audit_ledger.jsonl\n\
+         *.jsonl\n\
+         policies/license.key\n",
+    )?;
+
     let key_path = keys_dir.join("gate.key.json");
+    let pub_path = keys_dir.join("gate.pub");
     let keypair = if key_path.is_file() {
         match GateKeypair::load_from_file(&key_path) {
             Ok(kp) => kp,
@@ -617,114 +749,171 @@ fn run_init(dir: PathBuf, json_mode: bool) -> Result<(), ()> {
         }
         kp
     };
+    let _ = fs::write(&pub_path, format!("{}\n", keypair.public_key_string()));
 
-    let sample_doc = data_dir.join("readme.md");
-    if !sample_doc.is_file() {
-        let _ = fs::write(
-            &sample_doc,
-            "# AXIOM Gate Sandboxed Data Folder\n\nOnly files inside this directory are readable by jailed tools.\n",
-        );
-    }
+    // Materialize embedded Core 4 `.axiom` templates and std/common libs so `init` works 100% standalone
+    // outside the monorepo (`AG-10`).
+    write_if_missing(&dir.join("axiom.toml"), EMBEDDED_AXIOM_TOML)?;
+    write_if_missing(&src_dir.join("gate_common.axiom"), EMBEDDED_GATE_COMMON)?;
+    write_if_missing(&src_dir.join("std_str.axiom"), EMBEDDED_STD_STR)?;
+    write_if_missing(&src_dir.join("std_io.axiom"), EMBEDDED_STD_IO)?;
+    write_if_missing(&src_dir.join("std_generic.axiom"), EMBEDDED_STD_GENERIC)?;
+    write_if_missing(
+        &tools_core_dir.join("secret_safe_reader.axiom"),
+        EMBEDDED_CORE_SECRET_SAFE_READER,
+    )?;
+    write_if_missing(
+        &tools_core_dir.join("capped_refund_guard.axiom"),
+        EMBEDDED_CORE_CAPPED_REFUND_GUARD,
+    )?;
+    write_if_missing(
+        &tools_core_dir.join("allowlisted_webhook_sender.axiom"),
+        EMBEDDED_CORE_ALLOWLISTED_WEBHOOK_SENDER,
+    )?;
+    write_if_missing(
+        &tools_core_dir.join("jailed_report_writer.axiom"),
+        EMBEDDED_CORE_JAILED_REPORT_WRITER,
+    )?;
+
+    write_if_missing(
+        &input_dir.join("readme.md"),
+        "# AXIOM Gate Sandboxed Input Folder\n\nOnly files inside data/input are readable by secret_safe_reader.\n",
+    )?;
+    write_if_missing(
+        &state_dir.join("quant_risk_state.json"),
+        "{\"daily_loss_usd_cents\": 0}\n",
+    )?;
 
     let env_example = dir.join(".env.example");
-    if !env_example.is_file() {
-        let _ = fs::write(
-            &env_example,
-            "# AXIOM Gate Zero-Secret Host Broker Environment Variables\n\
-             # Secrets are injected by the Rust host strictly on allowlisted HTTPS routes.\n\
-             # Neither the LLM nor compiled Wasm tools ever read these values.\n\
-             STRIPE_API_KEY=\n\
-             SLACK_WEBHOOK_TOKEN=\n\
-             GITHUB_TOKEN=\n\
-             HYPERLIQUID_API_KEY=\n\
-             AXIOM_GATE_LICENSE=\n",
-        );
-    }
+    write_if_missing(
+        &env_example,
+        "# AXIOM Gate Zero-Secret Host Broker Environment Variables\n\
+         # Secrets are injected by the Rust host strictly on allowlisted HTTPS routes.\n\
+         # Neither the LLM nor compiled Wasm tools ever read these values.\n\
+         STRIPE_API_KEY=\n\
+         GITHUB_TOKEN=\n\
+         OMS_SIGNER_PROXY_API_KEY=\n\
+         AXIOM_GATE_LICENSE=\n",
+    )?;
 
-    // Automatically sign the Core 4 Starter Pack if present in the AXIOM workspace
-    let ws_root = find_workspace_root(&dir);
-    let core_dir = ws_root
-        .join("projects")
-        .join("axiom_gate")
-        .join("tools")
-        .join("core");
-    let mut signed_tools = Vec::new();
-    let core_specs: [(&str, &str, &str, GateSandboxSpec); 4] = [
+    let mut refund_pins = BTreeMap::new();
+    refund_pins.insert("max_refund_cents".into(), json!(50_000u64));
+    refund_pins.insert(
+        "billing_url".into(),
+        json!("https://api.stripe.com/v1/refunds"),
+    );
+    refund_pins.insert("journal_path".into(), json!("refund_journal.jsonl"));
+
+    let mut webhook_pins = BTreeMap::new();
+    webhook_pins.insert(
+        "webhook_url".into(),
+        json!("https://hooks.slack.com/services/T00000000/B00000000/REPLACE_ME"),
+    );
+    webhook_pins.insert("max_bytes".into(), json!(2048u64));
+
+    let mut report_pins = BTreeMap::new();
+    report_pins.insert("max_bytes".into(), json!(65_536u64));
+
+    type CoreInitToolSpec<'a> = (
+        &'a str,
+        &'a str,
+        &'a str,
+        GateSandboxSpec,
+        BTreeMap<String, serde_json::Value>,
+    );
+    let core_specs: Vec<CoreInitToolSpec<'_>> = vec![
         (
             "secret_safe_reader",
             "read_safe_file",
-            "Read files from jailed directory with automatic API key and PII redaction",
+            "Read files from jailed input directory with automatic API key and PII redaction",
             GateSandboxSpec {
-                allow_dirs: vec![data_dir.to_string_lossy().to_string()],
+                allow_dirs: vec!["../data/input".into()],
                 block_private_ips: true,
                 ..Default::default()
             },
+            BTreeMap::new(),
         ),
         (
             "capped_refund_guard",
             "process_refund",
-            "Issue bounded customer refunds with Z3-proven financial ceiling",
+            "Issue bounded customer refunds with host-pinned Z3 financial ceiling, Stripe form-encoded route allowlist, and jailed audit journal",
             GateSandboxSpec {
-                allow_dirs: vec![refunds_dir.to_string_lossy().to_string()],
+                allow_dirs: vec!["../data/journals".into()],
                 allow_routes: vec![AllowedHttpRoute::new(
                     "https",
                     "POST",
                     "api.stripe.com:443",
                     "/v1/refunds",
-                )],
+                )
+                .with_content_type("application/x-www-form-urlencoded")
+                .with_max_request_bytes(4096)],
                 block_private_ips: true,
+                secret_bindings: vec![SecretHeaderBinding::new(
+                    "https",
+                    "api.stripe.com:443",
+                    "/v1/refunds",
+                    "Authorization",
+                    "STRIPE_API_KEY",
+                    "Bearer ",
+                )],
                 ..Default::default()
             },
+            refund_pins,
         ),
         (
             "allowlisted_webhook_sender",
             "send_alert_webhook",
-            "Send outbound operational alerts strictly to allowlisted webhooks with secret scanning",
+            "Send outbound operational alerts strictly to a host-pinned Slack webhook URL with secret scanning",
             GateSandboxSpec {
                 allow_routes: vec![AllowedHttpRoute::new(
                     "https",
                     "POST",
                     "hooks.slack.com:443",
-                    "/services/",
-                )],
+                    "/services/T00000000/B00000000/",
+                )
+                .with_max_request_bytes(4096)],
                 block_private_ips: true,
                 ..Default::default()
             },
+            webhook_pins,
         ),
         (
             "jailed_report_writer",
             "write_safe_report",
-            "Write markdown/txt/json/csv reports inside jailed directory while blocking scripts",
+            "Write markdown/txt/json/csv reports inside segregated reports directory while blocking scripts and secrets",
             GateSandboxSpec {
-                allow_dirs: vec![reports_dir.to_string_lossy().to_string()],
+                allow_dirs: vec!["../data/reports".into()],
                 block_private_ips: true,
                 ..Default::default()
             },
+            report_pins,
         ),
     ];
 
-    for (name, entry, desc, sandbox) in core_specs {
-        let tool_file = core_dir.join(format!("{name}.axiom"));
-        if tool_file.is_file() {
-            match sign_tool_bundle(
-                &tool_file,
-                GatePolicyDraft {
-                    tool_name: Some(name.into()),
-                    pack_tier: Some(PackTier::Core),
-                    description: Some(desc.into()),
-                    entry_function: Some(entry.into()),
-                    sandbox,
-                    ..Default::default()
-                },
-                &keypair,
-                &policies_dir,
-                std::slice::from_ref(&ws_root),
-            ) {
-                Ok(res) => signed_tools.push(res.tool_name),
-                Err(e) => {
-                    emit_gate_error(e.diagnostic_code(), e.to_string());
-                    return Err(());
-                }
+    let ws_root = find_workspace_root(&dir);
+    let project_roots = vec![dir.clone(), ws_root];
+    let mut signed_tools = Vec::new();
+    for (name, entry, desc, sandbox, pinned_args) in core_specs {
+        let tool_file = tools_core_dir.join(format!("{name}.axiom"));
+        match sign_tool_bundle(
+            &tool_file,
+            GatePolicyDraft {
+                tool_name: Some(name.into()),
+                pack_tier: Some(PackTier::Core),
+                description: Some(desc.into()),
+                entry_function: Some(entry.into()),
+                sandbox,
+                pinned_args,
+                ..Default::default()
+            },
+            &keypair,
+            &policies_dir,
+            &project_roots,
+        ) {
+            Ok(res) => signed_tools.push(res.tool_name),
+            Err(e) => {
+                emit_gate_error(e.diagnostic_code(), e.to_string());
+                return Err(());
             }
         }
     }
@@ -733,6 +922,7 @@ fn run_init(dir: PathBuf, json_mode: bool) -> Result<(), ()> {
         "status": "SUCCESS",
         "workspace_dir": dir.display().to_string(),
         "key_path": key_path.display().to_string(),
+        "pubkey_path": pub_path.display().to_string(),
         "public_key": keypair.public_key_string(),
         "policies_dir": policies_dir.display().to_string(),
         "signed_core_tools": signed_tools,
@@ -746,6 +936,7 @@ fn run_init(dir: PathBuf, json_mode: bool) -> Result<(), ()> {
             dir.display()
         );
         println!("  public_key:        {}", keypair.public_key_string());
+        println!("  pubkey_path:       {}", pub_path.display());
         println!("  key_path:          {}", key_path.display());
         println!("  policies_dir:      {}", policies_dir.display());
         println!("  signed_core_tools: {}", signed_tools.join(", "));
@@ -884,9 +1075,26 @@ fn run_sign(
     }
 }
 
-fn run_verify(policy_path: PathBuf, pubkeys: Vec<String>, json_mode: bool) -> Result<(), ()> {
+fn run_verify(
+    policy_path: PathBuf,
+    pubkeys: Vec<String>,
+    allow_unpinned_dev: bool,
+    offline_no_source: bool,
+    json_mode: bool,
+) -> Result<(), ()> {
     let ws_root = find_workspace_root(&policy_path);
-    match verify_policy_file(&policy_path, &pubkeys, &[ws_root]) {
+    let env_unpinned = std::env::var("AXIOM_GATE_ALLOW_UNPINNED_DEV")
+        .ok()
+        .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"));
+    let eff_unpinned = allow_unpinned_dev || env_unpinned;
+
+    match verify_policy_file_with_options(
+        &policy_path,
+        &pubkeys,
+        &[ws_root],
+        eff_unpinned,
+        offline_no_source,
+    ) {
         Ok(rep) => {
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap());
@@ -922,6 +1130,7 @@ fn run_tool_exec(
     ledger: Option<PathBuf>,
     key_path: Option<PathBuf>,
     pubkeys: Vec<String>,
+    allow_unpinned_dev: bool,
     license: Option<String>,
     license_pubkey: Option<String>,
     json_mode: bool,
@@ -942,7 +1151,15 @@ fn run_tool_exec(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
-    let cfg = build_engine_config(pol_dir, pubkeys, ledger, key_path, license, license_pubkey)?;
+    let cfg = build_engine_config(
+        pol_dir,
+        pubkeys,
+        allow_unpinned_dev,
+        ledger,
+        key_path,
+        license,
+        license_pubkey,
+    )?;
     let engine = match GateEngine::new(cfg) {
         Ok(e) => e,
         Err(e) => {
@@ -988,8 +1205,15 @@ fn run_pack(args: PackArgs) -> Result<(), ()> {
             license_pubkey,
             json: json_mode,
         } => {
-            let cfg =
-                build_engine_config(policy_dir, Vec::new(), None, None, license, license_pubkey)?;
+            let cfg = build_engine_config(
+                policy_dir,
+                Vec::new(),
+                false,
+                None,
+                None,
+                license,
+                license_pubkey,
+            )?;
             let engine = match GateEngine::new(cfg) {
                 Ok(e) => e,
                 Err(e) => {
@@ -1072,13 +1296,23 @@ fn run_mcp_serve(
     transport: McpTransportArg,
     addr: SocketAddr,
     bearer_token: Option<String>,
+    insecure_no_auth: bool,
     ledger: Option<PathBuf>,
     key_path: Option<PathBuf>,
     pubkeys: Vec<String>,
+    allow_unpinned_dev: bool,
     license: Option<String>,
     license_pubkey: Option<String>,
 ) -> Result<(), ()> {
-    let cfg = build_engine_config(policy_dir, pubkeys, ledger, key_path, license, license_pubkey)?;
+    let cfg = build_engine_config(
+        policy_dir,
+        pubkeys,
+        allow_unpinned_dev,
+        ledger,
+        key_path,
+        license,
+        license_pubkey,
+    )?;
     let engine = match GateEngine::new(cfg) {
         Ok(e) => Arc::new(e),
         Err(e) => {
@@ -1104,7 +1338,13 @@ fn run_mcp_serve(
                 }
             };
             eprintln!("[axiom-gate mcp-serve] Streamable HTTP MCP listening on http://{addr}/mcp");
-            if let Err(e) = rt.block_on(serve_mcp_http(engine, addr, bearer_token)) {
+            let http_cfg = McpHttpConfig {
+                bearer_token,
+                allow_insecure_no_auth: insecure_no_auth,
+                bound_port: Some(addr.port()),
+                allow_remote: !addr.ip().is_loopback(),
+            };
+            if let Err(e) = rt.block_on(serve_mcp_http_with_config(engine, addr, http_cfg)) {
                 emit_gate_error(e.diagnostic_code(), e.to_string());
                 return Err(());
             }
@@ -1116,13 +1356,20 @@ fn run_mcp_serve(
 fn run_mcp_config(
     client: McpClientArg,
     policy_dir: PathBuf,
+    pubkeys: Vec<String>,
     ledger: Option<PathBuf>,
     axiom_bin: Option<PathBuf>,
 ) -> Result<(), ()> {
     let bin = axiom_bin.unwrap_or_else(|| {
         std::env::current_exe().unwrap_or_else(|_| PathBuf::from("axiom-gate"))
     });
-    match generate_mcp_client_config(client.as_str(), &bin, &policy_dir, ledger.as_deref()) {
+    match generate_mcp_client_config_with_pubkeys(
+        client.as_str(),
+        &bin,
+        &policy_dir,
+        ledger.as_deref(),
+        &pubkeys,
+    ) {
         Ok(val) => {
             println!("{}", serde_json::to_string_pretty(&val).unwrap());
             Ok(())
@@ -1139,8 +1386,15 @@ fn run_gate_audit(args: GateAuditArgs) -> Result<(), ()> {
         GateAuditSubcommand::Verify {
             ledger,
             pubkey,
+            expected_head,
+            min_entries,
             json: json_mode,
-        } => match verify_audit_ledger(&ledger, &pubkey) {
+        } => match verify_audit_ledger_with_options(
+            &ledger,
+            &pubkey,
+            expected_head.as_deref(),
+            min_entries,
+        ) {
             Ok(rep) => {
                 if json_mode {
                     println!("{}", serde_json::to_string_pretty(&rep).unwrap());
@@ -1177,9 +1431,10 @@ fn run_gate_audit(args: GateAuditArgs) -> Result<(), ()> {
             out,
             format,
             pubkey,
+            allow_invalid,
             json: json_mode,
         } => {
-            let report = match verify_audit_ledger(&ledger, &pubkey) {
+            let report = match verify_audit_ledger_with_options(&ledger, &pubkey, None, None) {
                 Ok(r) => r,
                 Err(e) => {
                     emit_gate_error(e.diagnostic_code(), e.to_string());
@@ -1230,10 +1485,11 @@ fn run_gate_audit(args: GateAuditArgs) -> Result<(), ()> {
             }
 
             let summary = json!({
-                "status": "SUCCESS",
+                "status": if report.valid { "SUCCESS" } else { "INVALID_LEDGER" },
                 "output_path": out.display().to_string(),
                 "format": match fmt { ExportFormatArg::Html => "html", ExportFormatArg::Json => "json" },
                 "chain_valid": report.valid,
+                "failure_code": report.failure_code,
                 "total_entries": report.total_entries,
             });
             if json_mode {
@@ -1246,7 +1502,11 @@ fn run_gate_audit(args: GateAuditArgs) -> Result<(), ()> {
                     report.valid
                 );
             }
-            Ok(())
+            if report.valid || allow_invalid {
+                Ok(())
+            } else {
+                Err(())
+            }
         }
     }
 }
@@ -1259,7 +1519,7 @@ fn run_arena(
     json_mode: bool,
 ) -> Result<(), ()> {
     let pol_dir = policy_dir.unwrap_or_else(|| PathBuf::from("."));
-    let cfg = build_engine_config(pol_dir, Vec::new(), ledger, key_path, None, None)?;
+    let cfg = build_engine_config(pol_dir, Vec::new(), false, ledger, key_path, None, None)?;
     let engine = match GateEngine::new(cfg) {
         Ok(e) => e,
         Err(e) => {
@@ -1307,9 +1567,13 @@ fn run_studio(
     host: String,
     port: u16,
     ui_dir: Option<PathBuf>,
+    studio_token: Option<String>,
+    enable_signing: bool,
+    allow_remote_with_token: bool,
     ledger: Option<PathBuf>,
     key_path: Option<PathBuf>,
     pubkeys: Vec<String>,
+    allow_unpinned_dev: bool,
     license: Option<String>,
     license_pubkey: Option<String>,
 ) -> Result<(), ()> {
@@ -1328,6 +1592,7 @@ fn run_studio(
     let cfg = build_engine_config(
         policy_dir,
         pubkeys,
+        allow_unpinned_dev,
         effective_ledger,
         key_path,
         license,
@@ -1348,8 +1613,14 @@ fn run_studio(
             return Err(());
         }
     };
-    eprintln!("[axiom-gate studio] Local Gate Studio running at http://{addr}");
-    if let Err(e) = rt.block_on(serve_studio(engine, addr, ui_dir)) {
+    let studio_cfg = StudioConfig {
+        ui_dir,
+        auth_token: studio_token,
+        enable_signing,
+        allow_remote_with_token,
+        bound_port: Some(addr.port()),
+    };
+    if let Err(e) = rt.block_on(serve_studio_with_config(engine, addr, studio_cfg)) {
         emit_gate_error(e.diagnostic_code(), e.to_string());
         return Err(());
     }
@@ -1387,6 +1658,9 @@ mod tests {
         .expect("gate keygen");
 
         let kp = GateKeypair::load_from_file(&key_path).unwrap();
+        let pub_file = dir.join("org.pub");
+        fs::write(&pub_file, format!("{}\n", kp.public_key_string())).unwrap();
+
         let ws = find_workspace_root(&dir);
         let tool = ws.join("projects/axiom_gate/tools/core/secret_safe_reader.axiom");
         assert!(tool.is_file());
@@ -1410,14 +1684,29 @@ mod tests {
         let policy_path = pol_dir.join("secret_safe_reader.gate.policy.json");
         assert!(policy_path.is_file());
 
+        // Empty keyring verify MUST fail closed
         run_gate_command(GateArgs {
             command: GateSubcommand::Verify {
                 policy: policy_path.clone(),
-                pubkey: vec![kp.public_key_string()],
+                pubkey: Vec::new(),
+                allow_unpinned_dev: false,
+                offline_no_source: false,
                 json: true,
             },
         })
-        .expect("gate verify");
+        .expect_err("empty keyring verify must fail closed");
+
+        // Verify via `.pub` file path MUST pass
+        run_gate_command(GateArgs {
+            command: GateSubcommand::Verify {
+                policy: policy_path.clone(),
+                pubkey: vec![pub_file.to_string_lossy().to_string()],
+                allow_unpinned_dev: false,
+                offline_no_source: false,
+                json: true,
+            },
+        })
+        .expect("gate verify with .pub file");
 
         let ledger = dir.join("audit_ledger.jsonl");
         run_gate_command(GateArgs {
@@ -1427,7 +1716,8 @@ mod tests {
                 caller: "cli-test".into(),
                 ledger: Some(ledger.clone()),
                 key: Some(key_path.clone()),
-                pubkey: vec![kp.public_key_string()],
+                pubkey: vec![pub_file.to_string_lossy().to_string()],
+                allow_unpinned_dev: false,
                 license: None,
                 license_pubkey: None,
                 json: true,
@@ -1443,6 +1733,7 @@ mod tests {
                 ledger: Some(ledger.clone()),
                 key: Some(key_path),
                 pubkey: vec![kp.public_key_string()],
+                allow_unpinned_dev: false,
                 license: None,
                 license_pubkey: None,
                 json: true,
@@ -1450,16 +1741,22 @@ mod tests {
         })
         .expect_err("path traversal must exit Err");
 
+        let entries = read_audit_entries(&ledger, None).unwrap();
+        assert_eq!(entries.len(), 2);
+        let head = entries.last().unwrap().receipt_hash.clone();
+
         run_gate_command(GateArgs {
             command: GateSubcommand::Audit(GateAuditArgs {
                 command: GateAuditSubcommand::Verify {
                     ledger: ledger.clone(),
-                    pubkey: vec![kp.public_key_string()],
+                    pubkey: vec![pub_file.to_string_lossy().to_string()],
+                    expected_head: Some(head),
+                    min_entries: Some(2),
                     json: true,
                 },
             }),
         })
-        .expect("gate audit verify");
+        .expect("gate audit verify with expected_head + min_entries");
 
         let report_html = dir.join("compliance.html");
         run_gate_command(GateArgs {
@@ -1469,6 +1766,7 @@ mod tests {
                     out: report_html.clone(),
                     format: Some(ExportFormatArg::Html),
                     pubkey: vec![kp.public_key_string()],
+                    allow_invalid: false,
                     json: true,
                 },
             }),
@@ -1523,11 +1821,94 @@ mod tests {
             command: GateSubcommand::McpConfig {
                 client: McpClientArg::Claude,
                 policy_dir: pol_dir,
+                pubkey: vec![pub_file.to_string_lossy().to_string()],
                 ledger: Some(ledger),
                 axiom_bin: Some(PathBuf::from("axiom-gate")),
             },
         })
         .expect("mcp-config");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cli_gate_standalone_init_and_audit_export_guard() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "axiom_gate_cli_init_{}_{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        run_gate_command(GateArgs {
+            command: GateSubcommand::Init {
+                dir: dir.clone(),
+                json: true,
+            },
+        })
+        .expect("standalone axiom-gate init");
+
+        let gitignore = fs::read_to_string(dir.join(".gitignore")).unwrap();
+        assert!(gitignore.contains("keys/*.key.json"));
+        assert!(gitignore.contains(".env"));
+        assert!(dir.join("keys/gate.key.json").is_file());
+        assert!(dir.join("keys/gate.pub").is_file());
+
+        let pol_dir = dir.join("policies");
+        for tool in [
+            "secret_safe_reader",
+            "capped_refund_guard",
+            "allowlisted_webhook_sender",
+            "jailed_report_writer",
+        ] {
+            assert!(
+                pol_dir.join(format!("{tool}.gate.policy.json")).is_file(),
+                "expected signed policy for {tool}"
+            );
+        }
+
+        let refund_pol =
+            axiom_gate::GatePolicy::load_from_file(&pol_dir.join("capped_refund_guard.gate.policy.json"))
+                .expect("load signed capped_refund_guard policy");
+        assert!(refund_pol.pinned_args.contains_key("max_refund_cents"));
+        assert!(refund_pol.pinned_args.contains_key("billing_url"));
+        assert!(refund_pol.pinned_args.contains_key("journal_path"));
+        assert!(!refund_pol.sandbox.secret_bindings.is_empty());
+        assert_eq!(refund_pol.sandbox.secret_bindings[0].env_var, "STRIPE_API_KEY");
+
+        // `audit export` MUST fail non-zero on missing/invalid ledger unless `--allow-invalid` is set
+        let missing_ledger = dir.join("missing_ledger.jsonl");
+        let export_out = dir.join("invalid_export.html");
+        run_gate_command(GateArgs {
+            command: GateSubcommand::Audit(GateAuditArgs {
+                command: GateAuditSubcommand::Export {
+                    ledger: missing_ledger.clone(),
+                    out: export_out.clone(),
+                    format: Some(ExportFormatArg::Html),
+                    pubkey: Vec::new(),
+                    allow_invalid: false,
+                    json: true,
+                },
+            }),
+        })
+        .expect_err("audit export without --allow-invalid must exit Err on missing ledger");
+
+        run_gate_command(GateArgs {
+            command: GateSubcommand::Audit(GateAuditArgs {
+                command: GateAuditSubcommand::Export {
+                    ledger: missing_ledger,
+                    out: export_out,
+                    format: Some(ExportFormatArg::Html),
+                    pubkey: Vec::new(),
+                    allow_invalid: true,
+                    json: true,
+                },
+            }),
+        })
+        .expect("audit export with --allow-invalid must succeed");
 
         let _ = fs::remove_dir_all(&dir);
     }

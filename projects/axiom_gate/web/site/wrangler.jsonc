@@ -31,6 +31,8 @@
   // Non-secret configuration only. Set secrets via `npx wrangler secret put`:
   //   - WHOP_WEBHOOK_SECRET
   //   - AXIOM_GATE_LICENSE_PRIVKEY_HEX
+  //   - RESEND_API_KEY (optional)
+  //   - LICENSE_FROM_EMAIL (optional Resend-verified sender address)
   "vars": {
     "AXIOM_GATE_LICENSE_PUBKEY_HEX": "70308151048772ebc5d471c99b973bb3b81395184c1d744850c77eabb638f4b3",
     "WHOP_PRODUCT_PRO_ALL": "prod_sVjBvutLpgmkd",
@@ -40,7 +42,7 @@
     "WHOP_PRODUCT_TEAM_ORG": "prod_74EMgMA3T0iyj",
     "WHOP_IGNORED_PRODUCTS": "prod_by0dkdsvWEVja",
     "AXIOM_GATE_SITE_URL": "https://axiom-gate-site.weight-space-engineering.workers.dev",
-    "LICENSE_FROM_EMAIL": "licenses@axiom-gate.dev",
+    "LICENSE_FROM_EMAIL": "",
     "GOOGLE_SITE_VERIFICATION": ""
   }
 }

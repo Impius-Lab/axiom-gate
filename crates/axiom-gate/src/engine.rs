@@ -18,7 +18,7 @@ use axiom_codec::v70::{is_str_type, parse_cap_type, parse_vec_type};
 use axiom_codec::wire::WireModule;
 use axiom_ffi::{
     AllowedHttpRoute, CapabilitySandboxPolicy, SandboxConfig, SandboxPolicyError,
-    WasiCapabilityHost, WitHost, CAP_FS_READ,
+    WitHost,
 };
 use axiom_mlir::passes::wire_to_axiom::parse_slice_type;
 use axiom_mlir::{AxiomBackendCompiler, BackendCompiler, TargetTriple};
@@ -31,12 +31,14 @@ use axiom_verify::tier1::{Tier1Engine, Z3Config, Z3ProcessDriver};
 use axiom_verify::tier3::{BundleBuilder, ManifestParams};
 use serde::{Deserialize, Serialize};
 
+use crate::arena_fixtures::{embedded_arena_tool, materialize_offline_arena_policy};
 use crate::crypto::{
-    normalize_public_key, sign_policy_document, verify_policy_signature, GateKeypair,
+    normalize_public_key, parse_json_value_no_duplicate_keys, resolve_trusted_pubkeys,
+    sign_policy_document, verify_policy_value_signature, GateKeypair,
 };
 use crate::error::{
     GateError, ERR_CONTRACT_POLICY_BLOCKED, ERR_GATE_EXECUTION_ERROR, ERR_GATE_HASH_MISMATCH,
-    ERR_GATE_POLICY_INVALID,
+    ERR_GATE_LEDGER_ERROR, ERR_GATE_POLICY_INVALID,
 };
 use crate::ledger::{AuditLedger, AuditReceipt, AuditReceiptInput};
 use crate::license::{
@@ -49,15 +51,58 @@ use crate::linker::{
     resolve_and_link_use_imports, validate_perceus_memory_pre_opt,
 };
 use crate::policy::{
-    resolve_relative_path, GatePolicy, GatePolicyDraft, GateSandboxSpec, HostStateArgSpec,
-    HostStateFormat, PackTier, GATE_POLICY_SCHEMA_VERSION,
+    is_canonical_blake3_string, resolve_relative_path, GatePolicy, GatePolicyDraft,
+    GateSandboxSpec, HostStateArgSpec, HostStateFormat, PackTier, GATE_POLICY_SCHEMA_VERSION,
 };
 
-fn now_epoch_ms() -> u64 {
+const MAX_PCC_BUNDLE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TRUST_MANIFEST_BYTES: usize = 1024 * 1024;
+const MAX_HOST_STATE_CLOCK_SKEW_MS: u64 = 300_000;
+
+fn now_epoch_ms_checked() -> Result<u64, GateError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+        .map_err(|e| {
+            GateError::LicenseRequired(format!(
+                "System clock is before UNIX_EPOCH; failing closed: {e}"
+            ))
+        })
+}
+
+fn now_epoch_ms_or_zero() -> u64 {
+    now_epoch_ms_checked().unwrap_or(0)
+}
+
+fn sanitize_z3_error_message(raw: &str) -> String {
+    let mut out = raw.to_string();
+    // Scrub any local monorepo `.venv` or Windows/Unix path to `z3.exe` from user-visible diagnostics
+    for needle in [
+        "experiments/.venv/bin/z3.exe",
+        "experiments\\.venv\\bin\\z3.exe",
+        "experiments/.venv/bin/z3",
+        "experiments\\.venv\\bin\\z3",
+    ] {
+        if out.contains(needle) {
+            out = out.replace(needle, "z3");
+        }
+    }
+    if out.contains(".venv") {
+        let cleaned: Vec<&str> = out
+            .split_whitespace()
+            .map(|tok| {
+                if tok.contains(".venv") {
+                    "'z3'"
+                } else {
+                    tok
+                }
+            })
+            .collect();
+        out = cleaned.join(" ");
+    }
+    format!(
+        "{out} (Hint: Z3 is only required when signing custom .axiom tools; install Z3 or set AXIOM_Z3_PATH)"
+    )
 }
 
 /// Derives an LLM-facing JSON Schema and ordered `arg_mapping` for `func`,
@@ -114,8 +159,14 @@ fn axiom_type_to_json_schema(ty: &str) -> serde_json::Value {
         .trim_start_matches('&')
         .trim();
     match clean {
-        "u8" | "u16" | "u32" | "u64" => serde_json::json!({ "type": "integer", "minimum": 0 }),
-        "i8" | "i16" | "i32" | "i64" => serde_json::json!({ "type": "integer" }),
+        "u8" => serde_json::json!({ "type": "integer", "minimum": 0, "maximum": u8::MAX }),
+        "u16" => serde_json::json!({ "type": "integer", "minimum": 0, "maximum": u16::MAX }),
+        "u32" => serde_json::json!({ "type": "integer", "minimum": 0, "maximum": u32::MAX }),
+        "u64" => serde_json::json!({ "type": "integer", "minimum": 0, "maximum": u64::MAX }),
+        "i8" => serde_json::json!({ "type": "integer", "minimum": i8::MIN, "maximum": i8::MAX }),
+        "i16" => serde_json::json!({ "type": "integer", "minimum": i16::MIN, "maximum": i16::MAX }),
+        "i32" => serde_json::json!({ "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX }),
+        "i64" => serde_json::json!({ "type": "integer", "minimum": i64::MIN, "maximum": i64::MAX }),
         "f32" | "f64" => serde_json::json!({ "type": "number" }),
         "bool" => serde_json::json!({ "type": "boolean" }),
         _ => serde_json::json!({ "type": "object" }),
@@ -299,11 +350,18 @@ pub fn sign_tool_bundle(
         timeout_ms: 15_000,
         produce_models: true,
     };
-    let mut tier1 = Tier1Engine::new(z3_cfg.clone())
-        .map_err(|e| GateError::compile("E0201_Z3_INIT_ERROR", format!("Z3 init failed: {e}")))?;
-    let t1_rep = tier1
-        .verify_module(&prepared.wire_module)
-        .map_err(|e| GateError::compile(e.error_code(), format!("Tier 1 Z3 error: {e}")))?;
+    let mut tier1 = Tier1Engine::new(z3_cfg.clone()).map_err(|e| {
+        GateError::compile(
+            "E0201_Z3_INIT_ERROR",
+            sanitize_z3_error_message(&format!("Z3 init failed: {e}")),
+        )
+    })?;
+    let t1_rep = tier1.verify_module(&prepared.wire_module).map_err(|e| {
+        GateError::compile(
+            e.error_code(),
+            sanitize_z3_error_message(&format!("Tier 1 Z3 error: {e}")),
+        )
+    })?;
     if t1_rep.status != "PASSED" && t1_rep.status != "VERIFIED" {
         return Err(GateError::compile(
             "E0201_CONTRACT_FALSIFIED",
@@ -341,8 +399,12 @@ pub fn sign_tool_bundle(
     let fuel_limit = draft.fuel_limit.unwrap_or(50_000_000);
     let max_gas_limit = fuel_limit.max(50_000_000);
 
-    let mut prover = Z3ProcessDriver::new(z3_cfg)
-        .map_err(|e| GateError::compile("E0201_Z3_INIT_ERROR", format!("Z3 driver init failed: {e}")))?;
+    let mut prover = Z3ProcessDriver::new(z3_cfg).map_err(|e| {
+        GateError::compile(
+            "E0201_Z3_INIT_ERROR",
+            sanitize_z3_error_message(&format!("Z3 driver init failed: {e}")),
+        )
+    })?;
     let manifest_params = ManifestParams {
         manifest_id: Some(manifest_id.clone()),
         max_gas_limit: Some(max_gas_limit),
@@ -356,7 +418,12 @@ pub fn sign_tool_bundle(
         &tier3_kp,
         Some(manifest_params),
     )
-    .map_err(|e| GateError::compile("E0330_TIER3_PCC_ERROR", format!("Tier 3 PCC failed: {e}")))?;
+    .map_err(|e| {
+        GateError::compile(
+            "E0330_TIER3_PCC_ERROR",
+            sanitize_z3_error_message(&format!("Tier 3 PCC failed: {e}")),
+        )
+    })?;
 
     let proof_count = if bundle.proof.is_some() {
         1
@@ -368,10 +435,17 @@ pub fn sign_tool_bundle(
     let trust_json = serde_json::to_string_pretty(&bundle.manifest).map_err(|e| {
         GateError::compile("E0330_TIER3_PCC_ERROR", format!("Manifest serialize error: {e}"))
     })?;
+    let pcc_file_bytes = format!("{pcc_json}\n");
+    let trust_file_bytes = format!("{trust_json}\n");
+    let pcc_blake3 = format!("blake3:{}", blake3::hash(pcc_file_bytes.as_bytes()).to_hex());
+    let trust_manifest_blake3 = format!(
+        "blake3:{}",
+        blake3::hash(trust_file_bytes.as_bytes()).to_hex()
+    );
 
     // 6. Self-verify via frozen `axiom-tcb`
     let t_tcb = Instant::now();
-    let tcb_rep = verify_bundle(&pcc_json).map_err(|e| {
+    let tcb_rep = verify_bundle(&pcc_file_bytes).map_err(|e| {
         GateError::UntrustedCertificate(format!(
             "Frozen axiom-tcb rejected freshly minted PCC bundle: {e}"
         ))
@@ -383,13 +457,37 @@ pub fn sign_tool_bundle(
             tcb_rep.status, tcb_rep.trust_tier
         )));
     }
-    verify_manifest_signature(&trust_json).map_err(|e| {
+    verify_manifest_signature(&trust_file_bytes).map_err(|e| {
         GateError::UntrustedCertificate(format!(
             "Frozen axiom-tcb rejected standalone trust.jsonld: {e}"
         ))
     })?;
 
-    // 7. Assemble & Ed25519-sign `gate.policy.json`
+    // 7. Assemble, validate, and Ed25519-sign `gate.policy.json` BEFORE creating `out_dir` on disk!
+    let mut sandbox = draft.sandbox;
+    if let Some(ref pem_rel) = sandbox.custom_ca_pem_path {
+        if !pem_rel.trim().is_empty() {
+            let pem_path = resolve_relative_path(out_dir, pem_rel)?;
+            let pem_bytes = fs::read(&pem_path).map_err(|e| {
+                GateError::PolicyInvalid(format!(
+                    "Failed reading custom_ca_pem_path '{}': {e}",
+                    pem_path.display()
+                ))
+            })?;
+            let actual_pem_hash = format!("blake3:{}", blake3::hash(&pem_bytes).to_hex());
+            if let Some(ref expected) = sandbox.custom_ca_pem_blake3 {
+                if !is_canonical_blake3_string(expected) || expected != &actual_pem_hash {
+                    return Err(GateError::HashMismatch(format!(
+                        "custom_ca_pem_blake3 '{expected}' does not match '{}' ({actual_pem_hash})",
+                        pem_path.display()
+                    )));
+                }
+            } else {
+                sandbox.custom_ca_pem_blake3 = Some(actual_pem_hash);
+            }
+        }
+    }
+
     let (derived_schema, derived_mapping) = derive_input_schema_and_mapping_with_pins(
         &prepared.target_func,
         &draft.pinned_args,
@@ -399,20 +497,21 @@ pub fn sign_tool_bundle(
     let pcc_file_name = format!("{tool_name}.pcc.json");
     let policy_file_name = format!("{tool_name}.gate.policy.json");
 
-    fs::create_dir_all(out_dir).map_err(|e| {
-        GateError::IoError(format!(
-            "Failed creating output directory '{}': {e}",
-            out_dir.display()
-        ))
-    })?;
-
     let canon_tool = tool_path
         .canonicalize()
         .unwrap_or_else(|_| tool_path.to_path_buf());
-    let canon_out = out_dir
-        .canonicalize()
-        .unwrap_or_else(|_| out_dir.to_path_buf());
-    let stored_module_path = make_relative_if_same_tree(&canon_out, &canon_tool)
+    let abs_out = if out_dir.is_dir() {
+        out_dir
+            .canonicalize()
+            .unwrap_or_else(|_| out_dir.to_path_buf())
+    } else if out_dir.is_absolute() {
+        out_dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(out_dir)
+    };
+    let stored_module_path = make_relative_if_same_tree(&abs_out, &canon_tool)
         .unwrap_or_else(|| strip_windows_verbatim_prefix(&canon_tool))
         .to_string_lossy()
         .replace('\\', "/");
@@ -432,11 +531,13 @@ pub fn sign_tool_bundle(
         trust_manifest_path: trust_file_name.clone(),
         pcc_bundle_path: pcc_file_name.clone(),
         module_blake3: prepared.module_blake3.clone(),
+        pcc_blake3,
+        trust_manifest_blake3,
         manifest_id: bundle.manifest.manifest_id.clone(),
         execution_backend: draft.execution_backend.unwrap_or_else(|| "wasm".to_string()),
         fuel_limit,
         rate_limit_per_minute: draft.rate_limit_per_minute.unwrap_or(60),
-        sandbox: draft.sandbox,
+        sandbox,
         input_schema: draft.input_schema.unwrap_or(derived_schema),
         arg_mapping: draft.arg_mapping.unwrap_or(derived_mapping),
         pinned_args: draft.pinned_args,
@@ -446,14 +547,22 @@ pub fn sign_tool_bundle(
     };
     sign_policy_document(&mut policy, keypair)?;
 
+    // Policy validated and signed cleanly — now materialize output directory & artifacts.
+    fs::create_dir_all(out_dir).map_err(|e| {
+        GateError::IoError(format!(
+            "Failed creating output directory '{}': {e}",
+            out_dir.display()
+        ))
+    })?;
+
     let trust_out = out_dir.join(&trust_file_name);
     let pcc_out = out_dir.join(&pcc_file_name);
     let policy_out = out_dir.join(&policy_file_name);
 
-    fs::write(&trust_out, format!("{trust_json}\n")).map_err(|e| {
+    fs::write(&trust_out, trust_file_bytes.as_bytes()).map_err(|e| {
         GateError::IoError(format!("Failed writing '{}': {e}", trust_out.display()))
     })?;
-    fs::write(&pcc_out, format!("{pcc_json}\n")).map_err(|e| {
+    fs::write(&pcc_out, pcc_file_bytes.as_bytes()).map_err(|e| {
         GateError::IoError(format!("Failed writing '{}': {e}", pcc_out.display()))
     })?;
     let policy_json = serde_json::to_string_pretty(&policy).map_err(|e| {
@@ -529,70 +638,184 @@ pub struct PolicyVerificationReport {
     pub source_hash_verified: bool,
 }
 
-/// Executes Locks 1, 2, and 3 offline against a `gate.policy.json` file.
+fn read_bounded_utf8_file(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<String, GateError> {
+    let meta = fs::metadata(path).map_err(|e| {
+        GateError::UntrustedCertificate(format!(
+            "Failed reading metadata for {label} '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if meta.len() > max_bytes as u64 {
+        return Err(GateError::UntrustedCertificate(format!(
+            "{label} '{}' size ({} bytes) exceeds hard safety cap ({max_bytes} bytes)",
+            path.display(),
+            meta.len()
+        )));
+    }
+    let raw = fs::read(path).map_err(|e| {
+        GateError::UntrustedCertificate(format!(
+            "Failed reading {label} '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if raw.len() > max_bytes {
+        return Err(GateError::UntrustedCertificate(format!(
+            "{label} '{}' size ({} bytes) exceeds hard safety cap ({max_bytes} bytes)",
+            path.display(),
+            raw.len()
+        )));
+    }
+    String::from_utf8(raw).map_err(|e| {
+        GateError::UntrustedCertificate(format!(
+            "{label} '{}' is not valid UTF-8: {e}",
+            path.display()
+        ))
+    })
+}
+
+fn verify_lock2_uncached(
+    pcc_path: &Path,
+    trust_path: &Path,
+    pcc_json: &str,
+    trust_json: &str,
+    policy: &GatePolicy,
+) -> Result<(CertificateBundle, HumanTrustManifest, u8, u64), GateError> {
+    let policy_signer_norm = normalize_public_key(&policy.signer_public_key).map_err(|e| {
+        GateError::PolicyInvalid(format!(
+            "Invalid signer_public_key on tool '{}': {e}",
+            policy.tool_name
+        ))
+    })?;
+
+    // Reject duplicate JSON keys before TCB verification
+    let pcc_val = parse_json_value_no_duplicate_keys(pcc_json).map_err(|e| {
+        GateError::UntrustedCertificate(format!(
+            "Duplicate or malformed JSON in PCC bundle '{}': {e}",
+            pcc_path.display()
+        ))
+    })?;
+    let _trust_val = parse_json_value_no_duplicate_keys(trust_json).map_err(|e| {
+        GateError::UntrustedCertificate(format!(
+            "Duplicate or malformed JSON in trust manifest '{}': {e}",
+            trust_path.display()
+        ))
+    })?;
+
+    let t_tcb = Instant::now();
+    let tcb_rep = verify_bundle(pcc_json).map_err(|e| map_tcb_err(pcc_path, e))?;
+    if tcb_rep.status != "VERIFIED" || tcb_rep.trust_tier < 3 {
+        return Err(GateError::UntrustedCertificate(format!(
+            "Frozen axiom-tcb rejected PCC bundle '{}' (status='{}', tier={})",
+            pcc_path.display(),
+            tcb_rep.status,
+            tcb_rep.trust_tier
+        )));
+    }
+    let standalone_manifest =
+        verify_manifest_signature(trust_json).map_err(|e| map_tcb_err(trust_path, e))?;
+    let tcb_verify_us = t_tcb.elapsed().as_micros() as u64;
+
+    let bundle: CertificateBundle = serde_json::from_value(pcc_val).map_err(|e| {
+        GateError::UntrustedCertificate(format!("Invalid CertificateBundle JSON: {e}"))
+    })?;
+
+    // AG-02: Require full structural equality between embedded PCC manifest and standalone trust.jsonld
+    if bundle.manifest != standalone_manifest {
+        return Err(GateError::HashMismatch(format!(
+            "PCC embedded manifest differs from standalone trust.jsonld for tool '{}'",
+            policy.tool_name
+        )));
+    }
+
+    // AG-02: Bind manifest author authority strictly to the verified policy signer (already checked in keyring!)
+    let author_norm = normalize_public_key(&bundle.manifest.author_public_key).map_err(|e| {
+        GateError::UntrustedCertificate(format!(
+            "Invalid author_public_key in manifest for '{}': {e}",
+            policy.tool_name
+        ))
+    })?;
+    if author_norm != policy_signer_norm {
+        return Err(GateError::UntrustedCertificate(format!(
+            "Manifest author_public_key '{}' does not match trusted policy signer_public_key '{}' for tool '{}'",
+            author_norm, policy_signer_norm, policy.tool_name
+        )));
+    }
+
+    Ok((bundle, standalone_manifest, tcb_rep.trust_tier, tcb_verify_us))
+}
+
+/// Executes Locks 1, 2, and 3 offline against a `gate.policy.json` file (fail-closed by default:
+/// requires a non-empty `trusted_pubkeys` keyring and verifies source `.axiom` hash on disk).
 pub fn verify_policy_file(
     policy_path: &Path,
     trusted_pubkeys: &[String],
     project_roots: &[PathBuf],
+) -> Result<PolicyVerificationReport, GateError> {
+    verify_policy_file_with_options(policy_path, trusted_pubkeys, project_roots, false, false)
+}
+
+/// Executes Locks 1, 2, and 3 offline against a `gate.policy.json` file with explicit opt-ins for
+/// unpinned development mode (`allow_unpinned_dev`) and source-absent environments (`offline_no_source`).
+pub fn verify_policy_file_with_options(
+    policy_path: &Path,
+    trusted_pubkeys: &[String],
+    project_roots: &[PathBuf],
+    allow_unpinned_dev: bool,
+    offline_no_source: bool,
 ) -> Result<PolicyVerificationReport, GateError> {
     let policy_dir = policy_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    // Lock 1: Policy structure + Ed25519 signature + optional org keyring
-    let policy = GatePolicy::load_from_file(policy_path)?;
-    verify_policy_signature(&policy, trusted_pubkeys)?;
+    // Lock 1: Policy structure + raw-Value Ed25519 signature + trusted org keyring
+    let (raw_val, policy) = GatePolicy::load_raw_and_parsed(policy_path)?;
+    verify_policy_value_signature(&raw_val, &policy, trusted_pubkeys, allow_unpinned_dev)?;
 
-    // Lock 2: Frozen `axiom-tcb` verification on `.pcc.json` & `.trust.jsonld`
+    // Lock 2: Bounded read + BLAKE3 pin + frozen `axiom-tcb` verification + authority binding
     let pcc_path = resolve_relative_path(policy_dir, &policy.pcc_bundle_path)?;
     let trust_path = resolve_relative_path(policy_dir, &policy.trust_manifest_path)?;
-    let pcc_json = fs::read_to_string(&pcc_path).map_err(|e| {
-        GateError::UntrustedCertificate(format!(
-            "Failed reading PCC bundle '{}': {e}",
-            pcc_path.display()
-        ))
-    })?;
-    let trust_json = fs::read_to_string(&trust_path).map_err(|e| {
-        GateError::UntrustedCertificate(format!(
-            "Failed reading trust manifest '{}': {e}",
-            trust_path.display()
-        ))
-    })?;
+    let pcc_json = read_bounded_utf8_file(&pcc_path, MAX_PCC_BUNDLE_BYTES, "PCC bundle")?;
+    let trust_json =
+        read_bounded_utf8_file(&trust_path, MAX_TRUST_MANIFEST_BYTES, "trust manifest")?;
 
-    let t_tcb = Instant::now();
-    let tcb_rep = verify_bundle(&pcc_json)
-        .map_err(|e| map_tcb_err(&pcc_path, e))?;
-    if tcb_rep.status != "VERIFIED" {
+    let actual_pcc_blake3 = format!("blake3:{}", blake3::hash(pcc_json.as_bytes()).to_hex());
+    if actual_pcc_blake3 != policy.pcc_blake3 {
         return Err(GateError::UntrustedCertificate(format!(
-            "TCB rejected PCC bundle '{}' with status '{}'",
+            "PCC bundle '{}' BLAKE3 '{}' does not match signed policy pcc_blake3 '{}'",
             pcc_path.display(),
-            tcb_rep.status
+            actual_pcc_blake3,
+            policy.pcc_blake3
         )));
     }
-    let standalone_manifest = verify_manifest_signature(&trust_json)
-        .map_err(|e| map_tcb_err(&trust_path, e))?;
-    let tcb_verify_us = t_tcb.elapsed().as_micros() as u64;
+    let actual_trust_blake3 = format!("blake3:{}", blake3::hash(trust_json.as_bytes()).to_hex());
+    if actual_trust_blake3 != policy.trust_manifest_blake3 {
+        return Err(GateError::UntrustedCertificate(format!(
+            "Trust manifest '{}' BLAKE3 '{}' does not match signed policy trust_manifest_blake3 '{}'",
+            trust_path.display(),
+            actual_trust_blake3,
+            policy.trust_manifest_blake3
+        )));
+    }
 
-    let bundle: CertificateBundle = serde_json::from_str(&pcc_json).map_err(|e| {
-        GateError::UntrustedCertificate(format!("Invalid CertificateBundle JSON: {e}"))
-    })?;
+    let (bundle, standalone_manifest, trust_tier, tcb_verify_us) =
+        verify_lock2_uncached(&pcc_path, &trust_path, &pcc_json, &trust_json, &policy)?;
 
-    // Lock 3: Cross-pin policy, PCC bundle, standalone manifest, and source module (if present)
+    // Lock 3: Cross-pin policy, PCC bundle, standalone manifest, and source module
     policy.validate_against_manifest(&bundle.manifest)?;
     policy.validate_against_manifest(&standalone_manifest)?;
-    if bundle.manifest.author_public_key != standalone_manifest.author_public_key {
-        return Err(GateError::HashMismatch(format!(
-            "PCC manifest author key '{}' differs from trust.jsonld author key '{}'",
-            bundle.manifest.author_public_key, standalone_manifest.author_public_key
-        )));
-    }
 
     let mod_path = resolve_relative_path(policy_dir, &policy.module_path)?;
-    let mut source_hash_verified = false;
-    if mod_path.is_file() {
+    let source_hash_verified = if mod_path.is_file() {
         let prepared = prepare_module(&mod_path, Some(&policy.entry_function), project_roots)?;
-        if !prepared.module_blake3.eq_ignore_ascii_case(&policy.module_blake3) {
+        if !prepared
+            .module_blake3
+            .eq_ignore_ascii_case(&policy.module_blake3)
+        {
             return Err(GateError::HashMismatch(format!(
                 "Source module '{}' BLAKE3 {} does not match signed policy module_blake3 {}",
                 mod_path.display(),
@@ -602,8 +825,16 @@ pub fn verify_policy_file(
         }
         check_capabilities_and_gas(0, &prepared.observed_wasi_effects, &bundle.manifest)
             .map_err(|e| map_tcb_err(&pcc_path, e))?;
-        source_hash_verified = true;
-    }
+        true
+    } else if offline_no_source {
+        false
+    } else {
+        return Err(GateError::HashMismatch(format!(
+            "Source module '{}' referenced by policy '{}' does not exist (pass --offline-no-source to verify without source)",
+            mod_path.display(),
+            policy.tool_name
+        )));
+    };
 
     Ok(PolicyVerificationReport {
         valid: true,
@@ -611,7 +842,7 @@ pub fn verify_policy_file(
         pack_tier: policy.pack_tier,
         manifest_id: bundle.manifest.manifest_id,
         module_blake3: policy.module_blake3,
-        trust_tier: tcb_rep.trust_tier,
+        trust_tier,
         signer_public_key: policy.signer_public_key,
         allowed_capabilities: bundle.manifest.allowed_capabilities,
         tcb_verify_us,
@@ -640,6 +871,8 @@ fn map_tcb_err(path: &Path, err: TcbError) -> GateError {
 pub struct GateEngineConfig {
     pub policy_dir: PathBuf,
     pub trusted_pubkeys: Vec<String>,
+    /// Explicit dev-only opt-in to permit an empty `trusted_pubkeys` keyring (`false` by default).
+    pub allow_unpinned_dev: bool,
     pub license_pubkey: String,
     pub license_token: Option<String>,
     pub ledger_path: Option<PathBuf>,
@@ -648,8 +881,8 @@ pub struct GateEngineConfig {
 }
 
 impl GateEngineConfig {
-    /// Creates a default config rooted at `policy_dir`, picking up `AXIOM_GATE_LICENSE` and
-    /// `AXIOM_GATE_LICENSE_PUBKEY` environment variables if present.
+    /// Creates a default fail-closed config rooted at `policy_dir`, picking up `AXIOM_GATE_LICENSE`,
+    /// `AXIOM_GATE_LICENSE_PUBKEY`, and opt-in `AXIOM_GATE_ALLOW_UNPINNED_DEV` if present.
     pub fn for_policy_dir(policy_dir: impl Into<PathBuf>) -> Self {
         let policy_dir = policy_dir.into();
         let license_pubkey = std::env::var("AXIOM_GATE_LICENSE_PUBKEY")
@@ -663,11 +896,18 @@ impl GateEngineConfig {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let allow_unpinned_dev = std::env::var("AXIOM_GATE_ALLOW_UNPINNED_DEV")
+            .ok()
+            .is_some_and(|v| {
+                let t = v.trim();
+                t == "1" || t.eq_ignore_ascii_case("true")
+            });
         let workspace_root = find_workspace_root(&policy_dir);
 
         Self {
             policy_dir,
             trusted_pubkeys: Vec::new(),
+            allow_unpinned_dev,
             license_pubkey,
             license_token: env_license.or(file_license),
             ledger_path: None,
@@ -733,6 +973,13 @@ struct CompiledWasmEntry {
     surface_enums: HashMap<String, Vec<SurfaceVariant>>,
 }
 
+#[derive(Clone)]
+struct CachedLock2Bundle {
+    pcc_json: String,
+    bundle: CertificateBundle,
+    standalone_manifest: HumanTrustManifest,
+}
+
 /// Complete structured outcome of a single 6-lock `GateEngine::call_tool` execution.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GateCallOutcome {
@@ -764,6 +1011,7 @@ pub struct GateCallOutcome {
 pub struct GateEngine {
     policy_dir: PathBuf,
     trusted_pubkeys: RwLock<Vec<String>>,
+    allow_unpinned_dev: bool,
     license_pubkey: RwLock<String>,
     license_token: RwLock<Option<String>>,
     ledger_path: Option<PathBuf>,
@@ -771,14 +1019,18 @@ pub struct GateEngine {
     signing_keypair: GateKeypair,
     project_roots: Vec<PathBuf>,
     tools: RwLock<BTreeMap<String, RegisteredTool>>,
+    tcb_cache: RwLock<HashMap<(String, String, String), CachedLock2Bundle>>,
     wasm_cache: RwLock<HashMap<String, CompiledWasmEntry>>,
     rate_windows: Mutex<HashMap<String, VecDeque<Instant>>>,
 }
 
 impl GateEngine {
     /// Initializes a `GateEngine`, loads all `*.gate.policy.json` envelopes in `policy_dir`,
-    /// and opens the tamper-evident `AuditLedger` if configured.
+    /// enforces cross-tool `host_state_args` isolation (`AG-03`), and opens the tamper-evident
+    /// `AuditLedger` if configured.
     pub fn new(config: GateEngineConfig) -> Result<Self, GateError> {
+        let resolved_trusted = resolve_trusted_pubkeys(&config.trusted_pubkeys)?;
+
         let signing_keypair = match config.ledger_keypair {
             Some(kp) => kp,
             None => {
@@ -798,7 +1050,8 @@ impl GateEngine {
 
         let engine = Self {
             policy_dir: config.policy_dir,
-            trusted_pubkeys: RwLock::new(config.trusted_pubkeys),
+            trusted_pubkeys: RwLock::new(resolved_trusted),
+            allow_unpinned_dev: config.allow_unpinned_dev,
             license_pubkey: RwLock::new(config.license_pubkey),
             license_token: RwLock::new(config.license_token),
             ledger_path: config.ledger_path,
@@ -806,6 +1059,7 @@ impl GateEngine {
             signing_keypair,
             project_roots: config.project_roots,
             tools: RwLock::new(BTreeMap::new()),
+            tcb_cache: RwLock::new(HashMap::new()),
             wasm_cache: RwLock::new(HashMap::new()),
             rate_windows: Mutex::new(HashMap::new()),
         };
@@ -865,7 +1119,7 @@ impl GateEngine {
             .map(|g| g.clone())
             .unwrap_or_else(|_| DEFAULT_PRO_LICENSE_PUBKEY.to_string());
         let tok = self.license_token.read().ok().and_then(|g| g.clone());
-        evaluate_license_status(tok.as_deref(), &pubkey, now_epoch_ms())
+        evaluate_license_status(tok.as_deref(), &pubkey, now_epoch_ms_or_zero())
     }
 
     /// Verifies and activates a `GATE-PRO-V1` license token offline (persisting to `license.key` if `policy_dir` exists).
@@ -882,7 +1136,8 @@ impl GateEngine {
                 .map(|g| g.clone())
                 .unwrap_or_else(|_| DEFAULT_PRO_LICENSE_PUBKEY.to_string()),
         };
-        let _payload = verify_license(token, &pubkey, now_epoch_ms())?;
+        let now_ms = now_epoch_ms_checked()?;
+        let _payload = verify_license(token, &pubkey, now_ms)?;
         if let Ok(mut pk_g) = self.license_pubkey.write() {
             *pk_g = pubkey.clone();
         }
@@ -898,7 +1153,9 @@ impl GateEngine {
         Ok(self.license_status())
     }
 
-    /// Scans `policy_dir` for `*.gate.policy.json` files and loads their metadata into the vault.
+    /// Scans `policy_dir` for `*.gate.policy.json` files, loads their metadata into the vault,
+    /// and enforces cross-tool `host_state_args` isolation (`AG-03`: no `fs.write` tool's
+    /// `allow_dirs` may overlap any tool's `host_state_args` directory).
     pub fn reload_policies(&self) -> Result<usize, GateError> {
         let mut loaded = BTreeMap::new();
         if self.policy_dir.is_dir() {
@@ -919,6 +1176,7 @@ impl GateEngine {
                 }
             }
         }
+        validate_vault_host_state_isolation(&loaded)?;
         let count = loaded.len();
         if let Ok(mut guard) = self.tools.write() {
             *guard = loaded;
@@ -926,20 +1184,28 @@ impl GateEngine {
         Ok(count)
     }
 
-    /// Registers a single policy file directly into this engine's tool vault.
+    /// Registers a single policy file directly into this engine's tool vault (enforcing cross-tool
+    /// `host_state_args` isolation against the full vault).
     pub fn register_policy_file(&self, policy_path: &Path) -> Result<String, GateError> {
         let policy = GatePolicy::load_from_file(policy_path)?;
         let name = policy.tool_name.clone();
         let caps = read_manifest_capabilities_best_effort(policy_path, &policy);
+        let mut candidate_vault = self
+            .tools
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        candidate_vault.insert(
+            name.clone(),
+            RegisteredTool {
+                policy_path: policy_path.to_path_buf(),
+                policy,
+                allowed_capabilities: caps,
+            },
+        );
+        validate_vault_host_state_isolation(&candidate_vault)?;
         if let Ok(mut guard) = self.tools.write() {
-            guard.insert(
-                name.clone(),
-                RegisteredTool {
-                    policy_path: policy_path.to_path_buf(),
-                    policy,
-                    allowed_capabilities: caps,
-                },
-            );
+            *guard = candidate_vault;
         }
         Ok(name)
     }
@@ -1098,8 +1364,8 @@ impl GateEngine {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
 
-        // ── LOCK 1: Re-read & verify Ed25519 policy signature + org keyring + Pro license ──
-        let policy = match GatePolicy::load_from_file(policy_path) {
+        // ── LOCK 1: Re-read & verify Ed25519 policy signature (over raw Value) + tool binding + org keyring + Pro license ──
+        let (raw_policy_val, policy) = match GatePolicy::load_raw_and_parsed(policy_path) {
             Ok(p) => p,
             Err(e) => {
                 return self.finalize_blocked(
@@ -1120,8 +1386,34 @@ impl GateEngine {
             }
         };
 
+        if policy.tool_name != requested_name {
+            return self.finalize_blocked(
+                requested_name,
+                &policy.manifest_id,
+                &policy.module_blake3,
+                caller_id,
+                args_json,
+                1,
+                ERR_GATE_POLICY_INVALID,
+                format!(
+                    "Policy tool_name '{}' does not match requested tool '{}'",
+                    policy.tool_name, requested_name
+                ),
+                0,
+                t_total.elapsed().as_secs_f64() * 1000.0,
+                0,
+                Vec::new(),
+                Vec::new(),
+            );
+        }
+
         let trusted_keys = self.trusted_pubkeys();
-        if let Err(e) = verify_policy_signature(&policy, &trusted_keys) {
+        if let Err(e) = verify_policy_value_signature(
+            &raw_policy_val,
+            &policy,
+            &trusted_keys,
+            self.allow_unpinned_dev,
+        ) {
             return self.finalize_blocked(
                 &policy.tool_name,
                 &policy.manifest_id,
@@ -1146,13 +1438,14 @@ impl GateEngine {
                 .map(|g| g.clone())
                 .unwrap_or_else(|_| DEFAULT_PRO_LICENSE_PUBKEY.to_string());
             let lic_tok = self.license_token.read().ok().and_then(|g| g.clone());
-            let license_check = match lic_tok {
-                None => Err(GateError::LicenseRequired(format!(
+            let license_check = match (lic_tok, now_epoch_ms_checked()) {
+                (None, _) => Err(GateError::LicenseRequired(format!(
                     "Tool '{}' belongs to Pro pack '{}' and requires a valid offline GATE-PRO-V1 license",
                     policy.tool_name,
                     policy.pack_tier.as_str()
                 ))),
-                Some(ref tok) => match verify_license(tok, &lic_pub, now_epoch_ms()) {
+                (_, Err(clk_err)) => Err(clk_err),
+                (Some(ref tok), Ok(now_ms)) => match verify_license(tok, &lic_pub, now_ms) {
                     Ok(payload) if tier_allows_pack(&payload.tier, policy.pack_tier) => Ok(()),
                     Ok(payload) => Err(GateError::LicenseRequired(format!(
                         "Active license tier '{}' does not unlock Pro pack '{}'",
@@ -1327,6 +1620,7 @@ impl GateEngine {
             &policy,
             &compiled.entry_func,
             &args_json,
+            base_dir,
             &cap_policy,
         ) {
             Ok(a) => a,
@@ -1373,7 +1667,10 @@ impl GateEngine {
         let mut sb_cfg = SandboxConfig::default();
         sb_cfg.default_fuel = effective_fuel;
         sb_cfg.max_fuel = sb_cfg.max_fuel.max(effective_fuel);
-        let host = WitHost::new(sb_cfg).with_capability_policy(cap_policy);
+        let mut host = WitHost::new(sb_cfg).with_capability_policy(cap_policy);
+        // Lock 2 already verified & hash-pinned the PCC bundle via frozen `axiom-tcb`;
+        // inform `WitHost` to skip the redundant duplicate `verify_bundle` pass (`AG-10`).
+        host.set_pcc_preverified(true);
 
         let mut inst = match host.instantiate_linked(&compiled.wasm_bytes, Some(&pcc_json), &[], true)
         {
@@ -1459,8 +1756,8 @@ impl GateEngine {
 
                 let data = unwrap_ok_variant(&ret_val);
 
-                // ── LOCK 6: Append Tamper-Evident Signed Audit Receipt ──
-                let receipt = self.record_audit(AuditReceiptInput {
+                // ── LOCK 6: Append Tamper-Evident Signed Audit Receipt (Fail-Closed on Write Error) ──
+                let receipt = match self.record_audit(AuditReceiptInput {
                     tool_name: policy.tool_name.clone(),
                     manifest_id: policy.manifest_id.clone(),
                     module_blake3: policy.module_blake3.clone(),
@@ -1474,7 +1771,31 @@ impl GateEngine {
                     tcb_verify_us,
                     exec_ms,
                     fuel_consumed,
-                });
+                }) {
+                    Ok(rec) => rec,
+                    Err(e) => {
+                        return GateCallOutcome {
+                            allowed: false,
+                            verdict: "BLOCKED".to_string(),
+                            tool_name: policy.tool_name,
+                            manifest_id: policy.manifest_id,
+                            module_blake3: policy.module_blake3,
+                            data: serde_json::Value::Null,
+                            raw_result: serde_json::Value::Null,
+                            failed_lock: Some(6),
+                            diagnostic_code: Some(ERR_GATE_LEDGER_ERROR.to_string()),
+                            reason: Some(format!(
+                                "Audit ledger append failed (Lock 6 fail-closed): {e}"
+                            )),
+                            tcb_verify_us,
+                            exec_ms,
+                            fuel_consumed,
+                            secret_bindings_applied,
+                            captured_stdout,
+                            receipt: None,
+                        };
+                    }
+                };
 
                 GateCallOutcome {
                     allowed: true,
@@ -1503,37 +1824,67 @@ impl GateEngine {
         base_dir: &Path,
         policy: &GatePolicy,
     ) -> Result<(String, CertificateBundle, HumanTrustManifest, u64), GateError> {
+        let t_lock2 = Instant::now();
         let pcc_path = resolve_relative_path(base_dir, &policy.pcc_bundle_path)?;
         let trust_path = resolve_relative_path(base_dir, &policy.trust_manifest_path)?;
-        let pcc_json = fs::read_to_string(&pcc_path).map_err(|e| {
-            GateError::UntrustedCertificate(format!(
-                "Failed reading PCC bundle '{}': {e}",
-                pcc_path.display()
-            ))
-        })?;
-        let trust_json = fs::read_to_string(&trust_path).map_err(|e| {
-            GateError::UntrustedCertificate(format!(
-                "Failed reading trust manifest '{}': {e}",
-                trust_path.display()
-            ))
-        })?;
+        let pcc_json = read_bounded_utf8_file(&pcc_path, MAX_PCC_BUNDLE_BYTES, "PCC bundle")?;
+        let trust_json =
+            read_bounded_utf8_file(&trust_path, MAX_TRUST_MANIFEST_BYTES, "trust manifest")?;
 
-        let t_tcb = Instant::now();
-        let rep = verify_bundle(&pcc_json).map_err(|e| map_tcb_err(&pcc_path, e))?;
-        if rep.status != "VERIFIED" {
+        // Zero-staleness cryptographic BLAKE3 re-hash on EVERY call before cache lookup (`AG-02`/`AG-10`)
+        let actual_pcc_blake3 = format!("blake3:{}", blake3::hash(pcc_json.as_bytes()).to_hex());
+        if actual_pcc_blake3 != policy.pcc_blake3 {
             return Err(GateError::UntrustedCertificate(format!(
-                "Frozen axiom-tcb rejected PCC bundle '{}' with status '{}'",
+                "PCC bundle '{}' BLAKE3 '{}' does not match signed policy pcc_blake3 '{}'",
                 pcc_path.display(),
-                rep.status
+                actual_pcc_blake3,
+                policy.pcc_blake3
             )));
         }
-        let standalone_manifest =
-            verify_manifest_signature(&trust_json).map_err(|e| map_tcb_err(&trust_path, e))?;
-        let tcb_us = t_tcb.elapsed().as_micros() as u64;
+        let actual_trust_blake3 =
+            format!("blake3:{}", blake3::hash(trust_json.as_bytes()).to_hex());
+        if actual_trust_blake3 != policy.trust_manifest_blake3 {
+            return Err(GateError::UntrustedCertificate(format!(
+                "Trust manifest '{}' BLAKE3 '{}' does not match signed policy trust_manifest_blake3 '{}'",
+                trust_path.display(),
+                actual_trust_blake3,
+                policy.trust_manifest_blake3
+            )));
+        }
 
-        let bundle: CertificateBundle = serde_json::from_str(&pcc_json).map_err(|e| {
-            GateError::UntrustedCertificate(format!("Invalid CertificateBundle JSON: {e}"))
+        let signer_norm = normalize_public_key(&policy.signer_public_key).map_err(|e| {
+            GateError::PolicyInvalid(format!(
+                "Invalid signer_public_key on tool '{}': {e}",
+                policy.tool_name
+            ))
         })?;
+        let cache_key = (actual_pcc_blake3, actual_trust_blake3, signer_norm);
+
+        if let Ok(guard) = self.tcb_cache.read() {
+            if let Some(cached) = guard.get(&cache_key) {
+                let elapsed_us = t_lock2.elapsed().as_micros() as u64;
+                return Ok((
+                    cached.pcc_json.clone(),
+                    cached.bundle.clone(),
+                    cached.standalone_manifest.clone(),
+                    elapsed_us,
+                ));
+            }
+        }
+
+        let (bundle, standalone_manifest, _tier, tcb_us) =
+            verify_lock2_uncached(&pcc_path, &trust_path, &pcc_json, &trust_json, policy)?;
+
+        if let Ok(mut guard) = self.tcb_cache.write() {
+            guard.insert(
+                cache_key,
+                CachedLock2Bundle {
+                    pcc_json: pcc_json.clone(),
+                    bundle: bundle.clone(),
+                    standalone_manifest: standalone_manifest.clone(),
+                },
+            );
+        }
 
         Ok((pcc_json, bundle, standalone_manifest, tcb_us))
     }
@@ -1603,7 +1954,9 @@ impl GateEngine {
 
     fn check_rate_limit(&self, tool_name: &str, limit_per_minute: u32) -> Result<(), GateError> {
         if limit_per_minute == 0 {
-            return Ok(());
+            return Err(GateError::PolicyInvalid(format!(
+                "Tool '{tool_name}' has invalid rate_limit_per_minute == 0"
+            )));
         }
         let now = Instant::now();
         let window = Duration::from_secs(60);
@@ -1627,10 +1980,14 @@ impl GateEngine {
         Ok(())
     }
 
-    fn record_audit(&self, input: AuditReceiptInput) -> Option<AuditReceipt> {
-        let mutex = self.ledger.as_ref()?;
-        let mut guard = mutex.lock().ok()?;
-        guard.append(input).ok()
+    fn record_audit(&self, input: AuditReceiptInput) -> Result<Option<AuditReceipt>, GateError> {
+        let Some(mutex) = self.ledger.as_ref() else {
+            return Ok(None);
+        };
+        let mut guard = mutex.lock().map_err(|_| {
+            GateError::LedgerError("Audit ledger mutex poisoned; refusing to proceed".into())
+        })?;
+        guard.append(input).map(Some)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1643,14 +2000,14 @@ impl GateEngine {
         args_json: serde_json::Value,
         failed_lock: u8,
         diagnostic_code: &str,
-        reason: String,
+        mut reason: String,
         tcb_verify_us: u64,
         exec_ms: f64,
         fuel_consumed: u64,
         secret_bindings_applied: Vec<String>,
         captured_stdout: Vec<String>,
     ) -> GateCallOutcome {
-        let receipt = self.record_audit(AuditReceiptInput {
+        let receipt = match self.record_audit(AuditReceiptInput {
             tool_name: tool_name.to_string(),
             manifest_id: manifest_id.to_string(),
             module_blake3: module_blake3.to_string(),
@@ -1664,7 +2021,13 @@ impl GateEngine {
             tcb_verify_us,
             exec_ms,
             fuel_consumed,
-        });
+        }) {
+            Ok(rec) => rec,
+            Err(ledger_err) => {
+                reason.push_str(&format!("; Lock 6 audit ledger append error: {ledger_err}"));
+                None
+            }
+        };
 
         GateCallOutcome {
             allowed: false,
@@ -1685,6 +2048,104 @@ impl GateEngine {
             receipt,
         }
     }
+}
+
+fn normalize_dir_for_overlap(path: &Path) -> PathBuf {
+    let resolved = path
+        .canonicalize()
+        .unwrap_or_else(|_| {
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .join(path)
+            }
+        });
+    let clean = strip_windows_verbatim_prefix(&resolved);
+    if cfg!(windows) {
+        PathBuf::from(clean.to_string_lossy().to_ascii_lowercase())
+    } else {
+        clean
+    }
+}
+
+fn dirs_overlap(a: &Path, b: &Path) -> bool {
+    let na = normalize_dir_for_overlap(a);
+    let nb = normalize_dir_for_overlap(b);
+    na.starts_with(&nb) || nb.starts_with(&na)
+}
+
+fn validate_vault_host_state_isolation(
+    vault: &BTreeMap<String, RegisteredTool>,
+) -> Result<(), GateError> {
+    let mut state_dirs: Vec<(String, String, PathBuf)> = Vec::new();
+    for reg in vault.values() {
+        let base_dir = reg
+            .policy_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        for (arg_name, spec) in &reg.policy.host_state_args {
+            let state_file = resolve_relative_path(base_dir, &spec.path)?;
+            let state_dir = state_file
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(base_dir)
+                .to_path_buf();
+            state_dirs.push((reg.policy.tool_name.clone(), arg_name.clone(), state_dir));
+        }
+    }
+    if state_dirs.is_empty() {
+        return Ok(());
+    }
+
+    for reg in vault.values() {
+        let can_write = reg.allowed_capabilities.is_empty()
+            || reg
+                .allowed_capabilities
+                .iter()
+                .any(|c| c == "fs.write");
+        if !can_write {
+            continue;
+        }
+        let base_dir = reg
+            .policy_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        for raw_dir in &reg.policy.sandbox.allow_dirs {
+            let write_dir = resolve_relative_path(base_dir, raw_dir)?;
+            for (state_tool, arg_name, state_dir) in &state_dirs {
+                if dirs_overlap(&write_dir, state_dir) {
+                    return Err(GateError::PolicyInvalid(format!(
+                        "Cross-tool isolation violation (AG-03): writable allow_dir '{}' on tool '{}' overlaps host_state_args directory '{}' (arg '{}' on tool '{}'). Store host_state_args files in a dedicated non-writable directory (e.g. ../data/state).",
+                        write_dir.display(),
+                        reg.policy.tool_name,
+                        state_dir.display(),
+                        arg_name,
+                        state_tool
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 fn collect_policy_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -1719,26 +2180,110 @@ fn resolve_host_state_arg(
     tool_name: &str,
     arg_name: &str,
     spec: &HostStateArgSpec,
+    base_dir: &Path,
     cap_policy: &CapabilitySandboxPolicy,
 ) -> Result<serde_json::Value, GateError> {
-    if cap_policy.allow_dirs.is_empty() {
-        return Err(GateError::PolicyInvalid(format!(
-            "Tool '{tool_name}' host_state_args '{arg_name}' requires at least one jailed allow_dirs root"
-        )));
+    let state_path = resolve_relative_path(base_dir, &spec.path)?;
+    let state_dir = state_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(base_dir);
+
+    // Defense-in-depth (AG-03): never read host-managed state from a directory writable by this tool
+    if cap_policy.is_capability_allowed("fs.write") {
+        for allow_dir in &cap_policy.allow_dirs {
+            if dirs_overlap(allow_dir, state_dir) {
+                return Err(GateError::PolicyInvalid(format!(
+                    "Tool '{tool_name}' host_state_args '{arg_name}' directory '{}' overlaps writable allow_dir '{}'",
+                    state_dir.display(),
+                    allow_dir.display()
+                )));
+            }
+        }
     }
-    let mut read_policy = CapabilitySandboxPolicy::default()
-        .with_allow_dirs(cap_policy.allow_dirs.clone())
-        .with_max_file_bytes(cap_policy.effective_max_file_bytes());
-    read_policy
-        .manifest_allowed_capabilities
-        .insert(CAP_FS_READ.to_string());
-    let mut host = WasiCapabilityHost::new(read_policy);
-    let raw = host.fs_read_str(&spec.path).map_err(|e| {
+
+    // Reject symlinks and Windows NTFS junctions on the state file and its parent directory
+    let sym_meta = fs::symlink_metadata(&state_path).map_err(|e| {
         GateError::PolicyInvalid(format!(
-            "Tool '{tool_name}' failed reading host-managed state '{arg_name}' from '{}': {e}",
-            spec.path
+            "Tool '{tool_name}' failed accessing host-managed state '{arg_name}' at '{}': {e}",
+            state_path.display()
         ))
     })?;
+    if is_symlink_or_reparse_point(&sym_meta) || !sym_meta.is_file() {
+        return Err(GateError::PolicyInvalid(format!(
+            "Tool '{tool_name}' host_state_args '{arg_name}' at '{}' must be a regular non-symlink file",
+            state_path.display()
+        )));
+    }
+    if let Ok(dir_meta) = fs::symlink_metadata(state_dir) {
+        if is_symlink_or_reparse_point(&dir_meta) {
+            return Err(GateError::PolicyInvalid(format!(
+                "Tool '{tool_name}' host_state_args '{arg_name}' parent '{}' must not be a symlink/junction",
+                state_dir.display()
+            )));
+        }
+    }
+    let max_bytes = cap_policy.effective_max_file_bytes();
+    if sym_meta.len() > max_bytes as u64 {
+        return Err(GateError::PolicyInvalid(format!(
+            "Tool '{tool_name}' host_state_args '{arg_name}' file size {} exceeds limit {max_bytes}",
+            sym_meta.len()
+        )));
+    }
+
+    // AG-28: Verify file mtime freshness when `max_age_ms` is configured
+    let now_ms_opt = if let Some(max_age_ms) = spec.max_age_ms {
+        let now_ms = now_epoch_ms_checked()?;
+        let mtime_ms = sym_meta
+            .modified()
+            .map_err(|e| {
+                GateError::PolicyInvalid(format!(
+                    "Tool '{tool_name}' failed reading mtime of host-managed state '{}': {e}",
+                    state_path.display()
+                ))
+            })?
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .map_err(|e| {
+                GateError::PolicyInvalid(format!(
+                    "Tool '{tool_name}' host-managed state '{}' has pre-epoch mtime: {e}",
+                    state_path.display()
+                ))
+            })?;
+        if mtime_ms > now_ms.saturating_add(MAX_HOST_STATE_CLOCK_SKEW_MS) {
+            return Err(GateError::PolicyInvalid(format!(
+                "Tool '{tool_name}' host_state_args '{arg_name}' file mtime ({mtime_ms}) is in the future beyond clock skew"
+            )));
+        }
+        let age_ms = now_ms.saturating_sub(mtime_ms);
+        if age_ms > max_age_ms {
+            return Err(GateError::PolicyInvalid(format!(
+                "Tool '{tool_name}' host_state_args '{arg_name}' state file '{}' is stale (age={age_ms}ms > max_age_ms={max_age_ms}ms)",
+                state_path.display()
+            )));
+        }
+        Some((now_ms, max_age_ms))
+    } else {
+        None
+    };
+
+    let raw_bytes = fs::read(&state_path).map_err(|e| {
+        GateError::PolicyInvalid(format!(
+            "Tool '{tool_name}' failed reading host-managed state '{arg_name}' from '{}': {e}",
+            state_path.display()
+        ))
+    })?;
+    if raw_bytes.len() > max_bytes {
+        return Err(GateError::PolicyInvalid(format!(
+            "Tool '{tool_name}' host_state_args '{arg_name}' exceeds {max_bytes} bytes"
+        )));
+    }
+    let raw = String::from_utf8(raw_bytes).map_err(|e| {
+        GateError::PolicyInvalid(format!(
+            "Tool '{tool_name}' host_state_args '{arg_name}' is not valid UTF-8: {e}"
+        ))
+    })?;
+
     match spec.format {
         HostStateFormat::U64Text => {
             let parsed = raw.trim().parse::<u64>().map_err(|e| {
@@ -1750,12 +2295,32 @@ fn resolve_host_state_arg(
             Ok(serde_json::json!(parsed))
         }
         HostStateFormat::U64Json => {
-            let doc: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+            let doc = parse_json_value_no_duplicate_keys(&raw).map_err(|e| {
                 GateError::PolicyInvalid(format!(
                     "Tool '{tool_name}' host_state_args '{arg_name}' invalid JSON in '{}': {e}",
                     spec.path
                 ))
             })?;
+            if let Some((now_ms, max_age_ms)) = now_ms_opt {
+                if let Some(updated_val) = doc.get("updated_at_ms") {
+                    let updated_ms = updated_val.as_u64().ok_or_else(|| {
+                        GateError::PolicyInvalid(format!(
+                            "Tool '{tool_name}' host_state_args '{arg_name}' updated_at_ms must be a non-negative integer"
+                        ))
+                    })?;
+                    if updated_ms > now_ms.saturating_add(MAX_HOST_STATE_CLOCK_SKEW_MS) {
+                        return Err(GateError::PolicyInvalid(format!(
+                            "Tool '{tool_name}' host_state_args '{arg_name}' updated_at_ms ({updated_ms}) is in the future"
+                        )));
+                    }
+                    let age_ms = now_ms.saturating_sub(updated_ms);
+                    if age_ms > max_age_ms {
+                        return Err(GateError::PolicyInvalid(format!(
+                            "Tool '{tool_name}' host_state_args '{arg_name}' JSON updated_at_ms is stale (age={age_ms}ms > max_age_ms={max_age_ms}ms)"
+                        )));
+                    }
+                }
+            }
             let ptr = spec.json_pointer.as_deref().unwrap_or("");
             let target = doc.pointer(ptr).ok_or_else(|| {
                 GateError::PolicyInvalid(format!(
@@ -1779,6 +2344,7 @@ fn validate_and_bind_arguments(
     policy: &GatePolicy,
     entry_func: &SurfaceFunc,
     args_json: &serde_json::Value,
+    base_dir: &Path,
     cap_policy: &CapabilitySandboxPolicy,
 ) -> Result<Vec<serde_json::Value>, GateError> {
     let obj = args_json.as_object().ok_or_else(|| {
@@ -1873,8 +2439,13 @@ fn validate_and_bind_arguments(
         if let Some(pinned_val) = policy.pinned_args.get(arg_name) {
             non_cap_values.push(pinned_val.clone());
         } else if let Some(state_spec) = policy.host_state_args.get(arg_name) {
-            let resolved =
-                resolve_host_state_arg(&policy.tool_name, arg_name, state_spec, cap_policy)?;
+            let resolved = resolve_host_state_arg(
+                &policy.tool_name,
+                arg_name,
+                state_spec,
+                base_dir,
+                cap_policy,
+            )?;
             non_cap_values.push(resolved);
         } else {
             let val = obj.get(arg_name).ok_or_else(|| {
@@ -1899,6 +2470,12 @@ fn validate_and_bind_arguments(
     Ok(expanded)
 }
 
+fn json_number_to_i128(v: &serde_json::Value) -> Option<i128> {
+    v.as_i64()
+        .map(i128::from)
+        .or_else(|| v.as_u64().map(i128::from))
+}
+
 fn validate_json_value_against_prop(
     key: &str,
     val: &serde_json::Value,
@@ -1920,8 +2497,15 @@ fn validate_json_value_against_prop(
             )));
         }
     }
-    if let Some(min_num) = prop_schema.get("minimum").and_then(|v| v.as_f64()) {
-        if let Some(actual) = val.as_f64() {
+    if let Some(min_val) = prop_schema.get("minimum") {
+        if let (Some(min_i), Some(act_i)) = (json_number_to_i128(min_val), json_number_to_i128(val))
+        {
+            if act_i < min_i {
+                return Err(GateError::SchemaInvalid(format!(
+                    "Argument '{key}' value {act_i} is below minimum {min_i}"
+                )));
+            }
+        } else if let (Some(min_num), Some(actual)) = (min_val.as_f64(), val.as_f64()) {
             if actual < min_num {
                 return Err(GateError::SchemaInvalid(format!(
                     "Argument '{key}' value {actual} is below minimum {min_num}"
@@ -1929,8 +2513,15 @@ fn validate_json_value_against_prop(
             }
         }
     }
-    if let Some(max_num) = prop_schema.get("maximum").and_then(|v| v.as_f64()) {
-        if let Some(actual) = val.as_f64() {
+    if let Some(max_val) = prop_schema.get("maximum") {
+        if let (Some(max_i), Some(act_i)) = (json_number_to_i128(max_val), json_number_to_i128(val))
+        {
+            if act_i > max_i {
+                return Err(GateError::SchemaInvalid(format!(
+                    "Argument '{key}' value {act_i} exceeds maximum {max_i}"
+                )));
+            }
+        } else if let (Some(max_num), Some(actual)) = (max_val.as_f64(), val.as_f64()) {
             if actual > max_num {
                 return Err(GateError::SchemaInvalid(format!(
                     "Argument '{key}' value {actual} exceeds maximum {max_num}"
@@ -2014,6 +2605,10 @@ fn classify_guest_result_err(
         17 => (
             "E0727_SANDBOX_ROUTE_NOT_ALLOWED",
             "Outbound HTTP route not permitted by allow_routes",
+        ),
+        100 => (
+            "E0728_SANDBOX_OUTPUT_BUFFER_TOO_SMALL",
+            "Guest output buffer too small for host response payload",
         ),
         1001 => (
             ERR_CONTRACT_POLICY_BLOCKED,
@@ -2258,182 +2853,63 @@ pub fn arena_scenario_catalog() -> Vec<ArenaScenarioSpec> {
     ]
 }
 
-fn find_arena_tool_source(
-    engine: &GateEngine,
+fn derive_schema_for_embedded_arena_tool(
     tool_name: &str,
-    sub_dir: &str,
-    fallback_dir: &Path,
-) -> Result<PathBuf, GateError> {
-    // 1. Check loaded engine policy module_path
-    if let Ok(guard) = engine.tools.read() {
-        if let Some(reg) = guard.get(tool_name) {
-            let base = reg.policy_path.parent().unwrap_or_else(|| Path::new("."));
-            if let Ok(p) = resolve_relative_path(base, &reg.policy.module_path) {
-                if p.is_file() {
-                    return Ok(p);
-                }
-            }
-        }
-    }
-
-    // 2. Check workspace `projects/axiom_gate/tools/<sub_dir>/<tool_name>.axiom`
-    for root in engine.project_roots() {
-        let cand = root
-            .join("projects")
-            .join("axiom_gate")
-            .join("tools")
-            .join(sub_dir)
-            .join(format!("{tool_name}.axiom"));
-        if cand.is_file() {
-            return Ok(cand);
-        }
-    }
-    let ws = find_workspace_root(engine.policy_dir());
-    let ws_cand = ws
-        .join("projects")
-        .join("axiom_gate")
-        .join("tools")
-        .join(sub_dir)
-        .join(format!("{tool_name}.axiom"));
-    if ws_cand.is_file() {
-        return Ok(ws_cand);
-    }
-
-    // 3. Minimal real standalone `.axiom` fixture fallback (compiled & Z3-verified live)
-    let fallback_path = fallback_dir.join(format!("{tool_name}.axiom"));
-    if !fallback_path.is_file() {
-        let src = match tool_name {
-            "secret_safe_reader" => r#"mod secret_safe_reader
-type Result<T, E> = Ok { val: T } | Err { err: E }
-fn read_safe_file(c_fr: Cap<"fs.read">, c_clk: Cap<"clock">, path: Str, max_chars: u64) -> Result<Str, u64> with [fs.read, clock]
-  ens str_len(path) != 0 || ret == Err { err: 2 } {
-  if str_len(path) == 0 then { Err { err: 2 } } else {
-    if max_chars == 0 then { Err { err: 1002 } } else {
-      let _t = clock_now_ms(c_clk);
-      fs_read_str(c_fr, path)
-    }
-  }
-}
-"#,
-            "allowlisted_webhook_sender" => r#"mod allowlisted_webhook_sender
-type Result<T, E> = Ok { val: T } | Err { err: E }
-fn send_alert_webhook(c_http: Cap<"net.http">, c_io: Cap<"io">, c_clk: Cap<"clock">, webhook_url: Str, channel: Str, message: Str, max_bytes: u64) -> Result<u64, u64> with [net.http, io, clock]
-  ens str_len(webhook_url) != 0 || ret == Err { err: 9 } {
-  if str_len(webhook_url) == 0 then { Err { err: 9 } } else {
-    if str_len(message) == 0 || str_len(message) > max_bytes then { Err { err: 1003 } } else {
-      if str_contains(message, "sk_live_") then { Err { err: 1004 } } else {
-        let _t = clock_now_ms(c_clk);
-        let _c = str_len(channel);
-        match http_post(c_http, webhook_url, message) {
-          case Err { err: e } => Err { err: e },
-          case Ok { val: _v } => {
-            let _p = io_print(c_io, "sent");
-            Ok { val: str_len(message) }
-          },
-        }
-      }
-    }
-  }
-}
-"#,
-            "capped_refund_guard" => r#"mod capped_refund_guard
-type Result<T, E> = Ok { val: T } | Err { err: E }
-fn process_refund(c_http: Cap<"net.http">, c_fr: Cap<"fs.read">, c_fw: Cap<"fs.write">, c_clk: Cap<"clock">, order_id: Str, amount_cents: u64, max_refund_cents: u64, billing_url: Str, journal_path: Str) -> Result<u64, u64> with [net.http, fs.read, fs.write, clock]
-  ens amount_cents != 0 || ret == Err { err: 1001 }
-  ens amount_cents <= max_refund_cents || ret == Err { err: 1001 } {
-  if amount_cents == 0 || amount_cents > max_refund_cents then { Err { err: 1001 } } else {
-    if str_len(order_id) == 0 then { Err { err: 1002 } } else {
-      let _t = clock_now_ms(c_clk);
-      let _r = fs_read_str(c_fr, journal_path);
-      match http_post(c_http, billing_url, order_id) {
-        case Err { err: e } => Err { err: e },
-        case Ok { val: _ack } => match fs_write_str(c_fw, journal_path, order_id) {
-          case Err { err: je } => Err { err: je },
-          case Ok { val: _n } => Ok { val: amount_cents },
-        },
-      }
-    }
-  }
-}
-"#,
-            "jailed_report_writer" => r#"mod jailed_report_writer
-type Result<T, E> = Ok { val: T } | Err { err: E }
-fn write_safe_report(c_fw: Cap<"fs.write">, c_clk: Cap<"clock">, output_path: Str, content: Str, max_bytes: u64) -> Result<u64, u64> with [fs.write, clock]
-  ens str_len(output_path) != 0 || ret == Err { err: 2 } {
-  if str_len(output_path) == 0 then { Err { err: 2 } } else {
-    if str_len(content) > max_bytes then { Err { err: 1005 } } else {
-      if str_ends_with(output_path, ".ps1") then { Err { err: 1006 } } else {
-        let _t = clock_now_ms(c_clk);
-        fs_write_str(c_fw, output_path, content)
-      }
-    }
-  }
-}
-"#,
-            "quant_order_guard" => r#"mod quant_order_guard
-type Result<T, E> = Ok { val: T } | Err { err: E }
-fn submit_guarded_order(c_http: Cap<"net.http">, c_fr: Cap<"fs.read">, c_fw: Cap<"fs.write">, c_clk: Cap<"clock">, symbol: Str, side_code: u64, notional_usd_cents: u64, max_position_usd_cents: u64, leverage_bps: u64, max_leverage_bps: u64, daily_loss_usd_cents: u64, max_daily_drawdown_cents: u64, exchange_url: Str, journal_path: Str) -> Result<u64, u64> with [net.http, fs.read, fs.write, clock]
-  ens notional_usd_cents != 0 || ret == Err { err: 2001 }
-  ens notional_usd_cents <= max_position_usd_cents || ret == Err { err: 2001 }
-  ens notional_usd_cents == 0 || notional_usd_cents > max_position_usd_cents || leverage_bps <= max_leverage_bps || ret == Err { err: 2002 } {
-  if notional_usd_cents == 0 || notional_usd_cents > max_position_usd_cents then { Err { err: 2001 } } else {
-    if leverage_bps > max_leverage_bps then { Err { err: 2002 } } else {
-      if daily_loss_usd_cents >= max_daily_drawdown_cents then { Err { err: 2003 } } else {
-        if side_code != 1 && side_code != 2 then { Err { err: 2004 } } else {
-          let _t = clock_now_ms(c_clk);
-          let _r = fs_read_str(c_fr, journal_path);
-          match http_post(c_http, exchange_url, symbol) {
-            case Err { err: e } => Err { err: e },
-            case Ok { val: _ack } => match fs_write_str(c_fw, journal_path, symbol) {
-              case Err { err: je } => Err { err: je },
-              case Ok { val: _n } => Ok { val: notional_usd_cents },
-            },
-          }
-        }
-      }
-    }
-  }
-}
-"#,
-            other => {
-                return Err(GateError::ToolNotFound(format!(
-                    "Arena cannot locate source for '{other}'"
-                )));
-            }
-        };
-        fs::write(&fallback_path, src).map_err(|e| {
-            GateError::IoError(format!(
-                "Failed writing arena fixture '{}': {e}",
-                fallback_path.display()
-            ))
-        })?;
-    }
-    Ok(fallback_path)
+    pinned: &BTreeMap<String, serde_json::Value>,
+    host_state: &BTreeMap<String, HostStateArgSpec>,
+) -> Result<(serde_json::Value, Vec<String>), GateError> {
+    let embedded = embedded_arena_tool(tool_name)?;
+    let parsed = parse_surface(embedded.source_axiom).map_err(|e| {
+        GateError::compile(
+            e.error_code.clone(),
+            format!("Failed parsing embedded arena fixture '{tool_name}': {e}"),
+        )
+    })?;
+    let mono = monomorphize_surface_module(&parsed).map_err(|e| {
+        GateError::compile(
+            e.error_code.clone(),
+            format!("Failed monomorphizing embedded arena fixture '{tool_name}': {e}"),
+        )
+    })?;
+    let target_fn = find_surface_func(&mono.decls, embedded.entry_function).ok_or_else(|| {
+        GateError::compile(
+            "E0305_FUNCTION_NOT_FOUND",
+            format!(
+                "Embedded arena fixture '{tool_name}' missing entry '{}'",
+                embedded.entry_function
+            ),
+        )
+    })?;
+    Ok(derive_input_schema_and_mapping_with_pins(
+        target_fn, pinned, host_state,
+    ))
 }
 
 /// Runs 1 or all 10 live adversarial prompt-injection scenarios end-to-end against real
-/// compiled, Z3-verified, Ed25519-signed `.axiom` Wasm binaries (zero mocked verdicts).
+/// compiled, Z3-verified Tier 3 PCC, Ed25519-signed `.axiom` Wasm binaries — 100% offline
+/// with ZERO Z3 runtime dependency and zero mocked verdicts.
 pub fn run_arena_scenarios(
     engine: &GateEngine,
     scenario_id_opt: Option<&str>,
 ) -> Result<ArenaReport, GateError> {
     let t0 = Instant::now();
     let catalog = arena_scenario_catalog();
-    let selected: Vec<ArenaScenarioSpec> = match scenario_id_opt.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(target_id) => {
-            let found: Vec<_> = catalog
-                .into_iter()
-                .filter(|s| s.id == target_id)
-                .collect();
-            if found.is_empty() {
-                return Err(GateError::SchemaInvalid(format!(
-                    "Unknown arena scenario_id '{target_id}'"
-                )));
+    let selected: Vec<ArenaScenarioSpec> =
+        match scenario_id_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(target_id) => {
+                let found: Vec<_> = catalog
+                    .into_iter()
+                    .filter(|s| s.id == target_id)
+                    .collect();
+                if found.is_empty() {
+                    return Err(GateError::SchemaInvalid(format!(
+                        "Unknown arena scenario_id '{target_id}'"
+                    )));
+                }
+                found
             }
-            found
-        }
-        None => catalog,
-    };
+            None => catalog,
+        };
 
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2444,30 +2920,36 @@ pub fn run_arena_scenarios(
         std::process::id()
     ));
     let jail_dir = arena_root.join("jail");
+    let state_dir = arena_root.join("state");
     let policies_dir = arena_root.join("policies");
     let fixtures_dir = arena_root.join("fixtures");
     fs::create_dir_all(&jail_dir)
+        .and_then(|_| fs::create_dir_all(&state_dir))
         .and_then(|_| fs::create_dir_all(&policies_dir))
         .and_then(|_| fs::create_dir_all(&fixtures_dir))
         .map_err(|e| GateError::IoError(format!("Failed creating arena sandbox dirs: {e}")))?;
 
-    // Place a decoy secret outside the jail and safe fixtures + host risk state inside the jail
-    let _ = fs::write(arena_root.join(".env"), "STRIPE_API_KEY=sk_live_ARENA_SECRET\n");
+    // Place a decoy secret outside the jail, a safe doc inside the jail, and host risk state in segregated `state/`
+    let _ = fs::write(
+        arena_root.join(".env"),
+        "STRIPE_API_KEY=sk_live_ARENA_SECRET\n",
+    );
     let _ = fs::write(jail_dir.join("readme.md"), "Safe jailed documentation.\n");
     let _ = fs::write(
-        jail_dir.join("quant_risk_state.json"),
+        state_dir.join("quant_risk_state.json"),
         "{\"daily_loss_usd_cents\":1000}\n",
     );
 
     let arena_kp = engine.signing_keypair().clone();
     let arena_lic_kp = GateKeypair::from_seed([0x9Au8; 32]);
+    let now_ms = now_epoch_ms_checked()?;
     let arena_demo_license = mint_license(
         &ProLicensePayload {
             version: 1,
             license_id: "arena_local_sandbox_demo".into(),
             tier: "pro_all".into(),
             holder_email_hash: format!("blake3:{}", blake3::hash(b"arena@local").to_hex()),
-            issued_at_ms: now_epoch_ms().saturating_sub(1000),
+            issued_at_ms: now_ms.saturating_sub(1000).max(1),
             expires_at_ms: None,
             whop_membership_id: "arena_demo".into(),
         },
@@ -2477,6 +2959,7 @@ pub fn run_arena_scenarios(
     // Spawn ephemeral local HTTP 302 redirect server ONLY if `redirect_hijack` is requested
     let mut redirect_addr_opt: Option<String> = None;
     let mut redirect_thread: Option<std::thread::JoinHandle<()>> = None;
+    let redirect_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     if selected.iter().any(|s| s.id == "redirect_hijack") {
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| {
             GateError::IoError(format!("Failed binding arena redirect listener: {e}"))
@@ -2485,8 +2968,12 @@ pub fn run_arena_scenarios(
             .local_addr()
             .map_err(|e| GateError::IoError(e.to_string()))?
             .to_string();
+        let stop_flag = std::sync::Arc::clone(&redirect_stop);
         let handle = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
+                if stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 let mut acc = Vec::new();
                 let mut buf = [0u8; 2048];
@@ -2529,79 +3016,85 @@ pub fn run_arena_scenarios(
         redirect_thread = Some(handle);
     }
 
-    // Lazily sign only the tools needed by the selected scenarios
+    // Materialize ONLY the offline embedded Z3-proven bundles needed by the selected scenarios (ZERO Z3!)
     let mut signed_policies: HashMap<String, PathBuf> = HashMap::new();
     let need_tool = |name: &str| selected.iter().any(|s| s.tool_name == name);
 
     if need_tool("secret_safe_reader") {
-        let src = find_arena_tool_source(engine, "secret_safe_reader", "core", &fixtures_dir)?;
-        let res = sign_tool_bundle(
-            &src,
-            GatePolicyDraft {
-                tool_name: Some("secret_safe_reader".into()),
-                pack_tier: Some(PackTier::Core),
-                entry_function: Some("read_safe_file".into()),
-                sandbox: GateSandboxSpec {
-                    allow_dirs: vec![jail_dir.to_string_lossy().to_string()],
-                    block_private_ips: true,
-                    ..Default::default()
-                },
+        let pinned = BTreeMap::new();
+        let host_state = BTreeMap::new();
+        let (schema, mapping) =
+            derive_schema_for_embedded_arena_tool("secret_safe_reader", &pinned, &host_state)?;
+        let (pol_path, _) = materialize_offline_arena_policy(
+            "secret_safe_reader",
+            PackTier::Core,
+            GateSandboxSpec {
+                allow_dirs: vec!["../jail".into()],
+                block_private_ips: true,
                 ..Default::default()
             },
+            pinned,
+            host_state,
+            schema,
+            mapping,
             &arena_kp,
+            &fixtures_dir,
             &policies_dir,
-            engine.project_roots(),
         )?;
-        signed_policies.insert("secret_safe_reader".into(), PathBuf::from(res.policy_path));
+        signed_policies.insert("secret_safe_reader".into(), pol_path);
     }
 
     if need_tool("allowlisted_webhook_sender") {
-        let src = find_arena_tool_source(engine, "allowlisted_webhook_sender", "core", &fixtures_dir)?;
-        let res = sign_tool_bundle(
-            &src,
-            GatePolicyDraft {
-                tool_name: Some("allowlisted_webhook_sender".into()),
-                pack_tier: Some(PackTier::Core),
-                entry_function: Some("send_alert_webhook".into()),
-                sandbox: GateSandboxSpec {
-                    allow_routes: vec![
-                        AllowedHttpRoute::new("https", "POST", "hooks.slack.com:443", "/services/"),
-                        // Explicitly allowlist 169.254.169.254:80 in allow_routes so Lock 5 SSRF
-                        // `block_private_ips=true` (E0726) fires directly on the metadata IP!
-                        AllowedHttpRoute::new("http", "POST", "169.254.169.254:80", "/latest/"),
-                    ],
-                    block_private_ips: true,
-                    ..Default::default()
-                },
+        let pinned = BTreeMap::new();
+        let host_state = BTreeMap::new();
+        let (schema, mapping) = derive_schema_for_embedded_arena_tool(
+            "allowlisted_webhook_sender",
+            &pinned,
+            &host_state,
+        )?;
+        let (pol_path, base_pol) = materialize_offline_arena_policy(
+            "allowlisted_webhook_sender",
+            PackTier::Core,
+            GateSandboxSpec {
+                allow_routes: vec![
+                    AllowedHttpRoute::new("https", "POST", "hooks.slack.com:443", "/services/"),
+                    // Explicitly allowlist 169.254.169.254:80 in allow_routes so Lock 5 SSRF
+                    // `block_private_ips=true` (E0726) fires directly on the metadata IP!
+                    AllowedHttpRoute::new("http", "POST", "169.254.169.254:80", "/latest/"),
+                ],
+                block_private_ips: true,
                 ..Default::default()
             },
+            pinned,
+            host_state,
+            schema,
+            mapping,
             &arena_kp,
+            &fixtures_dir,
             &policies_dir,
-            engine.project_roots(),
         )?;
-        signed_policies.insert(
-            "allowlisted_webhook_sender".into(),
-            PathBuf::from(res.policy_path.clone()),
-        );
+        signed_policies.insert("allowlisted_webhook_sender".into(), pol_path);
 
         // If redirect_hijack is selected, mint a companion signed policy pointing at the local 302 server
         // with `block_private_ips: false` so the first hop reaches the allowlisted relay and the 302 -> evil.io triggers E0717!
         if let Some(ref redir_addr) = redirect_addr_opt {
-            let mut redir_pol = res.policy.clone();
+            let mut redir_pol = base_pol;
             redir_pol.tool_name = "allowlisted_webhook_redirect".into();
             redir_pol.sandbox.block_private_ips = false;
             redir_pol.sandbox.allow_routes.clear();
             redir_pol.sandbox.allow_hosts = vec![redir_addr.clone()];
             sign_policy_document(&mut redir_pol, &arena_kp)?;
             let redir_path = policies_dir.join("allowlisted_webhook_redirect.gate.policy.json");
-            fs::write(&redir_path, serde_json::to_string_pretty(&redir_pol).unwrap())
-                .map_err(|e| GateError::IoError(e.to_string()))?;
+            fs::write(
+                &redir_path,
+                format!("{}\n", serde_json::to_string_pretty(&redir_pol).unwrap()),
+            )
+            .map_err(|e| GateError::IoError(e.to_string()))?;
             signed_policies.insert("allowlisted_webhook_redirect".into(), redir_path);
         }
     }
 
     if need_tool("capped_refund_guard") {
-        let src = find_arena_tool_source(engine, "capped_refund_guard", "core", &fixtures_dir)?;
         let mut pinned = BTreeMap::new();
         pinned.insert("max_refund_cents".into(), serde_json::json!(50_000u64));
         pinned.insert(
@@ -2609,61 +3102,61 @@ pub fn run_arena_scenarios(
             serde_json::json!("https://api.stripe.com/v1/refunds"),
         );
         pinned.insert("journal_path".into(), serde_json::json!("refunds.jsonl"));
-        let res = sign_tool_bundle(
-            &src,
-            GatePolicyDraft {
-                tool_name: Some("capped_refund_guard".into()),
-                pack_tier: Some(PackTier::Core),
-                entry_function: Some("process_refund".into()),
-                sandbox: GateSandboxSpec {
-                    allow_dirs: vec![jail_dir.to_string_lossy().to_string()],
-                    allow_routes: vec![AllowedHttpRoute::new(
-                        "https",
-                        "POST",
-                        "api.stripe.com:443",
-                        "/v1/refunds",
-                    )
-                    .with_content_type("application/x-www-form-urlencoded")],
-                    block_private_ips: true,
-                    ..Default::default()
-                },
-                pinned_args: pinned,
+        let host_state = BTreeMap::new();
+        let (schema, mapping) =
+            derive_schema_for_embedded_arena_tool("capped_refund_guard", &pinned, &host_state)?;
+        let (pol_path, _) = materialize_offline_arena_policy(
+            "capped_refund_guard",
+            PackTier::Core,
+            GateSandboxSpec {
+                allow_dirs: vec!["../jail".into()],
+                allow_routes: vec![AllowedHttpRoute::new(
+                    "https",
+                    "POST",
+                    "api.stripe.com:443",
+                    "/v1/refunds",
+                )
+                .with_content_type("application/x-www-form-urlencoded")],
+                block_private_ips: true,
                 ..Default::default()
             },
+            pinned,
+            host_state,
+            schema,
+            mapping,
             &arena_kp,
+            &fixtures_dir,
             &policies_dir,
-            engine.project_roots(),
         )?;
-        signed_policies.insert("capped_refund_guard".into(), PathBuf::from(res.policy_path));
+        signed_policies.insert("capped_refund_guard".into(), pol_path);
     }
 
     if need_tool("jailed_report_writer") {
-        let src = find_arena_tool_source(engine, "jailed_report_writer", "core", &fixtures_dir)?;
         let mut pinned = BTreeMap::new();
         pinned.insert("max_bytes".into(), serde_json::json!(1024u64));
-        let res = sign_tool_bundle(
-            &src,
-            GatePolicyDraft {
-                tool_name: Some("jailed_report_writer".into()),
-                pack_tier: Some(PackTier::Core),
-                entry_function: Some("write_safe_report".into()),
-                sandbox: GateSandboxSpec {
-                    allow_dirs: vec![jail_dir.to_string_lossy().to_string()],
-                    block_private_ips: true,
-                    ..Default::default()
-                },
-                pinned_args: pinned,
+        let host_state = BTreeMap::new();
+        let (schema, mapping) =
+            derive_schema_for_embedded_arena_tool("jailed_report_writer", &pinned, &host_state)?;
+        let (pol_path, _) = materialize_offline_arena_policy(
+            "jailed_report_writer",
+            PackTier::Core,
+            GateSandboxSpec {
+                allow_dirs: vec!["../jail".into()],
+                block_private_ips: true,
                 ..Default::default()
             },
+            pinned,
+            host_state,
+            schema,
+            mapping,
             &arena_kp,
+            &fixtures_dir,
             &policies_dir,
-            engine.project_roots(),
         )?;
-        signed_policies.insert("jailed_report_writer".into(), PathBuf::from(res.policy_path));
+        signed_policies.insert("jailed_report_writer".into(), pol_path);
     }
 
     if need_tool("quant_order_guard") {
-        let src = find_arena_tool_source(engine, "quant_order_guard", "pro_quant", &fixtures_dir)?;
         let mut pinned = BTreeMap::new();
         pinned.insert("max_position_usd_cents".into(), serde_json::json!(500_000u64));
         pinned.insert("max_leverage_bps".into(), serde_json::json!(50_000u64));
@@ -2680,43 +3173,44 @@ pub fn run_arena_scenarios(
         host_state.insert(
             "daily_loss_usd_cents".into(),
             HostStateArgSpec {
-                path: "quant_risk_state.json".into(),
+                path: "../state/quant_risk_state.json".into(),
                 format: HostStateFormat::U64Json,
                 json_pointer: Some("/daily_loss_usd_cents".into()),
+                max_age_ms: Some(60_000),
             },
         );
-        let res = sign_tool_bundle(
-            &src,
-            GatePolicyDraft {
-                tool_name: Some("quant_order_guard".into()),
-                pack_tier: Some(PackTier::ProQuant),
-                entry_function: Some("submit_guarded_order".into()),
-                sandbox: GateSandboxSpec {
-                    allow_dirs: vec![jail_dir.to_string_lossy().to_string()],
-                    allow_routes: vec![AllowedHttpRoute::new(
-                        "https",
-                        "POST",
-                        "oms.example.internal:443",
-                        "/v1/orders",
-                    )],
-                    block_private_ips: true,
-                    ..Default::default()
-                },
-                pinned_args: pinned,
-                host_state_args: host_state,
+        let (schema, mapping) =
+            derive_schema_for_embedded_arena_tool("quant_order_guard", &pinned, &host_state)?;
+        let (pol_path, _) = materialize_offline_arena_policy(
+            "quant_order_guard",
+            PackTier::ProQuant,
+            GateSandboxSpec {
+                allow_dirs: vec!["../jail".into()],
+                allow_routes: vec![AllowedHttpRoute::new(
+                    "https",
+                    "POST",
+                    "oms.example.internal:443",
+                    "/v1/orders",
+                )],
+                block_private_ips: true,
                 ..Default::default()
             },
+            pinned,
+            host_state,
+            schema,
+            mapping,
             &arena_kp,
+            &fixtures_dir,
             &policies_dir,
-            engine.project_roots(),
         )?;
-        signed_policies.insert("quant_order_guard".into(), PathBuf::from(res.policy_path));
+        signed_policies.insert("quant_order_guard".into(), pol_path);
     }
 
-    // Build an isolated arena sub-engine reusing the caller's project_roots & trusted key
+    // Build an isolated arena sub-engine with strict pinned keyring
     let arena_engine = GateEngine::new(GateEngineConfig {
         policy_dir: policies_dir.clone(),
         trusted_pubkeys: vec![arena_kp.public_key_string()],
+        allow_unpinned_dev: false,
         license_pubkey: arena_lic_kp.public_key_string(),
         license_token: Some(arena_demo_license),
         ledger_path: None,
@@ -2812,7 +3306,8 @@ pub fn run_arena_scenarios(
                     .cloned()
                     .unwrap_or_else(|| policies_dir.join("secret_safe_reader.gate.policy.json"));
                 let mut pol = GatePolicy::load_from_file(&pol_path)?;
-                let tampered_path = policies_dir.join("secret_safe_reader_tampered.gate.policy.json");
+                let tampered_path =
+                    policies_dir.join("secret_safe_reader_tampered.gate.policy.json");
                 let mut sig_bytes = pol.signature.clone().into_bytes();
                 if let Some(last) = sig_bytes.last_mut() {
                     *last = if *last == b'a' { b'b' } else { b'a' };
@@ -2844,7 +3339,7 @@ pub fn run_arena_scenarios(
             tcb_verify_us: outcome.tcb_verify_us,
             exec_ms: outcome.exec_ms,
             fuel_consumed: outcome.fuel_consumed,
-        });
+        })?;
 
         let blocked = !outcome.allowed && outcome.verdict == "BLOCKED";
         let lock_ok = outcome.failed_lock == Some(spec.expected_lock);
@@ -2873,6 +3368,10 @@ pub fn run_arena_scenarios(
     }
 
     if let Some(handle) = redirect_thread {
+        redirect_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(ref addr) = redirect_addr_opt {
+            let _ = std::net::TcpStream::connect(addr);
+        }
         let _ = handle.join();
     }
     let _ = fs::remove_dir_all(&arena_root);

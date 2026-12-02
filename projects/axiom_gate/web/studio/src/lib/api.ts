@@ -6,6 +6,7 @@ import type {
   AuditReceipt,
   AuditVerifyResponse,
   HealthResponse,
+  HostStateArgSpec,
   LicenseStatusResponse,
   McpClientId,
   McpConfigResponse,
@@ -25,8 +26,146 @@ export type ApiResult<T> =
 
 export type FetchLike = typeof fetch;
 
+export const STUDIO_TOKEN_HEADER = "X-Axiom-Studio-Token";
+export const STUDIO_TOKEN_META_NAME = "axiom-studio-token";
+
 const OFFLINE_HINT =
-  "Start the local daemon with: axiom gate studio --policy-dir ./projects/axiom_gate";
+  "Start the local daemon with: axiom-gate studio --policy-dir ./projects/axiom_gate/policies --pubkey ./projects/axiom_gate/policies/demo_org.pub";
+
+// Stored strictly in module memory (never localStorage or sessionStorage).
+let studioAuthToken: string | null = null;
+
+function readAndScrubUrlToken(): string | null {
+  if (typeof window === "undefined" || !window.location) return null;
+  const search = window.location.search ?? "";
+  if (!search) return null;
+
+  const params = new URLSearchParams(search);
+  if (!params.has("token")) return null;
+
+  const rawToken = params.get("token")?.trim() ?? "";
+  params.delete("token");
+
+  const remaining = params.toString();
+  const pathname = window.location.pathname || "/";
+  const hash = window.location.hash || "";
+  const scrubbedUrl = `${pathname}${remaining ? `?${remaining}` : ""}${hash}`;
+
+  try {
+    window.history?.replaceState?.(window.history.state ?? null, "", scrubbedUrl);
+  } catch {
+    // Ignore history API restrictions in non-standard environments.
+  }
+
+  return rawToken.length > 0 ? rawToken : null;
+}
+
+function readMetaStudioToken(): string | null {
+  if (typeof document === "undefined" || typeof document.querySelector !== "function") {
+    return null;
+  }
+  const meta = document.querySelector(`meta[name="${STUDIO_TOKEN_META_NAME}"]`);
+  const content = meta?.getAttribute?.("content")?.trim() ?? "";
+  return content.length > 0 ? content : null;
+}
+
+/**
+ * Resolves the per-session Studio CSPRNG auth token into module memory.
+ * Always scrubs `?token=...` from the URL bar via `window.history.replaceState`
+ * so credentials never linger in browser history or referrers.
+ */
+export function initStudioAuthToken(): string | null {
+  const urlToken = readAndScrubUrlToken();
+  if (urlToken) {
+    studioAuthToken = urlToken;
+    return studioAuthToken;
+  }
+  if (studioAuthToken && studioAuthToken.length > 0) {
+    return studioAuthToken;
+  }
+  const metaToken = readMetaStudioToken();
+  if (metaToken) {
+    studioAuthToken = metaToken;
+    return studioAuthToken;
+  }
+  return null;
+}
+
+export function getStudioAuthToken(): string | null {
+  if (studioAuthToken && studioAuthToken.length > 0) {
+    return studioAuthToken;
+  }
+  return initStudioAuthToken();
+}
+
+export function setStudioAuthToken(token: string | null): void {
+  const cleaned = token?.trim() ?? "";
+  studioAuthToken = cleaned.length > 0 ? cleaned : null;
+}
+
+if (typeof window !== "undefined" || typeof document !== "undefined") {
+  initStudioAuthToken();
+}
+
+function cloneJsonValue<T>(value: T): T {
+  if (typeof structuredClone === "function") {
+    return structuredClone(value);
+  }
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function normalizeHeaderEntries(headersInit?: HeadersInit): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!headersInit) return out;
+  if (typeof Headers !== "undefined" && headersInit instanceof Headers) {
+    headersInit.forEach((value, key) => {
+      out[key] = value;
+    });
+    return out;
+  }
+  if (Array.isArray(headersInit)) {
+    for (const [key, value] of headersInit) {
+      out[key] = value;
+    }
+    return out;
+  }
+  for (const [key, value] of Object.entries(headersInit)) {
+    if (typeof value === "string") {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+export async function apiFetch(
+  url: string,
+  init?: RequestInit,
+  fetchFn: FetchLike = fetch,
+): Promise<Response> {
+  const method = (init?.method ?? "GET").toUpperCase();
+  const headers = normalizeHeaderEntries(init?.headers);
+
+  const hasContentType = Object.keys(headers).some(
+    (k) => k.toLowerCase() === "content-type",
+  );
+  if ((method === "POST" || init?.body !== undefined) && !hasContentType) {
+    headers["Content-Type"] = "application/json";
+  }
+
+  const token = getStudioAuthToken();
+  const hasStudioToken = Object.keys(headers).some(
+    (k) => k.toLowerCase() === STUDIO_TOKEN_HEADER.toLowerCase(),
+  );
+  if (token && !hasStudioToken) {
+    headers[STUDIO_TOKEN_HEADER] = token;
+  }
+
+  return fetchFn(url, {
+    ...init,
+    method,
+    headers,
+  });
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -51,13 +190,21 @@ function asStringArray(value: unknown): string[] {
 
 function normalizeRoute(raw: unknown): AllowedHttpRoute | null {
   if (isRecord(raw)) {
+    const contentType =
+      typeof raw.content_type === "string" && raw.content_type.trim().length > 0
+        ? raw.content_type.trim()
+        : undefined;
     return {
       scheme: asString(raw.scheme, "https"),
       method: asString(raw.method, "POST").toUpperCase(),
       host_port: asString(raw.host_port, ""),
       path_prefix: asString(raw.path_prefix, "/"),
-      max_request_bytes:
-        typeof raw.max_request_bytes === "number" ? raw.max_request_bytes : undefined,
+      ...(typeof raw.max_request_bytes === "number" &&
+      Number.isFinite(raw.max_request_bytes) &&
+      raw.max_request_bytes > 0
+        ? { max_request_bytes: Math.floor(raw.max_request_bytes) }
+        : {}),
+      ...(contentType ? { content_type: contentType } : {}),
     };
   }
   if (typeof raw === "string") {
@@ -141,7 +288,59 @@ function normalizeSandbox(raw: unknown): SandboxPolicyView {
   };
 }
 
-function normalizeToolSummary(raw: unknown): ToolSummary | null {
+function normalizePinnedArgs(raw: unknown): Record<string, unknown> | undefined {
+  if (!isRecord(raw)) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    const cleanKey = key.trim();
+    if (!cleanKey || value === undefined) continue;
+    out[cleanKey] = cloneJsonValue(value);
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function normalizeHostStateArgSpec(raw: unknown): HostStateArgSpec | null {
+  if (!isRecord(raw)) return null;
+  const path = asString(raw.path).trim();
+  const format = asString(raw.format).trim();
+  if (!path || !format) return null;
+
+  const jsonPointer =
+    typeof raw.json_pointer === "string" && raw.json_pointer.trim().length > 0
+      ? raw.json_pointer.trim()
+      : undefined;
+  const maxAgeMs =
+    typeof raw.max_age_ms === "number" &&
+    Number.isFinite(raw.max_age_ms) &&
+    raw.max_age_ms > 0
+      ? Math.floor(raw.max_age_ms)
+      : undefined;
+
+  return {
+    path,
+    format,
+    ...(jsonPointer ? { json_pointer: jsonPointer } : {}),
+    ...(maxAgeMs !== undefined ? { max_age_ms: maxAgeMs } : {}),
+  };
+}
+
+function normalizeHostStateArgs(
+  raw: unknown,
+): Record<string, HostStateArgSpec> | undefined {
+  if (!isRecord(raw)) return undefined;
+  const out: Record<string, HostStateArgSpec> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    const cleanKey = key.trim();
+    if (!cleanKey) continue;
+    const spec = normalizeHostStateArgSpec(value);
+    if (spec) {
+      out[cleanKey] = spec;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function normalizeToolSummary(raw: unknown): ToolSummary | null {
   if (!isRecord(raw)) return null;
   const toolName = asString(raw.tool_name);
   if (!toolName) return null;
@@ -168,6 +367,9 @@ function normalizeToolSummary(raw: unknown): ToolSummary | null {
       ? raw.tcb_verified
       : inferredVerified;
 
+  const pinnedArgs = normalizePinnedArgs(raw.pinned_args);
+  const hostStateArgs = normalizeHostStateArgs(raw.host_state_args);
+
   return {
     tool_name: toolName,
     pack_tier: asString(raw.pack_tier, "core"),
@@ -185,8 +387,10 @@ function normalizeToolSummary(raw: unknown): ToolSummary | null {
     allowed_capabilities: asStringArray(raw.allowed_capabilities),
     formal_invariants: asStringArray(raw.formal_invariants),
     sandbox: normalizeSandbox(sandboxSource),
-    input_schema: isRecord(raw.input_schema) ? raw.input_schema : {},
+    input_schema: isRecord(raw.input_schema) ? cloneJsonValue(raw.input_schema) : {},
     arg_mapping: asStringArray(raw.arg_mapping),
+    ...(pinnedArgs ? { pinned_args: pinnedArgs } : {}),
+    ...(hostStateArgs ? { host_state_args: hostStateArgs } : {}),
     signer_public_key: signerPublicKey,
     policy_verified: policyVerified,
     tcb_verified: tcbVerified,
@@ -231,14 +435,18 @@ async function fetchJsonRaw(
 > {
   let response: Response;
   try {
-    response = await fetchFn(url, {
-      ...init,
-      headers: {
-        Accept: "application/json",
-        ...(init?.body ? { "Content-Type": "application/json" } : {}),
-        ...(init?.headers ?? {}),
+    const mergedHeaders: Record<string, string> = {
+      Accept: "application/json",
+      ...normalizeHeaderEntries(init?.headers),
+    };
+    response = await apiFetch(
+      url,
+      {
+        ...init,
+        headers: mergedHeaders,
       },
-    });
+      fetchFn,
+    );
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     return {
@@ -296,6 +504,9 @@ async function fetchJsonRaw(
 }
 
 export function buildSignToolPayload(req: SignToolRequest): SignToolRequest {
+  const pinnedArgs = normalizePinnedArgs(req.policy_draft.pinned_args);
+  const hostStateArgs = normalizeHostStateArgs(req.policy_draft.host_state_args);
+
   const cleanDraft: PolicyDraft = {
     schema_version: req.policy_draft.schema_version || "axiom-gate/v1",
     tool_name: req.policy_draft.tool_name.trim(),
@@ -312,15 +523,19 @@ export function buildSignToolPayload(req: SignToolRequest): SignToolRequest {
         .filter((d) => d.length > 0),
       allow_routes: req.policy_draft.sandbox.allow_routes
         .filter((r) => r.host_port.trim().length > 0)
-        .map((r) => ({
-          scheme: (r.scheme || "https").trim().toLowerCase(),
-          method: (r.method || "POST").trim().toUpperCase(),
-          host_port: r.host_port.trim(),
-          path_prefix: (r.path_prefix || "/").trim(),
-          ...(r.max_request_bytes && r.max_request_bytes > 0
-            ? { max_request_bytes: Math.floor(r.max_request_bytes) }
-            : {}),
-        })),
+        .map((r) => {
+          const contentType = r.content_type?.trim();
+          return {
+            scheme: (r.scheme || "https").trim().toLowerCase(),
+            method: (r.method || "POST").trim().toUpperCase(),
+            host_port: r.host_port.trim(),
+            path_prefix: (r.path_prefix || "/").trim(),
+            ...(r.max_request_bytes && r.max_request_bytes > 0
+              ? { max_request_bytes: Math.floor(r.max_request_bytes) }
+              : {}),
+            ...(contentType ? { content_type: contentType } : {}),
+          };
+        }),
       block_private_ips: Boolean(req.policy_draft.sandbox.block_private_ips),
       secret_bindings: req.policy_draft.sandbox.secret_bindings
         .filter((b) => b.env_var.trim().length > 0 && b.host_port.trim().length > 0)
@@ -333,15 +548,15 @@ export function buildSignToolPayload(req: SignToolRequest): SignToolRequest {
           value_prefix: b.value_prefix,
         })),
     },
-    input_schema: req.policy_draft.input_schema,
-    arg_mapping: req.policy_draft.arg_mapping,
+    input_schema: cloneJsonValue(req.policy_draft.input_schema),
+    arg_mapping: [...req.policy_draft.arg_mapping],
+    ...(pinnedArgs ? { pinned_args: pinnedArgs } : {}),
+    ...(hostStateArgs ? { host_state_args: hostStateArgs } : {}),
   };
 
-  const trimmedKey = req.key_path?.trim();
   return {
     tool_path: req.tool_path.trim(),
     policy_draft: cleanDraft,
-    ...(trimmedKey ? { key_path: trimmedKey } : {}),
   };
 }
 
@@ -717,17 +932,14 @@ export async function fetchLicenseStatus(
 
 export async function activateLicense(
   token: string,
-  pubkey?: string,
   fetchFn: FetchLike = fetch,
 ): Promise<ApiResult<LicenseStatusResponse>> {
-  const trimmedPubkey = pubkey?.trim();
   const res = await fetchJsonRaw(
     "/api/license/activate",
     {
       method: "POST",
       body: JSON.stringify({
         token: token.trim(),
-        ...(trimmedPubkey ? { pubkey: trimmedPubkey } : {}),
       }),
     },
     fetchFn,
@@ -792,7 +1004,7 @@ export async function downloadAuditExport(
   const url = `/api/audit/export?format=${format}`;
   let response: Response;
   try {
-    response = await fetchFn(url, { method: "GET" });
+    response = await apiFetch(url, { method: "GET" }, fetchFn);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     return {

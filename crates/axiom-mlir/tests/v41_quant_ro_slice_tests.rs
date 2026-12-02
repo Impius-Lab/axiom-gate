@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! AXIOM v4.1 QuantPulse — Unlimited Safe-Rust `.dll` Read-Only Market Tape Slice Integration Suite.
+//! AXIOM v4.1 — Unlimited Safe-Rust `.dll` Read-Only Market Tape Slice Integration Suite.
 //!
 //! Verifies:
 //! 1. Dynamic `AXIOM_RO_SLICE_MEM` (`OnceLock<Mutex<Vec<u64>>>`) supporting `100,000+` `f64` and `f32`

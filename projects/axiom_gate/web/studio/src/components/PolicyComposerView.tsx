@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  FORBIDDEN_LLM_INPUT_ARGS,
   WORKSPACE_TOOL_TEMPLATES,
   toolSummaryToDraft,
 } from "../data/workspaceTools";
@@ -7,6 +8,7 @@ import { buildSignToolPayload, signToolPolicy } from "../lib/api";
 import { copyToClipboard } from "../lib/format";
 import type {
   AllowedHttpRoute,
+  HostStateArgSpec,
   PolicyDraft,
   SecretBindingDraft,
   SignToolResponse,
@@ -21,6 +23,62 @@ interface PolicyComposerViewProps {
 }
 
 const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+const HOST_STATE_FORMATS = ["u64_json", "u64_text", "str_text"] as const;
+
+type PinnedValueKind = "string" | "number" | "boolean" | "json";
+
+function detectPinnedKind(value: unknown): PinnedValueKind {
+  if (typeof value === "number") return "number";
+  if (typeof value === "boolean") return "boolean";
+  if (typeof value === "string") return "string";
+  return "json";
+}
+
+function formatPinnedInputValue(value: unknown, kind: PinnedValueKind): string {
+  if (kind === "json") return JSON.stringify(value);
+  if (kind === "boolean") return value ? "true" : "false";
+  return String(value ?? "");
+}
+
+function parsePinnedInputValue(
+  raw: string,
+  kind: PinnedValueKind,
+): { ok: true; value: unknown } | { ok: false; error: string } {
+  if (kind === "string") return { ok: true, value: raw };
+  if (kind === "boolean") {
+    return { ok: true, value: raw.trim().toLowerCase() === "true" };
+  }
+  if (kind === "number") {
+    const num = Number(raw.trim());
+    if (!Number.isFinite(num)) {
+      return { ok: false, error: "Numeric pinned values must be finite numbers." };
+    }
+    return { ok: true, value: num };
+  }
+  try {
+    return { ok: true, value: JSON.parse(raw) };
+  } catch {
+    return { ok: false, error: "JSON pinned value is not valid JSON." };
+  }
+}
+
+function stripArgFromInputSchema(
+  schema: Record<string, unknown>,
+  argName: string,
+): Record<string, unknown> {
+  const next = structuredClone(schema);
+  if (
+    typeof next.properties === "object" &&
+    next.properties !== null &&
+    !Array.isArray(next.properties)
+  ) {
+    delete (next.properties as Record<string, unknown>)[argName];
+  }
+  if (Array.isArray(next.required)) {
+    next.required = next.required.filter((item) => item !== argName);
+  }
+  return next;
+}
 
 export function PolicyComposerView({
   tools,
@@ -37,13 +95,29 @@ export function PolicyComposerView({
       ? toolSummaryToDraft(initialTool).toolPath
       : defaultTemplate.tool_path,
   );
-  const [keyPath, setKeyPath] = useState<string>("");
   const [draft, setDraft] = useState<PolicyDraft>(() =>
     initialTool
       ? toolSummaryToDraft(initialTool).draft
       : structuredClone(defaultTemplate.draft),
   );
   const [newDirInput, setNewDirInput] = useState<string>("");
+
+  const [newPinnedKey, setNewPinnedKey] = useState<string>("");
+  const [newPinnedKind, setNewPinnedKind] = useState<PinnedValueKind>("number");
+  const [newPinnedValue, setNewPinnedValue] = useState<string>("");
+  const [pinnedError, setPinnedError] = useState<string | null>(null);
+
+  const [newStateKey, setNewStateKey] = useState<string>("");
+  const [newStatePath, setNewStatePath] = useState<string>(
+    "../data/state/quant_risk_state.json",
+  );
+  const [newStateFormat, setNewStateFormat] = useState<string>("u64_json");
+  const [newStatePointer, setNewStatePointer] = useState<string>(
+    "/daily_loss_usd_cents",
+  );
+  const [newStateMaxAgeMs, setNewStateMaxAgeMs] = useState<string>("");
+  const [stateArgError, setStateArgError] = useState<string | null>(null);
+
   const [signing, setSigning] = useState<boolean>(false);
   const [signResult, setSignResult] = useState<SignToolResponse | null>(null);
   const [signError, setSignError] = useState<string | null>(null);
@@ -54,12 +128,16 @@ export function PolicyComposerView({
     setSelectedSource(`live:${initialTool.tool_name}`);
     setToolPath(mapped.toolPath);
     setDraft(mapped.draft);
+    setPinnedError(null);
+    setStateArgError(null);
     setSignResult(null);
     setSignError(null);
   }, [initialTool]);
 
   function handleSelectSource(value: string) {
     setSelectedSource(value);
+    setPinnedError(null);
+    setStateArgError(null);
     setSignResult(null);
     setSignError(null);
 
@@ -197,6 +275,190 @@ export function PolicyComposerView({
     }));
   }
 
+  function handleAddPinnedArg() {
+    const key = newPinnedKey.trim();
+    if (!key) {
+      setPinnedError("Specify an argument name (e.g. max_refund_cents or billing_url).");
+      return;
+    }
+    const parsed = parsePinnedInputValue(newPinnedValue, newPinnedKind);
+    if (!parsed.ok) {
+      setPinnedError(parsed.error);
+      return;
+    }
+    setPinnedError(null);
+    setDraft((prev) => ({
+      ...prev,
+      input_schema: stripArgFromInputSchema(prev.input_schema, key),
+      pinned_args: {
+        ...(prev.pinned_args ?? {}),
+        [key]: parsed.value,
+      },
+    }));
+    setNewPinnedKey("");
+    setNewPinnedValue("");
+  }
+
+  function handleUpdatePinnedArg(key: string, raw: string, kind: PinnedValueKind) {
+    const parsed = parsePinnedInputValue(raw, kind);
+    if (!parsed.ok) {
+      setPinnedError(`${key}: ${parsed.error}`);
+      return;
+    }
+    setPinnedError(null);
+    setDraft((prev) => ({
+      ...prev,
+      pinned_args: {
+        ...(prev.pinned_args ?? {}),
+        [key]: parsed.value,
+      },
+    }));
+  }
+
+  function handleChangePinnedArgKind(key: string, nextKind: PinnedValueKind) {
+    const current = draft.pinned_args?.[key];
+    let converted: unknown = "";
+    if (nextKind === "number") {
+      const n = Number(current);
+      converted = Number.isFinite(n) ? n : 0;
+    } else if (nextKind === "boolean") {
+      converted = Boolean(current);
+    } else if (nextKind === "string") {
+      converted = typeof current === "string" ? current : String(current ?? "");
+    } else {
+      converted = current ?? {};
+    }
+    setPinnedError(null);
+    setDraft((prev) => ({
+      ...prev,
+      pinned_args: {
+        ...(prev.pinned_args ?? {}),
+        [key]: converted,
+      },
+    }));
+  }
+
+  function handleRemovePinnedArg(key: string) {
+    setPinnedError(null);
+    setDraft((prev) => {
+      const next = { ...(prev.pinned_args ?? {}) };
+      delete next[key];
+      const hasEntries = Object.keys(next).length > 0;
+      return {
+        ...prev,
+        pinned_args: hasEntries ? next : undefined,
+      };
+    });
+  }
+
+  function handleAddHostStateArg() {
+    const key = newStateKey.trim();
+    const path = newStatePath.trim();
+    const format = newStateFormat.trim();
+    if (!key || !path || !format) {
+      setStateArgError("Argument name, state file path, and format are required.");
+      return;
+    }
+    const pointer = newStatePointer.trim();
+    if (format === "u64_json" && !pointer) {
+      setStateArgError("u64_json requires an RFC 6901 JSON Pointer (e.g. /daily_loss_usd_cents).");
+      return;
+    }
+    const maxAgeParsed = newStateMaxAgeMs.trim()
+      ? Number.parseInt(newStateMaxAgeMs.trim(), 10)
+      : undefined;
+    if (
+      maxAgeParsed !== undefined &&
+      (!Number.isFinite(maxAgeParsed) || maxAgeParsed <= 0)
+    ) {
+      setStateArgError("max_age_ms must be a positive integer when set.");
+      return;
+    }
+
+    const spec: HostStateArgSpec = {
+      path,
+      format,
+      ...(pointer ? { json_pointer: pointer } : {}),
+      ...(maxAgeParsed ? { max_age_ms: maxAgeParsed } : {}),
+    };
+
+    setStateArgError(null);
+    setDraft((prev) => ({
+      ...prev,
+      input_schema: stripArgFromInputSchema(prev.input_schema, key),
+      host_state_args: {
+        ...(prev.host_state_args ?? {}),
+        [key]: spec,
+      },
+    }));
+    setNewStateKey("");
+  }
+
+  function handleUpdateHostStateArg(
+    key: string,
+    patch: Partial<HostStateArgSpec>,
+  ) {
+    setStateArgError(null);
+    setDraft((prev) => {
+      const existing = prev.host_state_args?.[key];
+      if (!existing) return prev;
+      const merged: HostStateArgSpec = {
+        ...existing,
+        ...patch,
+      };
+      if (!merged.json_pointer?.trim()) {
+        delete merged.json_pointer;
+      }
+      if (!merged.max_age_ms || merged.max_age_ms <= 0) {
+        delete merged.max_age_ms;
+      }
+      return {
+        ...prev,
+        host_state_args: {
+          ...(prev.host_state_args ?? {}),
+          [key]: merged,
+        },
+      };
+    });
+  }
+
+  function handleRemoveHostStateArg(key: string) {
+    setStateArgError(null);
+    setDraft((prev) => {
+      const next = { ...(prev.host_state_args ?? {}) };
+      delete next[key];
+      const hasEntries = Object.keys(next).length > 0;
+      return {
+        ...prev,
+        host_state_args: hasEntries ? next : undefined,
+      };
+    });
+  }
+
+  const exposedSensitiveArgs = useMemo(() => {
+    const props = draft.input_schema?.properties;
+    if (!props || typeof props !== "object" || Array.isArray(props)) {
+      return [];
+    }
+    const propKeys = Object.keys(props as Record<string, unknown>);
+    const pinnedSet = new Set(Object.keys(draft.pinned_args ?? {}));
+    const hostStateSet = new Set(Object.keys(draft.host_state_args ?? {}));
+    const forbiddenSet = new Set<string>(FORBIDDEN_LLM_INPUT_ARGS);
+    return propKeys.filter(
+      (k) => forbiddenSet.has(k) || pinnedSet.has(k) || hostStateSet.has(k),
+    );
+  }, [draft.input_schema, draft.pinned_args, draft.host_state_args]);
+
+  const pinnedEntries = useMemo(
+    () => Object.entries(draft.pinned_args ?? {}),
+    [draft.pinned_args],
+  );
+
+  const hostStateEntries = useMemo(
+    () => Object.entries(draft.host_state_args ?? {}),
+    [draft.host_state_args],
+  );
+
   const canonicalPreviewPayload = useMemo(() => {
     return buildSignToolPayload({
       tool_path: toolPath,
@@ -204,9 +466,8 @@ export function PolicyComposerView({
         ...draft,
         module_path: toolPath,
       },
-      key_path: keyPath || undefined,
     });
-  }, [toolPath, draft, keyPath]);
+  }, [toolPath, draft]);
 
   const previewJson = useMemo(
     () => JSON.stringify(canonicalPreviewPayload.policy_draft, null, 2),
@@ -255,9 +516,10 @@ export function PolicyComposerView({
             Policy Composer &amp; One-Click Z3 Signer
           </h2>
           <p className="view-subtitle">
-            Configure folder jails, exact HTTPS route allowlists, SSRF private-IP
-            blocking, rate limits, and zero-secret header bindings, then compile,
-            verify in Z3 + frozen TCB, and sign with Ed25519 live.
+            Configure folder jails, exact HTTPS route allowlists, host-pinned
+            ceilings &amp; URLs, host-managed risk state, and zero-secret header
+            bindings, then verify in Z3 + frozen TCB and sign with the
+            server-configured Ed25519 org key.
           </p>
         </div>
 
@@ -427,18 +689,11 @@ export function PolicyComposerView({
               />
             </div>
 
-            <div className="field-group" style={{ marginTop: "0.75rem" }}>
-              <label className="field-label" htmlFor="composer-key-path">
-                Signing Key Path (optional, leave blank for Studio default org key)
-              </label>
-              <input
-                id="composer-key-path"
-                className="input"
-                placeholder="e.g. ./keys/org_ed25519.key"
-                value={keyPath}
-                onChange={(e) => setKeyPath(e.target.value)}
-              />
-            </div>
+            <p className="muted-note" style={{ marginTop: "0.65rem" }}>
+              Signing uses the Studio daemon&apos;s server-configured org keypair
+              and writes strictly into its configured <code>--policy-dir</code>{" "}
+              (start Studio with <code>--enable-signing</code> to allow signing).
+            </p>
           </div>
 
           {/* 2. Filesystem Jail */}
@@ -446,14 +701,17 @@ export function PolicyComposerView({
             <h3 className="panel-heading">2. Filesystem Jail (allow_dirs)</h3>
             <p className="muted-note" style={{ marginBottom: "0.65rem" }}>
               Canonical path containment blocks parent traversal (<code>../</code>),
-              symlinks, and Windows NTFS reparse junctions outside these directories.
+              symlinks, and Windows NTFS reparse junctions outside these
+              directories. Keep writable dirs (<code>../data/reports</code>,{" "}
+              <code>../data/journals</code>) strictly segregated from read-only
+              host state (<code>../data/state</code>).
             </p>
 
             <div className="inline-add-row">
               <input
                 type="text"
                 className="input"
-                placeholder="./data/docs"
+                placeholder="../data/input"
                 aria-label="Add allowed folder path"
                 value={newDirInput}
                 onChange={(e) => setNewDirInput(e.target.value)}
@@ -617,6 +875,20 @@ export function PolicyComposerView({
                           }
                         />
                       </div>
+
+                      <div className="field-group">
+                        <label className="field-label">Content-Type</label>
+                        <input
+                          className="input"
+                          placeholder="application/json"
+                          value={route.content_type ?? ""}
+                          onChange={(e) =>
+                            handleUpdateRoute(idx, {
+                              content_type: e.target.value.trim() || undefined,
+                            })
+                          }
+                        />
+                      </div>
                     </div>
 
                     <div style={{ display: "flex", justifyContent: "flex-end" }}>
@@ -759,6 +1031,406 @@ export function PolicyComposerView({
                         onClick={() => handleRemoveSecretBinding(idx)}
                       >
                         Remove Binding
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          {/* 5. Signed Host-Pinned Arguments (pinned_args) */}
+          <div className="ledger-panel">
+            <h3 className="panel-heading">
+              5. Host-Pinned Policy Arguments (pinned_args)
+            </h3>
+
+            <div className="composer-warning-banner" role="note">
+              <strong>Security Invariant:</strong> Security ceilings (
+              <code>max_refund_cents</code>, <code>max_leverage_bps</code>,{" "}
+              <code>max_position_usd_cents</code>,{" "}
+              <code>max_daily_drawdown_cents</code>, <code>max_bytes</code>,{" "}
+              <code>max_body_bytes</code>), destination URLs (
+              <code>billing_url</code>, <code>exchange_url</code>,{" "}
+              <code>repo_api_base</code>, <code>webhook_url</code>), and journal
+              paths belong strictly in signed <code>pinned_args</code> — NEVER in
+              LLM-controlled <code>input_schema</code>.
+            </div>
+
+            {exposedSensitiveArgs.length > 0 && (
+              <div
+                className="slip-error-callout"
+                role="alert"
+                style={{ marginBottom: "0.75rem" }}
+              >
+                Warning: LLM <code>input_schema</code> exposes sensitive or pinned
+                argument(s): <code>{exposedSensitiveArgs.join(", ")}</code>. Move
+                them into <code>pinned_args</code> or <code>host_state_args</code>{" "}
+                before signing.
+              </div>
+            )}
+
+            <div className="route-editor-card" style={{ marginBottom: "0.65rem" }}>
+              <div className="route-editor-grid">
+                <div className="field-group">
+                  <label className="field-label" htmlFor="new-pinned-key">
+                    Argument Name
+                  </label>
+                  <input
+                    id="new-pinned-key"
+                    className="input"
+                    placeholder="max_refund_cents"
+                    value={newPinnedKey}
+                    onChange={(e) => setNewPinnedKey(e.target.value)}
+                  />
+                </div>
+
+                <div className="field-group">
+                  <label className="field-label" htmlFor="new-pinned-kind">
+                    Value Type
+                  </label>
+                  <select
+                    id="new-pinned-kind"
+                    className="select"
+                    value={newPinnedKind}
+                    onChange={(e) =>
+                      setNewPinnedKind(e.target.value as PinnedValueKind)
+                    }
+                  >
+                    <option value="number">number</option>
+                    <option value="string">string</option>
+                    <option value="boolean">boolean</option>
+                    <option value="json">json</option>
+                  </select>
+                </div>
+
+                <div className="field-group">
+                  <label className="field-label" htmlFor="new-pinned-val">
+                    Pinned Value
+                  </label>
+                  {newPinnedKind === "boolean" ? (
+                    <select
+                      id="new-pinned-val"
+                      className="select"
+                      value={newPinnedValue === "true" ? "true" : "false"}
+                      onChange={(e) => setNewPinnedValue(e.target.value)}
+                    >
+                      <option value="true">true</option>
+                      <option value="false">false</option>
+                    </select>
+                  ) : (
+                    <input
+                      id="new-pinned-val"
+                      type={newPinnedKind === "number" ? "number" : "text"}
+                      className="input tabular"
+                      placeholder={
+                        newPinnedKind === "number"
+                          ? "50000"
+                          : "https://api.stripe.com/v1/refunds"
+                      }
+                      value={newPinnedValue}
+                      onChange={(e) => setNewPinnedValue(e.target.value)}
+                    />
+                  )}
+                </div>
+              </div>
+
+              <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                <button
+                  type="button"
+                  className="btn btn--secondary btn--sm"
+                  onClick={handleAddPinnedArg}
+                >
+                  + Pin Argument
+                </button>
+              </div>
+            </div>
+
+            {pinnedError && (
+              <div
+                className="slip-error-callout"
+                role="alert"
+                style={{ marginBottom: "0.65rem" }}
+              >
+                {pinnedError}
+              </div>
+            )}
+
+            <div className="editable-list">
+              {pinnedEntries.length === 0 ? (
+                <p className="muted-note">
+                  No host-pinned static arguments configured for this tool.
+                </p>
+              ) : (
+                pinnedEntries.map(([key, value]) => {
+                  const kind = detectPinnedKind(value);
+                  return (
+                    <div key={key} className="route-editor-card">
+                      <div className="route-editor-grid">
+                        <div className="field-group">
+                          <label className="field-label">Pinned Arg</label>
+                          <div className="editable-row" style={{ padding: "0.42rem 0.6rem" }}>
+                            <code className="mono">{key}</code>
+                          </div>
+                        </div>
+
+                        <div className="field-group">
+                          <label className="field-label">Type</label>
+                          <select
+                            className="select"
+                            value={kind}
+                            onChange={(e) =>
+                              handleChangePinnedArgKind(
+                                key,
+                                e.target.value as PinnedValueKind,
+                              )
+                            }
+                          >
+                            <option value="number">number</option>
+                            <option value="string">string</option>
+                            <option value="boolean">boolean</option>
+                            <option value="json">json</option>
+                          </select>
+                        </div>
+
+                        <div className="field-group">
+                          <label className="field-label">Signed Value</label>
+                          {kind === "boolean" ? (
+                            <select
+                              className="select"
+                              value={formatPinnedInputValue(value, kind)}
+                              onChange={(e) =>
+                                handleUpdatePinnedArg(key, e.target.value, kind)
+                              }
+                            >
+                              <option value="true">true</option>
+                              <option value="false">false</option>
+                            </select>
+                          ) : (
+                            <input
+                              type={kind === "number" ? "number" : "text"}
+                              className="input tabular"
+                              value={formatPinnedInputValue(value, kind)}
+                              onChange={(e) =>
+                                handleUpdatePinnedArg(key, e.target.value, kind)
+                              }
+                            />
+                          )}
+                        </div>
+                      </div>
+
+                      <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                        <button
+                          type="button"
+                          className="btn btn--ghost btn--sm"
+                          onClick={() => handleRemovePinnedArg(key)}
+                        >
+                          Remove Pinned Arg
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+
+          {/* 6. Host-Managed Mutable State Arguments (host_state_args) */}
+          <div className="ledger-panel">
+            <h3 className="panel-heading">
+              6. Host-Managed State Arguments (host_state_args)
+            </h3>
+
+            <p className="muted-note" style={{ marginBottom: "0.65rem" }}>
+              Bind mutable risk counters (such as{" "}
+              <code>daily_loss_usd_cents</code>) to a read-only host state file
+              (e.g. <code>../data/state/quant_risk_state.json</code>) outside all
+              writable <code>allow_dirs</code>. Values are loaded fresh at Lock 4
+              and never controllable by the LLM.
+            </p>
+
+            <div className="route-editor-card" style={{ marginBottom: "0.65rem" }}>
+              <div className="route-editor-grid">
+                <div className="field-group">
+                  <label className="field-label" htmlFor="new-state-key">
+                    Argument Name
+                  </label>
+                  <input
+                    id="new-state-key"
+                    className="input"
+                    placeholder="daily_loss_usd_cents"
+                    value={newStateKey}
+                    onChange={(e) => setNewStateKey(e.target.value)}
+                  />
+                </div>
+
+                <div className="field-group">
+                  <label className="field-label" htmlFor="new-state-path">
+                    State File Path
+                  </label>
+                  <input
+                    id="new-state-path"
+                    className="input"
+                    placeholder="../data/state/quant_risk_state.json"
+                    value={newStatePath}
+                    onChange={(e) => setNewStatePath(e.target.value)}
+                  />
+                </div>
+
+                <div className="field-group">
+                  <label className="field-label" htmlFor="new-state-format">
+                    Format
+                  </label>
+                  <select
+                    id="new-state-format"
+                    className="select"
+                    value={newStateFormat}
+                    onChange={(e) => setNewStateFormat(e.target.value)}
+                  >
+                    {HOST_STATE_FORMATS.map((fmt) => (
+                      <option key={fmt} value={fmt}>
+                        {fmt}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="field-group">
+                  <label className="field-label" htmlFor="new-state-pointer">
+                    JSON Pointer
+                  </label>
+                  <input
+                    id="new-state-pointer"
+                    className="input"
+                    placeholder="/daily_loss_usd_cents"
+                    value={newStatePointer}
+                    onChange={(e) => setNewStatePointer(e.target.value)}
+                  />
+                </div>
+
+                <div className="field-group">
+                  <label className="field-label" htmlFor="new-state-max-age">
+                    Max Age (ms, opt)
+                  </label>
+                  <input
+                    id="new-state-max-age"
+                    type="number"
+                    min={1}
+                    className="input tabular"
+                    placeholder="300000"
+                    value={newStateMaxAgeMs}
+                    onChange={(e) => setNewStateMaxAgeMs(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                <button
+                  type="button"
+                  className="btn btn--secondary btn--sm"
+                  onClick={handleAddHostStateArg}
+                >
+                  + Bind Host State
+                </button>
+              </div>
+            </div>
+
+            {stateArgError && (
+              <div
+                className="slip-error-callout"
+                role="alert"
+                style={{ marginBottom: "0.65rem" }}
+              >
+                {stateArgError}
+              </div>
+            )}
+
+            <div className="editable-list">
+              {hostStateEntries.length === 0 ? (
+                <p className="muted-note">
+                  No host-managed state files bound to this tool.
+                </p>
+              ) : (
+                hostStateEntries.map(([key, spec]) => (
+                  <div key={key} className="route-editor-card">
+                    <div className="route-editor-grid">
+                      <div className="field-group">
+                        <label className="field-label">State Arg</label>
+                        <div className="editable-row" style={{ padding: "0.42rem 0.6rem" }}>
+                          <code className="mono">{key}</code>
+                        </div>
+                      </div>
+
+                      <div className="field-group">
+                        <label className="field-label">State File Path</label>
+                        <input
+                          className="input"
+                          value={spec.path}
+                          onChange={(e) =>
+                            handleUpdateHostStateArg(key, { path: e.target.value })
+                          }
+                        />
+                      </div>
+
+                      <div className="field-group">
+                        <label className="field-label">Format</label>
+                        <select
+                          className="select"
+                          value={spec.format}
+                          onChange={(e) =>
+                            handleUpdateHostStateArg(key, { format: e.target.value })
+                          }
+                        >
+                          {HOST_STATE_FORMATS.map((fmt) => (
+                            <option key={fmt} value={fmt}>
+                              {fmt}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="field-group">
+                        <label className="field-label">JSON Pointer</label>
+                        <input
+                          className="input"
+                          placeholder="/daily_loss_usd_cents"
+                          value={spec.json_pointer ?? ""}
+                          onChange={(e) =>
+                            handleUpdateHostStateArg(key, {
+                              json_pointer: e.target.value.trim() || undefined,
+                            })
+                          }
+                        />
+                      </div>
+
+                      <div className="field-group">
+                        <label className="field-label">Max Age (ms)</label>
+                        <input
+                          type="number"
+                          min={1}
+                          className="input tabular"
+                          placeholder="optional"
+                          value={spec.max_age_ms ?? ""}
+                          onChange={(e) => {
+                            const parsed = Number.parseInt(e.target.value, 10);
+                            handleUpdateHostStateArg(key, {
+                              max_age_ms:
+                                Number.isFinite(parsed) && parsed > 0
+                                  ? parsed
+                                  : undefined,
+                            });
+                          }}
+                        />
+                      </div>
+                    </div>
+
+                    <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--sm"
+                        onClick={() => handleRemoveHostStateArg(key)}
+                      >
+                        Remove Host State
                       </button>
                     </div>
                   </div>

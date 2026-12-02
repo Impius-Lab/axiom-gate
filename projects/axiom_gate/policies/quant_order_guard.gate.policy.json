@@ -2,19 +2,21 @@
   "schema_version": "axiom-gate/v1",
   "tool_name": "quant_order_guard",
   "pack_tier": "pro_quant",
-  "description": "OMS / exchange signer-proxy risk guard enforcing host-pinned notional cap, leverage ceiling, and host-ledger daily drawdown kill-switch over TLS 1.3",
+  "description": "OMS / exchange signer-proxy risk guard enforcing host-pinned notional cap, leverage ceiling, and host-ledger daily drawdown kill-switch over TLS 1.2/1.3 (rustls)",
   "entry_function": "submit_guarded_order",
   "module_path": "../tools/pro_quant/quant_order_guard.axiom",
   "trust_manifest_path": "quant_order_guard.trust.jsonld",
   "pcc_bundle_path": "quant_order_guard.pcc.json",
-  "module_blake3": "blake3:d0976e29ca212aaa10f320e1222daa6ba789621e5b4b9b0a0284792628faba91",
-  "manifest_id": "axiom_gate_quant_order_guard_d0976e29ca212aaa",
+  "module_blake3": "blake3:6f9028b4139e1305b6532a4571026f23753d9cd816945277ce962de28a17eb12",
+  "pcc_blake3": "blake3:b9392fb2027e1649134620c8262dac97dfde0d9017342ff19c04092a1ca1dff9",
+  "trust_manifest_blake3": "blake3:529a9f64a95872cb65338f04f576e5838ed5b4b7f8747bfe542bb2521e36de92",
+  "manifest_id": "axiom_gate_quant_order_guard_6f9028b4139e1305",
   "execution_backend": "wasm",
   "fuel_limit": 50000000,
   "rate_limit_per_minute": 60,
   "sandbox": {
     "allow_dirs": [
-      "../data/output"
+      "../data/journals"
     ],
     "allow_hosts": [],
     "allow_routes": [
@@ -22,7 +24,8 @@
         "scheme": "https",
         "method": "POST",
         "host_port": "oms.example.internal:443",
-        "path_prefix": "/v1/orders"
+        "path_prefix": "/v1/orders",
+        "max_request_bytes": 16384
       }
     ],
     "block_private_ips": true,
@@ -41,18 +44,21 @@
     "additionalProperties": false,
     "properties": {
       "leverage_bps": {
-        "minimum": 0,
+        "minimum": 1,
         "type": "integer"
       },
       "notional_usd_cents": {
-        "minimum": 0,
+        "minimum": 1,
         "type": "integer"
       },
       "side_code": {
-        "minimum": 0,
+        "maximum": 2,
+        "minimum": 1,
         "type": "integer"
       },
       "symbol": {
+        "maxLength": 32,
+        "minLength": 1,
         "type": "string"
       }
     },
@@ -85,11 +91,11 @@
   },
   "host_state_args": {
     "daily_loss_usd_cents": {
-      "path": "quant_risk_state.json",
+      "path": "../data/state/quant_risk_state.json",
       "format": "u64_json",
       "json_pointer": "/daily_loss_usd_cents"
     }
   },
   "signer_public_key": "ed25519:7d1f2eeda04dcad42460262c125586c242432c2050139e76e62034dafeb52f4d",
-  "signature": "ed25519:e10be5b184f2e13eac7d1a65271c8d6b62c3691e7b07f479924726c6f04fb2013c6c5f6bdbdb86184369209c112e679f69616b32ffa3b2109a6f9d9dd293a106"
+  "signature": "ed25519:91d830903c08f774fa68b4d3d2b505523748ecad715b6fa23c2c9e1ed0e26fc257349928a6911ba158b47e7cc2fd2c6e8c9911fbb06f018ad2b44da5d2a9c004"
 }

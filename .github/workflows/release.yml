@@ -12,9 +12,7 @@ on:
         default: "v0.1.0-rc1"
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -23,6 +21,8 @@ jobs:
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -50,17 +50,17 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.target }}
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Verify frozen axiom-tcb (< 2,000 LoC, zero deps)
+      - name: Verify frozen axiom-tcb (< 2,000 LoC, 0 solver/compiler deps)
         run: cargo test --release -p axiom-tcb -- --test-threads=1
 
       - name: Build release axiom-gate binary
@@ -73,6 +73,7 @@ jobs:
           "$BIN" --version
           "$BIN" verify \
             --policy projects/axiom_gate/policies/secret_safe_reader.gate.policy.json \
+            --pubkey projects/axiom_gate/policies/demo_org.pub \
             --json
 
       - name: Package release archive (Unix)
@@ -81,7 +82,8 @@ jobs:
         run: |
           mkdir -p dist/pkg
           cp "target/${{ matrix.target }}/release/axiom-gate" dist/pkg/axiom-gate
-          cp projects/axiom_gate/LICENSE-MIT \
+          cp projects/axiom_gate/LICENSE \
+             projects/axiom_gate/LICENSE-MIT \
              projects/axiom_gate/LICENSE-APACHE \
              projects/axiom_gate/README.md \
              projects/axiom_gate/SECURITY.md \
@@ -95,7 +97,8 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist/pkg | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/axiom-gate.exe" dist/pkg/axiom-gate.exe
-          Copy-Item projects/axiom_gate/LICENSE-MIT, `
+          Copy-Item projects/axiom_gate/LICENSE, `
+                    projects/axiom_gate/LICENSE-MIT, `
                     projects/axiom_gate/LICENSE-APACHE, `
                     projects/axiom_gate/README.md, `
                     projects/axiom_gate/SECURITY.md, `
@@ -104,22 +107,26 @@ jobs:
           Compress-Archive -Path dist/pkg/* -DestinationPath "dist/${{ matrix.archive_name }}.zip" -Force
 
       - name: Upload platform archive artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-${{ matrix.archive_name }}
           path: dist/${{ matrix.archive_name }}.${{ matrix.ext }}
           retention-days: 7
 
   publish:
-    name: SBOM, Checksums, SLSA Attestation & GitHub Release
+    name: SBOM, Checksums, SLSA Build Level 2 Attestation & GitHub Release
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust toolchain (for Cargo.lock SBOM resolution)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - name: Ensure Cargo.lock exists
         run: |
@@ -128,7 +135,7 @@ jobs:
           fi
 
       - name: Download all platform release archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: release-*
           path: release-assets
@@ -141,13 +148,32 @@ jobs:
           chmod +x release-assets/install.sh
 
       - name: Generate CycloneDX 1.5 SBOM from Cargo.lock
+        env:
+          RELEASE_TAG_INPUT: ${{ github.event.inputs.tag }}
         run: |
           python3 - <<'PY'
           import datetime
           import json
+          import os
           import pathlib
           import tomllib
           import uuid
+
+          cli_toml = tomllib.loads(
+              pathlib.Path("crates/axiom-gate-cli/Cargo.toml").read_text(encoding="utf-8")
+          )
+          cargo_version = str(cli_toml.get("package", {}).get("version", "")).strip()
+          ref_name = os.environ.get("GITHUB_REF_NAME", "").strip()
+          tag_input = os.environ.get("RELEASE_TAG_INPUT", "").strip()
+
+          if ref_name.startswith("v") and len(ref_name) > 1:
+              app_version = ref_name[1:]
+          elif cargo_version:
+              app_version = cargo_version
+          elif tag_input.startswith("v") and len(tag_input) > 1:
+              app_version = tag_input[1:]
+          else:
+              raise RuntimeError("Unable to determine release version from tag or Cargo.toml")
 
           lock_data = tomllib.loads(pathlib.Path("Cargo.lock").read_text(encoding="utf-8"))
           components = []
@@ -177,8 +203,8 @@ jobs:
                   "component": {
                       "type": "application",
                       "name": "axiom-gate",
-                      "version": "0.1.0",
-                      "purl": "pkg:cargo/axiom-gate-cli@0.1.0",
+                      "version": app_version,
+                      "purl": f"pkg:cargo/axiom-gate-cli@{app_version}",
                       "licenses": [
                           {"license": {"id": "MIT"}},
                           {"license": {"id": "Apache-2.0"}},
@@ -189,7 +215,7 @@ jobs:
           }
           out = pathlib.Path("release-assets/sbom.cdx.json")
           out.write_text(json.dumps(sbom, indent=2) + "\n", encoding="utf-8")
-          print(f"[sbom] Wrote {out} with {len(components)} Cargo components")
+          print(f"[sbom] Wrote {out} (version={app_version}) with {len(components)} Cargo components")
           PY
 
       - name: Generate SHA256SUMS.txt
@@ -198,8 +224,8 @@ jobs:
           LC_ALL=C sha256sum *.tar.gz *.zip install.sh install.ps1 sbom.cdx.json > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Attest SLSA Build Provenance (Sigstore Rekor)
-        uses: actions/attest-build-provenance@v2
+      - name: Attest SLSA Build Level 2 Provenance (GitHub Artifact Attestations)
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: |
             release-assets/*.tar.gz
@@ -211,7 +237,7 @@ jobs:
 
       - name: Publish GitHub Release on tag push
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
           files: |

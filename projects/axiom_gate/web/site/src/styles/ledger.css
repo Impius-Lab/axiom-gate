@@ -1,5 +1,5 @@
 :root {
-  /* Dark Precision Lab Palette (Swiss Hardware Security Module) */
+  /* Dark Precision Lab Palette (Precision Security Module) */
   --obsidian: #0c0f0e;
   --gunmetal: #131816;
   --gunmetal-elevated: #19201d;
@@ -8,7 +8,7 @@
   --paper-white: #f3f2ed;
   --muted-steel: #9ba7a2;
 
-  /* Hardware Signal Accents */
+  /* Precision Signal Accents */
   --emerald: #00d084;
   --emerald-dim: #0a8a59;
   --emerald-surface: #0d241b;
@@ -154,12 +154,36 @@ textarea:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 0.55rem;
+  min-height: 40px;
   background: transparent;
   border: 0;
   padding: 0.15rem 0;
   color: var(--paper-white);
   cursor: pointer;
   flex-shrink: 0;
+}
+
+.mobile-nav-toggle {
+  display: none;
+  appearance: none;
+  align-items: center;
+  justify-content: center;
+  min-width: 68px;
+  min-height: 44px;
+  padding: 0.45rem 0.85rem;
+  background-color: var(--gunmetal-elevated);
+  color: var(--paper-white);
+  border: 1px solid var(--machined-border-strong);
+  border-radius: 2px;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.site-header.is-light-route .mobile-nav-toggle {
+  background-color: var(--chalk-surface);
+  color: var(--obsidian-ink);
+  border-color: var(--chalk-hairline-strong);
 }
 
 .site-header.is-light-route .brand-button {
@@ -199,10 +223,13 @@ textarea:focus-visible {
 
 .nav-tab {
   appearance: none;
+  display: inline-flex;
+  align-items: center;
+  min-height: 40px;
   background: transparent;
   border: 1px solid transparent;
   border-radius: 2px;
-  padding: 0.45rem 0.82rem;
+  padding: 0.48rem 0.82rem;
   font-family: var(--font-sans);
   font-size: var(--text-sm);
   font-weight: 500;
@@ -298,12 +325,24 @@ textarea:focus-visible {
   padding: 0 1.5rem;
 }
 
-.band-chalk a {
+.band-chalk a:not(.btn-chalk-primary):not(.btn-chalk-secondary):not(.chalk-seg-option) {
   color: var(--deep-verdigris);
   text-underline-offset: 3px;
 }
 
-.band-chalk a:hover {
+.band-chalk a:not(.btn-chalk-primary):not(.btn-chalk-secondary):not(.chalk-seg-option):hover {
+  color: var(--obsidian-ink);
+}
+
+.band-chalk a.btn-chalk-primary {
+  color: var(--chalk-surface);
+}
+
+.band-chalk a.btn-chalk-primary:hover {
+  color: var(--chalk-surface);
+}
+
+.band-chalk a.btn-chalk-secondary {
   color: var(--obsidian-ink);
 }
 
@@ -368,7 +407,7 @@ textarea:focus-visible {
 }
 
 /* ==========================================================================
-   Tactile Hardware & Editorial Buttons (ZERO transform jitter)
+   Tactile Precision & Editorial Buttons (ZERO transform jitter)
    ========================================================================== */
 .btn-hsm-primary {
   appearance: none;
@@ -487,9 +526,12 @@ textarea:focus-visible {
 
 .btn-inline-reset {
   appearance: none;
+  display: inline-flex;
+  align-items: center;
+  min-height: 40px;
   background: transparent;
   border: 0;
-  padding: 0;
+  padding: 0.25rem 0;
   color: var(--muted-steel);
   font-family: var(--font-sans);
   font-size: var(--text-sm);
@@ -502,6 +544,27 @@ textarea:focus-visible {
 
 .btn-inline-reset:hover {
   color: var(--paper-white);
+}
+
+.btn-inline-reset-chalk {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  min-height: 40px;
+  background: transparent;
+  border: 0;
+  padding: 0.2rem 0;
+  color: var(--deep-verdigris);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.btn-inline-reset-chalk:hover {
+  color: var(--obsidian-ink);
 }
 
 .btn-chalk-primary {
@@ -601,12 +664,26 @@ textarea:focus-visible {
   overflow-y: hidden;
 }
 
+.btn-hsm-primary,
+.btn-hsm-emerald,
+.btn-hsm-danger,
+.btn-hsm-secondary,
+.btn-replay,
+.btn-chalk-primary,
+.btn-chalk-secondary,
+.btn-chalk-verify {
+  min-height: 42px;
+}
+
 .hsm-seg-option {
   appearance: none;
+  display: inline-flex;
+  align-items: center;
+  min-height: 40px;
   background: transparent;
   border: 1px solid transparent;
   border-radius: 2px;
-  padding: 0.44rem 0.8rem;
+  padding: 0.48rem 0.8rem;
   font-family: var(--font-sans);
   font-size: var(--text-sm);
   font-weight: 500;
@@ -645,10 +722,13 @@ textarea:focus-visible {
 
 .chalk-seg-option {
   appearance: none;
+  display: inline-flex;
+  align-items: center;
+  min-height: 40px;
   background: transparent;
   border: 1px solid transparent;
   border-radius: 2px;
-  padding: 0.44rem 0.85rem;
+  padding: 0.48rem 0.85rem;
   font-family: var(--font-sans);
   font-size: var(--text-sm);
   font-weight: 500;
@@ -736,7 +816,7 @@ textarea:focus-visible {
 }
 
 /* ==========================================================================
-   Living 6-Lock Hardware Interlock Bench
+   Living 6-Lock Execution Interlock Bench
    ========================================================================== */
 .interlock-bench {
   margin-top: 1.45rem;
@@ -1185,14 +1265,16 @@ textarea:focus-visible {
 .hex-row {
   appearance: none;
   width: 100%;
+  min-height: 40px;
   text-align: left;
   background: transparent;
   border: 0;
   border-bottom: 1px solid rgba(38, 48, 44, 0.7);
-  padding: 0.45rem 0.7rem;
+  padding: 0.52rem 0.7rem;
   display: grid;
   grid-template-columns: 64px minmax(0, 1fr) 152px;
   gap: 0.65rem;
+  align-items: center;
   font-family: var(--font-mono);
   font-size: var(--text-sm);
   color: var(--muted-steel);
@@ -1509,6 +1591,7 @@ textarea:focus-visible {
 .audit-row {
   appearance: none;
   width: 100%;
+  min-height: 44px;
   text-align: left;
   background: transparent;
   border: 0;
@@ -1614,7 +1697,7 @@ textarea:focus-visible {
 }
 
 /* ==========================================================================
-   Asymmetric 7-Tool Hardware Rack & Contract X-Ray
+   Asymmetric 7-Tool Rack & Contract X-Ray
    ========================================================================== */
 .rack-explorer {
   margin-top: 1.85rem;
@@ -2265,6 +2348,9 @@ textarea:focus-visible {
 }
 
 .footer-links a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 40px;
   color: var(--paper-white);
   text-underline-offset: 3px;
   transition: color 150ms var(--ease-out);
@@ -2348,7 +2434,7 @@ textarea:focus-visible {
   }
 }
 
-@media (max-width: 600px) {
+@media (max-width: 640px) {
   .site-header {
     background-color: var(--gunmetal);
     border-bottom-color: var(--machined-border);
@@ -2366,21 +2452,63 @@ textarea:focus-visible {
   }
 
   .header-inner {
-    padding-top: 0.65rem;
-    padding-bottom: 0.65rem;
+    padding-top: 0.45rem;
+    padding-bottom: 0.45rem;
     gap: 0.5rem;
+    flex-wrap: wrap;
+  }
+
+  .mobile-nav-toggle {
+    display: inline-flex;
+  }
+
+  .primary-nav {
+    display: none;
+    width: 100%;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.25rem;
+    padding: 0.5rem 0 0.25rem;
+    border-top: 1px solid var(--machined-border);
+  }
+
+  .site-header.is-light-route .primary-nav {
+    border-top-color: var(--chalk-hairline);
+  }
+
+  .primary-nav.is-open {
+    display: flex;
   }
 
   .nav-tab {
-    padding: 0.35rem 0.55rem;
+    width: 100%;
+    min-height: 44px;
+    padding: 0.6rem 0.75rem;
+    justify-content: flex-start;
+  }
+
+  .btn-hsm-primary,
+  .btn-hsm-emerald,
+  .btn-hsm-danger,
+  .btn-hsm-secondary,
+  .btn-replay,
+  .btn-chalk-primary,
+  .btn-chalk-secondary,
+  .btn-chalk-verify {
+    min-height: 44px;
+  }
+
+  .hsm-seg-option,
+  .chalk-seg-option {
+    min-height: 42px;
   }
 
   .band-obsidian {
-    padding-top: 7.5rem;
+    padding-top: 4.5rem;
   }
 
   .band-chalk--solo {
-    padding-top: 7.5rem;
+    padding-top: 4.5rem;
   }
 
   .hero-headline {

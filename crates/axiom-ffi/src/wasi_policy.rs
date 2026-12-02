@@ -18,16 +18,18 @@
 //!   deterministic test-seeded) `clock_now_ms`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::error::FfiError;
 
@@ -61,6 +63,25 @@ const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 
 /// Default maximum buffered stdio output bytes (`16 MiB`).
 pub const DEFAULT_MAX_STDIO_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default maximum outbound HTTP requests per sandbox invocation (`AG-22`).
+pub const DEFAULT_MAX_HTTP_REQUESTS: usize = 32;
+/// Default maximum filesystem read/write operations per sandbox invocation (`AG-22`).
+pub const DEFAULT_MAX_FS_OPS: usize = 256;
+/// Default maximum cumulative bytes written via `fs_write_str` per sandbox invocation (`AG-22`).
+pub const DEFAULT_MAX_TOTAL_WRITTEN_BYTES: usize = 16 * 1024 * 1024;
+
+fn default_max_http_requests() -> usize {
+    DEFAULT_MAX_HTTP_REQUESTS
+}
+
+fn default_max_fs_ops() -> usize {
+    DEFAULT_MAX_FS_OPS
+}
+
+fn default_max_total_written_bytes() -> usize {
+    DEFAULT_MAX_TOTAL_WRITTEN_BYTES
+}
 
 /// Structured error type returned by `CapabilitySandboxPolicy` and `WasiCapabilityHost`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -345,6 +366,15 @@ pub struct CapabilitySandboxPolicy {
     pub max_http_redirects: usize,
     /// Maximum total bytes captured in stdout buffer.
     pub max_stdio_bytes: usize,
+    /// Maximum number of outbound HTTP requests permitted per invocation (`AG-22`).
+    #[serde(default = "default_max_http_requests")]
+    pub max_http_requests: usize,
+    /// Maximum number of filesystem read/write operations permitted per invocation (`AG-22`).
+    #[serde(default = "default_max_fs_ops")]
+    pub max_fs_ops: usize,
+    /// Maximum cumulative bytes written via `fs_write_str` per invocation (`AG-22`).
+    #[serde(default = "default_max_total_written_bytes")]
+    pub max_total_written_bytes: usize,
     /// Optional deterministic clock start timestamp (ms) for reproducible tests.
     pub deterministic_clock_start_ms: Option<u64>,
     /// Increment per call (ms) when `deterministic_clock_start_ms` is `Some(_)`.
@@ -366,6 +396,9 @@ impl Default for CapabilitySandboxPolicy {
             max_http_response_bytes: DEFAULT_MAX_HTTP_RESPONSE_BYTES,
             max_http_redirects: DEFAULT_MAX_HTTP_REDIRECTS,
             max_stdio_bytes: DEFAULT_MAX_STDIO_BYTES,
+            max_http_requests: DEFAULT_MAX_HTTP_REQUESTS,
+            max_fs_ops: DEFAULT_MAX_FS_OPS,
+            max_total_written_bytes: DEFAULT_MAX_TOTAL_WRITTEN_BYTES,
             deterministic_clock_start_ms: None,
             deterministic_clock_step_ms: 1,
         }
@@ -558,6 +591,24 @@ impl CapabilitySandboxPolicy {
         self
     }
 
+    /// Configures maximum outbound HTTP requests per invocation (`AG-22`).
+    pub fn with_max_http_requests(mut self, max: usize) -> Self {
+        self.max_http_requests = max;
+        self
+    }
+
+    /// Configures maximum filesystem operations per invocation (`AG-22`).
+    pub fn with_max_fs_ops(mut self, max: usize) -> Self {
+        self.max_fs_ops = max;
+        self
+    }
+
+    /// Configures maximum cumulative written bytes per invocation (`AG-22`).
+    pub fn with_max_total_written_bytes(mut self, bytes: usize) -> Self {
+        self.max_total_written_bytes = bytes;
+        self
+    }
+
     /// Configures a deterministic monotonic clock starting at `start_ms` and advancing by `step_ms`.
     pub fn with_deterministic_clock(mut self, start_ms: u64, step_ms: u64) -> Self {
         self.deterministic_clock_start_ms = Some(start_ms);
@@ -747,7 +798,7 @@ fn normalize_host_port_for_scheme(raw: &str, scheme: &str) -> String {
 }
 
 /// Stateful, `#![forbid(unsafe_code)]` WASI 0.2 host handler governed by `CapabilitySandboxPolicy`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WasiCapabilityHost {
     policy: CapabilitySandboxPolicy,
     stdout_lines: Vec<String>,
@@ -759,6 +810,28 @@ pub struct WasiCapabilityHost {
     deterministic_calls: u64,
     last_error: Option<SandboxPolicyError>,
     applied_secret_bindings: Vec<String>,
+    tracked_secrets: Vec<Zeroizing<String>>,
+    http_requests_made: usize,
+    fs_ops_made: usize,
+    total_written_bytes: usize,
+}
+
+impl fmt::Debug for WasiCapabilityHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WasiCapabilityHost")
+            .field("policy", &self.policy)
+            .field("stdout_lines", &self.stdout_lines)
+            .field("stdout_bytes", &self.stdout_bytes)
+            .field("stdin_lines_len", &self.stdin_lines.len())
+            .field("last_clock_ms", &self.last_clock_ms)
+            .field("last_error", &self.last_error)
+            .field("applied_secret_bindings", &self.applied_secret_bindings)
+            .field("tracked_secrets_count", &self.tracked_secrets.len())
+            .field("http_requests_made", &self.http_requests_made)
+            .field("fs_ops_made", &self.fs_ops_made)
+            .field("total_written_bytes", &self.total_written_bytes)
+            .finish()
+    }
 }
 
 impl Default for WasiCapabilityHost {
@@ -786,6 +859,69 @@ impl WasiCapabilityHost {
             deterministic_calls: 0,
             last_error: None,
             applied_secret_bindings: Vec::new(),
+            tracked_secrets: Vec::new(),
+            http_requests_made: 0,
+            fs_ops_made: 0,
+            total_written_bytes: 0,
+        }
+    }
+
+    /// Resets per-invocation host I/O counters (`http_requests_made`, `fs_ops_made`, `total_written_bytes`).
+    pub fn reset_invocation_counters(&mut self) {
+        self.http_requests_made = 0;
+        self.fs_ops_made = 0;
+        self.total_written_bytes = 0;
+    }
+
+    /// Scrubs any exact, URL-encoded, or Base64 echoes of resolved `secret_bindings` values from `text`.
+    pub fn scrub_secrets(&self, text: &str) -> String {
+        scrub_text_with_secrets(text, &self.tracked_secrets)
+    }
+
+    fn scrub_error(&self, err: SandboxPolicyError) -> SandboxPolicyError {
+        if self.tracked_secrets.is_empty() {
+            return err;
+        }
+        match err {
+            SandboxPolicyError::HttpStatusError { status, body } => {
+                SandboxPolicyError::HttpStatusError {
+                    status,
+                    body: self.scrub_secrets(&body),
+                }
+            }
+            SandboxPolicyError::HttpTransportError { message } => {
+                SandboxPolicyError::HttpTransportError {
+                    message: self.scrub_secrets(&message),
+                }
+            }
+            SandboxPolicyError::InvalidUrl { url, reason } => SandboxPolicyError::InvalidUrl {
+                url: self.scrub_secrets(&url),
+                reason: self.scrub_secrets(&reason),
+            },
+            SandboxPolicyError::RedirectHostNotAllowed {
+                from_host,
+                target_host,
+                location,
+            } => SandboxPolicyError::RedirectHostNotAllowed {
+                from_host: self.scrub_secrets(&from_host),
+                target_host: self.scrub_secrets(&target_host),
+                location: self.scrub_secrets(&location),
+            },
+            SandboxPolicyError::RouteNotAllowed { method, url } => {
+                SandboxPolicyError::RouteNotAllowed {
+                    method,
+                    url: self.scrub_secrets(&url),
+                }
+            }
+            SandboxPolicyError::FsIoError { path, message } => SandboxPolicyError::FsIoError {
+                path: self.scrub_secrets(&path),
+                message: self.scrub_secrets(&message),
+            },
+            SandboxPolicyError::PathEscape { path, reason } => SandboxPolicyError::PathEscape {
+                path: self.scrub_secrets(&path),
+                reason: self.scrub_secrets(&reason),
+            },
+            other => other,
         }
     }
 
@@ -851,11 +987,17 @@ impl WasiCapabilityHost {
         &mut self,
         res: Result<T, SandboxPolicyError>,
     ) -> Result<T, SandboxPolicyError> {
-        match &res {
-            Ok(_) => self.last_error = None,
-            Err(e) => self.last_error = Some(e.clone()),
+        match res {
+            Ok(v) => {
+                self.last_error = None;
+                Ok(v)
+            }
+            Err(e) => {
+                let scrubbed = self.scrub_error(e);
+                self.last_error = Some(scrubbed.clone());
+                Err(scrubbed)
+            }
         }
-        res
     }
 
     /// Capability-gated jailed UTF-8 file read (`Cap<"fs.read">`).
@@ -864,19 +1006,47 @@ impl WasiCapabilityHost {
         self.record_result(res)
     }
 
-    fn fs_read_str_inner(&self, path: &str) -> Result<String, SandboxPolicyError> {
+    fn fs_read_str_inner(&mut self, path: &str) -> Result<String, SandboxPolicyError> {
         self.policy.require_capability(CAP_FS_READ)?;
-        let (_root, target) = resolve_jailed_path(&self.policy.allow_dirs, path, false)?;
+        if self.fs_ops_made >= self.policy.max_fs_ops {
+            return Err(SandboxPolicyError::FsIoError {
+                path: path.to_string(),
+                message: format!(
+                    "filesystem operation cap ({}) exceeded",
+                    self.policy.max_fs_ops
+                ),
+            });
+        }
+        self.fs_ops_made = self.fs_ops_made.saturating_add(1);
+
+        let (canon_root, target) = resolve_jailed_path(&self.policy.allow_dirs, path, false)?;
         let max_bytes = self.policy.effective_max_file_bytes();
 
-        let meta = fs::metadata(&target).map_err(|e| SandboxPolicyError::FsIoError {
+        let file = open_jailed_read_nofollow(&target, path)?;
+        let meta = file.metadata().map_err(|e| SandboxPolicyError::FsIoError {
             path: path.to_string(),
             message: e.to_string(),
         })?;
+        if is_symlink_or_reparse_point(&meta) {
+            return Err(SandboxPolicyError::PathEscape {
+                path: path.to_string(),
+                reason: "target is a symlink or NTFS reparse point".into(),
+            });
+        }
         if meta.is_dir() {
             return Err(SandboxPolicyError::FsIoError {
                 path: path.to_string(),
                 message: "target path is a directory".into(),
+            });
+        }
+        let canon_target = fs::canonicalize(&target).map_err(|e| SandboxPolicyError::FsIoError {
+            path: path.to_string(),
+            message: e.to_string(),
+        })?;
+        if !canon_target.starts_with(&canon_root) {
+            return Err(SandboxPolicyError::PathEscape {
+                path: path.to_string(),
+                reason: "opened file escaped allowed jail directory".into(),
             });
         }
         if meta.len() > max_bytes as u64 {
@@ -886,10 +1056,6 @@ impl WasiCapabilityHost {
             });
         }
 
-        let file = File::open(&target).map_err(|e| SandboxPolicyError::FsIoError {
-            path: path.to_string(),
-            message: e.to_string(),
-        })?;
         let cap_hint = usize::try_from(meta.len()).unwrap_or(0).min(max_bytes);
         let mut buf = Vec::with_capacity(cap_hint);
         let mut limited = file.take((max_bytes as u64).saturating_add(1));
@@ -917,8 +1083,17 @@ impl WasiCapabilityHost {
         self.record_result(res)
     }
 
-    fn fs_write_str_inner(&self, path: &str, data: &str) -> Result<u64, SandboxPolicyError> {
+    fn fs_write_str_inner(&mut self, path: &str, data: &str) -> Result<u64, SandboxPolicyError> {
         self.policy.require_capability(CAP_FS_WRITE)?;
+        if self.fs_ops_made >= self.policy.max_fs_ops {
+            return Err(SandboxPolicyError::FsIoError {
+                path: path.to_string(),
+                message: format!(
+                    "filesystem operation cap ({}) exceeded",
+                    self.policy.max_fs_ops
+                ),
+            });
+        }
         let max_bytes = self.policy.effective_max_file_bytes();
         if data.len() > max_bytes {
             return Err(SandboxPolicyError::FileTooLarge {
@@ -926,41 +1101,31 @@ impl WasiCapabilityHost {
                 max_bytes,
             });
         }
-
-        let (canon_root, target) = resolve_jailed_path(&self.policy.allow_dirs, path, true)?;
-        if let Some(parent) = target.parent() {
-            if !parent.exists() {
-                fs::create_dir_all(parent).map_err(|e| SandboxPolicyError::FsIoError {
-                    path: path.to_string(),
-                    message: e.to_string(),
-                })?;
-            }
-            let canon_parent =
-                fs::canonicalize(parent).map_err(|e| SandboxPolicyError::FsIoError {
-                    path: path.to_string(),
-                    message: format!("failed to canonicalize parent directory: {e}"),
-                })?;
-            if !canon_parent.starts_with(&canon_root) {
-                return Err(SandboxPolicyError::PathEscape {
-                    path: path.to_string(),
-                    reason: "parent directory escaped jail root".into(),
-                });
-            }
+        let next_total_written = self.total_written_bytes.saturating_add(data.len());
+        if next_total_written > self.policy.max_total_written_bytes {
+            return Err(SandboxPolicyError::FileTooLarge {
+                bytes: next_total_written,
+                max_bytes: self.policy.max_total_written_bytes,
+            });
         }
+        self.fs_ops_made = self.fs_ops_made.saturating_add(1);
+
+        let (canon_root, rel_components) =
+            resolve_jailed_components(&self.policy.allow_dirs, path)?;
+        let parent_dir = ensure_jailed_parent_dirs(
+            &canon_root,
+            &rel_components[..rel_components.len() - 1],
+            path,
+        )?;
+        let file_name = &rel_components[rel_components.len() - 1];
+        let target = parent_dir.join(file_name);
 
         if let Ok(meta) = fs::symlink_metadata(&target) {
             if is_symlink_or_reparse_point(&meta) {
-                let canon_existing =
-                    fs::canonicalize(&target).map_err(|_| SandboxPolicyError::PathEscape {
-                        path: path.to_string(),
-                        reason: "target is a dangling or escaping symlink/junction".into(),
-                    })?;
-                if !canon_existing.starts_with(&canon_root) {
-                    return Err(SandboxPolicyError::PathEscape {
-                        path: path.to_string(),
-                        reason: "target symlink/junction escapes jail root".into(),
-                    });
-                }
+                return Err(SandboxPolicyError::PathEscape {
+                    path: path.to_string(),
+                    reason: "target symlink or NTFS junction is forbidden".into(),
+                });
             }
             if meta.is_dir() {
                 return Err(SandboxPolicyError::FsIoError {
@@ -970,10 +1135,49 @@ impl WasiCapabilityHost {
             }
         }
 
-        fs::write(&target, data.as_bytes()).map_err(|e| SandboxPolicyError::FsIoError {
+        let mut file = open_jailed_write_nofollow(&target, path)?;
+        let opened_meta = file.metadata().map_err(|e| SandboxPolicyError::FsIoError {
             path: path.to_string(),
             message: e.to_string(),
         })?;
+        if is_symlink_or_reparse_point(&opened_meta) {
+            return Err(SandboxPolicyError::PathEscape {
+                path: path.to_string(),
+                reason: "opened write target is a symlink or NTFS reparse point".into(),
+            });
+        }
+        if opened_meta.is_dir() {
+            return Err(SandboxPolicyError::FsIoError {
+                path: path.to_string(),
+                message: "cannot overwrite a directory".into(),
+            });
+        }
+        let canon_target = fs::canonicalize(&target).map_err(|_| SandboxPolicyError::PathEscape {
+            path: path.to_string(),
+            reason: "write target cannot be canonicalized inside jail".into(),
+        })?;
+        if !canon_target.starts_with(&canon_root) {
+            return Err(SandboxPolicyError::PathEscape {
+                path: path.to_string(),
+                reason: "write target escaped jail root".into(),
+            });
+        }
+
+        file.set_len(0).map_err(|e| SandboxPolicyError::FsIoError {
+            path: path.to_string(),
+            message: e.to_string(),
+        })?;
+        file.write_all(data.as_bytes())
+            .map_err(|e| SandboxPolicyError::FsIoError {
+                path: path.to_string(),
+                message: e.to_string(),
+            })?;
+        file.flush().map_err(|e| SandboxPolicyError::FsIoError {
+            path: path.to_string(),
+            message: e.to_string(),
+        })?;
+
+        self.total_written_bytes = next_total_written;
         Ok(data.len() as u64)
     }
 
@@ -1031,6 +1235,15 @@ impl WasiCapabilityHost {
         initial_body: &str,
     ) -> Result<HttpResponse, SandboxPolicyError> {
         self.policy.require_capability(CAP_NET_HTTP)?;
+        if self.http_requests_made >= self.policy.max_http_requests {
+            return Err(SandboxPolicyError::HttpTransportError {
+                message: format!(
+                    "outbound HTTP request cap ({}) exceeded",
+                    self.policy.max_http_requests
+                ),
+            });
+        }
+        self.http_requests_made = self.http_requests_made.saturating_add(1);
 
         let max_bytes = self.policy.effective_max_http_response_bytes();
         if initial_body.len() > max_bytes {
@@ -1086,7 +1299,7 @@ impl WasiCapabilityHost {
         let mut redirects_followed = 0usize;
 
         loop {
-            let (status, headers, resp_body) = execute_single_http11_request(
+            let (status, mut headers, resp_body) = execute_single_http11_request(
                 &self.policy,
                 &current_url,
                 &method,
@@ -1096,7 +1309,15 @@ impl WasiCapabilityHost {
                 timeout_ms,
                 max_bytes,
                 &mut self.applied_secret_bindings,
+                &mut self.tracked_secrets,
             )?;
+
+            let scrubbed_body = scrub_text_with_secrets(&resp_body, &self.tracked_secrets);
+            if !self.tracked_secrets.is_empty() {
+                for val in headers.values_mut() {
+                    *val = scrub_text_with_secrets(val, &self.tracked_secrets);
+                }
+            }
 
             if matches!(status, 301..=303 | 307 | 308) {
                 let location = headers
@@ -1153,7 +1374,7 @@ impl WasiCapabilityHost {
             return Ok(HttpResponse {
                 status,
                 headers,
-                body: resp_body,
+                body: scrubbed_body,
                 final_host_port: current_url.canonical_host_port,
                 redirects_followed,
             });
@@ -1168,14 +1389,15 @@ impl WasiCapabilityHost {
 
     fn io_print_inner(&mut self, msg: &str) -> Result<u64, SandboxPolicyError> {
         self.policy.require_capability(CAP_IO)?;
-        let next_total = self.stdout_bytes.saturating_add(msg.len());
+        let scrubbed = self.scrub_secrets(msg);
+        let next_total = self.stdout_bytes.saturating_add(scrubbed.len());
         if next_total > self.policy.max_stdio_bytes {
             return Err(SandboxPolicyError::StdioBufferExceeded {
                 max_bytes: self.policy.max_stdio_bytes,
             });
         }
         self.stdout_bytes = next_total;
-        self.stdout_lines.push(msg.to_string());
+        self.stdout_lines.push(scrubbed);
         Ok(msg.len() as u64)
     }
 
@@ -1229,6 +1451,146 @@ fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
+#[cfg(windows)]
+fn open_jailed_read_nofollow(target: &Path, raw_path: &str) -> Result<File, SandboxPolicyError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(target)
+        .map_err(|e| SandboxPolicyError::FsIoError {
+            path: raw_path.to_string(),
+            message: e.to_string(),
+        })
+}
+
+#[cfg(not(windows))]
+fn open_jailed_read_nofollow(target: &Path, raw_path: &str) -> Result<File, SandboxPolicyError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(flag) = unix_o_nofollow_flag() {
+            opts.custom_flags(flag);
+        }
+    }
+    opts.open(target).map_err(|e| {
+        if e.raw_os_error() == Some(40) || e.raw_os_error() == Some(62) {
+            SandboxPolicyError::PathEscape {
+                path: raw_path.to_string(),
+                reason: "target is a symlink (O_NOFOLLOW rejected)".into(),
+            }
+        } else {
+            SandboxPolicyError::FsIoError {
+                path: raw_path.to_string(),
+                message: e.to_string(),
+            }
+        }
+    })
+}
+
+#[cfg(windows)]
+fn open_jailed_write_nofollow(target: &Path, raw_path: &str) -> Result<File, SandboxPolicyError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(target)
+        .map_err(|e| SandboxPolicyError::FsIoError {
+            path: raw_path.to_string(),
+            message: e.to_string(),
+        })
+}
+
+#[cfg(not(windows))]
+fn open_jailed_write_nofollow(target: &Path, raw_path: &str) -> Result<File, SandboxPolicyError> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(flag) = unix_o_nofollow_flag() {
+            opts.custom_flags(flag);
+        }
+    }
+    opts.open(target).map_err(|e| {
+        if e.raw_os_error() == Some(40) || e.raw_os_error() == Some(62) {
+            SandboxPolicyError::PathEscape {
+                path: raw_path.to_string(),
+                reason: "write target is a symlink (O_NOFOLLOW rejected)".into(),
+            }
+        } else {
+            SandboxPolicyError::FsIoError {
+                path: raw_path.to_string(),
+                message: e.to_string(),
+            }
+        }
+    })
+}
+
+#[cfg(unix)]
+fn unix_o_nofollow_flag() -> Option<i32> {
+    #[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        Some(0x20000)
+    }
+    #[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        Some(0x10000)
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    {
+        Some(0x0100)
+    }
+    #[cfg(not(any(
+        all(any(target_os = "linux", target_os = "android"), any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64", target_arch = "arm")),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+    )))]
+    {
+        None
+    }
+}
+
+fn is_windows_dos_device_name(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or(seg).trim_end_matches([' ', '.']);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn validate_raw_path_lexical(raw_path: &str) -> Result<(), SandboxPolicyError> {
     if raw_path.is_empty() || raw_path.trim().is_empty() {
         return Err(SandboxPolicyError::PathEscape {
@@ -1245,10 +1607,16 @@ fn validate_raw_path_lexical(raw_path: &str) -> Result<(), SandboxPolicyError> {
             reason: "control or NUL byte forbidden in path".into(),
         });
     }
-    if raw_path.starts_with("\\\\") || raw_path.starts_with("//") {
+    // AG-06: Reject ANY leading pair of `/` or `\` (`\\`, `//`, `/\`, `\/`) to prevent
+    // Windows mixed-slash UNC / SMB / device-namespace path bypasses.
+    let raw_bytes = raw_path.as_bytes();
+    if raw_bytes.len() >= 2
+        && matches!(raw_bytes[0], b'/' | b'\\')
+        && matches!(raw_bytes[1], b'/' | b'\\')
+    {
         return Err(SandboxPolicyError::PathEscape {
             path: raw_path.to_string(),
-            reason: "UNC or device prefix paths are forbidden".into(),
+            reason: "UNC or double-slash device prefix paths are forbidden".into(),
         });
     }
     for seg in raw_path.split(['/', '\\']) {
@@ -1258,11 +1626,24 @@ fn validate_raw_path_lexical(raw_path: &str) -> Result<(), SandboxPolicyError> {
                 reason: "parent directory '..' traversal is forbidden".into(),
             });
         }
+        if !seg.is_empty() && seg != "." {
+            if seg.ends_with(' ') || seg.ends_with('.') {
+                return Err(SandboxPolicyError::PathEscape {
+                    path: raw_path.to_string(),
+                    reason: "trailing dot or space in path segment is forbidden".into(),
+                });
+            }
+            if is_windows_dos_device_name(seg) {
+                return Err(SandboxPolicyError::PathEscape {
+                    path: raw_path.to_string(),
+                    reason: format!("reserved Windows DOS device filename '{seg}' is forbidden"),
+                });
+            }
+        }
     }
 
     let path = Path::new(raw_path);
     let mut comps = path.components().peekable();
-    let mut saw_prefix = false;
     while let Some(comp) = comps.next() {
         match comp {
             Component::ParentDir => {
@@ -1271,8 +1652,15 @@ fn validate_raw_path_lexical(raw_path: &str) -> Result<(), SandboxPolicyError> {
                     reason: "parent directory '..' traversal is forbidden".into(),
                 });
             }
-            Component::Prefix(_) => {
-                saw_prefix = true;
+            Component::Prefix(prefix) => {
+                // AG-06: Whitelist strictly standard drive-letter prefixes `Prefix::Disk(_)`,
+                // rejecting UNC, Verbatim, VerbatimUNC, VerbatimDisk, and DeviceNS prefixes.
+                if !matches!(prefix.kind(), Prefix::Disk(_)) {
+                    return Err(SandboxPolicyError::PathEscape {
+                        path: raw_path.to_string(),
+                        reason: "non-disk Windows path prefix is forbidden".into(),
+                    });
+                }
                 if !matches!(comps.peek(), Some(Component::RootDir)) {
                     return Err(SandboxPolicyError::PathEscape {
                         path: raw_path.to_string(),
@@ -1289,12 +1677,147 @@ fn validate_raw_path_lexical(raw_path: &str) -> Result<(), SandboxPolicyError> {
                             reason: "alternate data stream or colon syntax is forbidden".into(),
                         });
                     }
+                    if s.ends_with(' ') || s.ends_with('.') {
+                        return Err(SandboxPolicyError::PathEscape {
+                            path: raw_path.to_string(),
+                            reason: "trailing dot or space in path segment is forbidden".into(),
+                        });
+                    }
+                    if is_windows_dos_device_name(s) {
+                        return Err(SandboxPolicyError::PathEscape {
+                            path: raw_path.to_string(),
+                            reason: format!("reserved Windows DOS device filename '{s}' is forbidden"),
+                        });
+                    }
                 }
             }
         }
     }
-    let _ = saw_prefix;
     Ok(())
+}
+
+fn extract_disk_and_normals(path: &Path) -> Option<(Option<u8>, Vec<OsString>)> {
+    let mut drive: Option<u8> = None;
+    let mut normals = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => match p.kind() {
+                Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
+                    drive = Some(d.to_ascii_uppercase());
+                }
+                _ => return None,
+            },
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => return None,
+            Component::Normal(s) => normals.push(s.to_os_string()),
+        }
+    }
+    Some((drive, normals))
+}
+
+fn os_segment_eq(a: &OsStr, b: &OsStr) -> bool {
+    #[cfg(windows)]
+    {
+        match (a.to_str(), b.to_str()) {
+            (Some(sa), Some(sb)) => sa.eq_ignore_ascii_case(sb),
+            _ => a == b,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Lexically strips an allowed jail root prefix from an absolute candidate path
+/// BEFORE issuing any filesystem `exists()` or `canonicalize()` syscalls (`AG-06`).
+fn lexical_strip_jail_prefix(candidate: &Path, root: &Path) -> Option<Vec<OsString>> {
+    let (cand_drive, cand_normals) = extract_disk_and_normals(candidate)?;
+    let (root_drive, root_normals) = extract_disk_and_normals(root)?;
+    if cand_drive != root_drive || cand_normals.len() < root_normals.len() {
+        return None;
+    }
+    for (c, r) in cand_normals.iter().zip(root_normals.iter()) {
+        if !os_segment_eq(c, r) {
+            return None;
+        }
+    }
+    Some(cand_normals[root_normals.len()..].to_vec())
+}
+
+fn ensure_jailed_parent_dirs(
+    canon_root: &Path,
+    parent_components: &[OsString],
+    raw_path: &str,
+) -> Result<PathBuf, SandboxPolicyError> {
+    let mut cur = canon_root.to_path_buf();
+    for seg in parent_components {
+        // Verify existing ancestor stays inside canonical jail root BEFORE creating any child dir.
+        let canon_cur = fs::canonicalize(&cur).map_err(|e| SandboxPolicyError::FsIoError {
+            path: raw_path.to_string(),
+            message: format!("failed to canonicalize ancestor directory: {e}"),
+        })?;
+        if !canon_cur.starts_with(canon_root) {
+            return Err(SandboxPolicyError::PathEscape {
+                path: raw_path.to_string(),
+                reason: "ancestor directory escaped jail root".into(),
+            });
+        }
+        cur = canon_cur;
+        cur.push(seg);
+
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(SandboxPolicyError::PathEscape {
+                        path: raw_path.to_string(),
+                        reason: "symlink or NTFS junction in write directory path is forbidden".into(),
+                    });
+                }
+                if !meta.is_dir() {
+                    return Err(SandboxPolicyError::FsIoError {
+                        path: raw_path.to_string(),
+                        message: "parent path component is not a directory".into(),
+                    });
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&cur).map_err(|ce| SandboxPolicyError::FsIoError {
+                    path: raw_path.to_string(),
+                    message: ce.to_string(),
+                })?;
+                let created_meta =
+                    fs::symlink_metadata(&cur).map_err(|me| SandboxPolicyError::FsIoError {
+                        path: raw_path.to_string(),
+                        message: me.to_string(),
+                    })?;
+                if is_symlink_or_reparse_point(&created_meta) {
+                    return Err(SandboxPolicyError::PathEscape {
+                        path: raw_path.to_string(),
+                        reason: "created directory was replaced by a symlink or NTFS junction".into(),
+                    });
+                }
+            }
+            Err(e) => {
+                return Err(SandboxPolicyError::FsIoError {
+                    path: raw_path.to_string(),
+                    message: e.to_string(),
+                });
+            }
+        }
+    }
+
+    let final_parent = fs::canonicalize(&cur).map_err(|e| SandboxPolicyError::FsIoError {
+        path: raw_path.to_string(),
+        message: format!("failed to canonicalize parent directory: {e}"),
+    })?;
+    if !final_parent.starts_with(canon_root) {
+        return Err(SandboxPolicyError::PathEscape {
+            path: raw_path.to_string(),
+            reason: "parent directory escaped jail root".into(),
+        });
+    }
+    Ok(final_parent)
 }
 
 fn verify_components_inside_root(
@@ -1318,18 +1841,10 @@ fn verify_components_inside_root(
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if is_symlink_or_reparse_point(&meta) {
-                    let canon_cur =
-                        fs::canonicalize(&cur).map_err(|_| SandboxPolicyError::PathEscape {
-                            path: raw_path.to_string(),
-                            reason: "symlink or NTFS junction is dangling or escapes jail".into(),
-                        })?;
-                    if !canon_cur.starts_with(canon_root) {
-                        return Err(SandboxPolicyError::PathEscape {
-                            path: raw_path.to_string(),
-                            reason: "symlink or NTFS junction leaves allowed jail directory".into(),
-                        });
-                    }
-                    cur = canon_cur;
+                    return Err(SandboxPolicyError::PathEscape {
+                        path: raw_path.to_string(),
+                        reason: "symlink or NTFS junction inside jail path is forbidden".into(),
+                    });
                 }
                 if is_last && meta.is_dir() {
                     return Err(SandboxPolicyError::FsIoError {
@@ -1368,51 +1883,51 @@ fn verify_components_inside_root(
         }
         Ok(final_canon)
     } else {
-        if cur.exists() {
-            let final_canon = fs::canonicalize(&cur).map_err(|_| SandboxPolicyError::PathEscape {
-                path: raw_path.to_string(),
-                reason: "target path cannot be canonicalized inside jail".into(),
-            })?;
-            if !final_canon.starts_with(canon_root) {
-                return Err(SandboxPolicyError::PathEscape {
-                    path: raw_path.to_string(),
-                    reason: "canonicalized write target leaves allowed jail directory".into(),
-                });
-            }
-            return Ok(final_canon);
-        }
         Ok(cur)
     }
 }
 
-fn resolve_jailed_path(
+fn canonicalize_allow_dirs(
     allow_dirs: &[PathBuf],
     raw_path: &str,
-    for_write: bool,
-) -> Result<(PathBuf, PathBuf), SandboxPolicyError> {
-    validate_raw_path_lexical(raw_path)?;
-
+) -> Result<Vec<(PathBuf, PathBuf)>, SandboxPolicyError> {
     if allow_dirs.is_empty() {
         return Err(SandboxPolicyError::PathEscape {
             path: raw_path.to_string(),
             reason: "no allow_dirs configured in sandbox policy".into(),
         });
     }
-
-    let mut canon_roots = Vec::new();
+    let cwd = std::env::current_dir().ok();
+    let mut roots = Vec::new();
     for dir in allow_dirs {
         if let Ok(canon) = fs::canonicalize(dir) {
             if canon.is_dir() {
-                canon_roots.push(canon);
+                let abs_orig = if dir.is_absolute() {
+                    dir.clone()
+                } else if let Some(ref c) = cwd {
+                    c.join(dir)
+                } else {
+                    canon.clone()
+                };
+                roots.push((abs_orig, canon));
             }
         }
     }
-    if canon_roots.is_empty() {
+    if roots.is_empty() {
         return Err(SandboxPolicyError::PathEscape {
             path: raw_path.to_string(),
             reason: "none of the configured allow_dirs exist as directories".into(),
         });
     }
+    Ok(roots)
+}
+
+fn resolve_jailed_components(
+    allow_dirs: &[PathBuf],
+    raw_path: &str,
+) -> Result<(PathBuf, Vec<OsString>), SandboxPolicyError> {
+    validate_raw_path_lexical(raw_path)?;
+    let roots = canonicalize_allow_dirs(allow_dirs, raw_path)?;
 
     let candidate = Path::new(raw_path);
     let is_abs_or_rooted = candidate.is_absolute()
@@ -1421,7 +1936,6 @@ fn resolve_jailed_path(
         || raw_path.starts_with('\\');
 
     if is_abs_or_rooted {
-        // On Windows, a rooted path without a drive prefix (e.g. `/etc/passwd`) is an escape.
         if !candidate.is_absolute() {
             return Err(SandboxPolicyError::PathEscape {
                 path: raw_path.to_string(),
@@ -1429,46 +1943,78 @@ fn resolve_jailed_path(
             });
         }
 
-        // Walk upward to the deepest existing ancestor so non-existent write targets inside an
-        // allowed jail directory can still be verified against `canon_roots`.
-        let mut ancestor = candidate.to_path_buf();
-        let mut missing_tail: Vec<OsString> = Vec::new();
-        while !ancestor.exists() {
-            let Some(name) = ancestor.file_name() else {
-                return Err(SandboxPolicyError::PathEscape {
-                    path: raw_path.to_string(),
-                    reason: "absolute path escapes allowed jail directories".into(),
-                });
-            };
-            missing_tail.push(name.to_os_string());
-            if !ancestor.pop() {
-                return Err(SandboxPolicyError::PathEscape {
-                    path: raw_path.to_string(),
-                    reason: "absolute path escapes allowed jail directories".into(),
-                });
+        // AG-06: Match canonical/configured jail root lexically BEFORE touching the filesystem!
+        for (abs_orig, canon_root) in &roots {
+            if let Some(rel_components) = lexical_strip_jail_prefix(candidate, canon_root)
+                .or_else(|| lexical_strip_jail_prefix(candidate, abs_orig))
+            {
+                if rel_components.is_empty() {
+                    return Err(SandboxPolicyError::PathEscape {
+                        path: raw_path.to_string(),
+                        reason: "cannot target jail root directory itself as a file".into(),
+                    });
+                }
+                return Ok((canon_root.clone(), rel_components));
             }
         }
-        missing_tail.reverse();
 
-        let canon_anc =
-            fs::canonicalize(&ancestor).map_err(|_| SandboxPolicyError::PathEscape {
+        return Err(SandboxPolicyError::PathEscape {
+            path: raw_path.to_string(),
+            reason: "absolute path is outside all configured allow_dirs".into(),
+        });
+    }
+
+    let rel_components: Vec<OsString> = candidate
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    if rel_components.is_empty() {
+        return Err(SandboxPolicyError::PathEscape {
+            path: raw_path.to_string(),
+            reason: "path resolves to empty component list".into(),
+        });
+    }
+
+    Ok((roots[0].1.clone(), rel_components))
+}
+
+fn resolve_jailed_path(
+    allow_dirs: &[PathBuf],
+    raw_path: &str,
+    for_write: bool,
+) -> Result<(PathBuf, PathBuf), SandboxPolicyError> {
+    validate_raw_path_lexical(raw_path)?;
+    let roots = canonicalize_allow_dirs(allow_dirs, raw_path)?;
+
+    let candidate = Path::new(raw_path);
+    let is_abs_or_rooted = candidate.is_absolute()
+        || candidate.has_root()
+        || raw_path.starts_with('/')
+        || raw_path.starts_with('\\');
+
+    if is_abs_or_rooted {
+        if !candidate.is_absolute() {
+            return Err(SandboxPolicyError::PathEscape {
                 path: raw_path.to_string(),
-                reason: "absolute path ancestor cannot be canonicalized".into(),
-            })?;
+                reason: "absolute/rooted path escapes allowed jail directories".into(),
+            });
+        }
 
-        for root in &canon_roots {
-            if let Ok(rel_from_root) = canon_anc.strip_prefix(root) {
-                let mut rel_components: Vec<OsString> = rel_from_root
-                    .components()
-                    .filter_map(|c| match c {
-                        Component::Normal(s) => Some(s.to_os_string()),
-                        _ => None,
-                    })
-                    .collect();
-                rel_components.extend(missing_tail.iter().cloned());
-                let resolved =
-                    verify_components_inside_root(root, &rel_components, raw_path, for_write)?;
-                return Ok((root.clone(), resolved));
+        // AG-06: Match jail root prefix lexically BEFORE any exists()/canonicalize() syscall!
+        for (abs_orig, canon_root) in &roots {
+            if let Some(rel_components) = lexical_strip_jail_prefix(candidate, canon_root)
+                .or_else(|| lexical_strip_jail_prefix(candidate, abs_orig))
+            {
+                let resolved = verify_components_inside_root(
+                    canon_root,
+                    &rel_components,
+                    raw_path,
+                    for_write,
+                )?;
+                return Ok((canon_root.clone(), resolved));
             }
         }
 
@@ -1493,7 +2039,7 @@ fn resolve_jailed_path(
     }
 
     if for_write {
-        let root = &canon_roots[0];
+        let root = &roots[0].1;
         let resolved = verify_components_inside_root(root, &rel_components, raw_path, true)?;
         Ok((root.clone(), resolved))
     } else {
@@ -1501,7 +2047,7 @@ fn resolve_jailed_path(
             path: raw_path.to_string(),
             message: "file not found in allowed jail directories".into(),
         };
-        for root in &canon_roots {
+        for (_, root) in &roots {
             match verify_components_inside_root(root, &rel_components, raw_path, false) {
                 Ok(resolved) => return Ok((root.clone(), resolved)),
                 Err(escape @ SandboxPolicyError::PathEscape { .. }) => return Err(escape),
@@ -1719,11 +2265,17 @@ fn has_unsafe_path_traversal(path_and_query: &str) -> bool {
     }
     let path_only = path_and_query.split('?').next().unwrap_or(path_and_query);
     let path_lower = path_only.to_ascii_lowercase();
-    if path_lower.contains("%2f") || path_lower.contains("%252e") {
+    // AG-35: Reject encoded slash (`%2f`), double/multi-encoding (`%25`), and empty/double slash (`//`)
+    // path segments to eliminate proxy/upstream route-prefix normalization differentials.
+    if path_lower.contains("%2f") || path_lower.contains("%25") || path_only.contains("//") {
         return true;
     }
     let decoded = percent_decode_ascii(path_only);
-    if decoded.contains('\\') || decoded.contains('\0') || decoded.contains("..") {
+    if decoded.contains('\\')
+        || decoded.contains('\0')
+        || decoded.contains("..")
+        || decoded.contains("//")
+    {
         return true;
     }
     decoded.split('/').any(|seg| seg == ".." || seg == ".")
@@ -1766,14 +2318,27 @@ pub fn is_private_or_internal_ip(ip: IpAddr) -> bool {
 
 fn is_private_or_internal_ipv4(v4: Ipv4Addr) -> bool {
     let o = v4.octets();
-    // Loopback (127.0.0.0/8), RFC 1918 private (10/8, 172.16/12, 192.168/16),
-    // link-local / cloud metadata (169.254.0.0/16), "this network" / unspecified (0.0.0.0/8),
-    // CGNAT (100.64.0.0/10), multicast (224.0.0.0/4), broadcast / reserved (240.0.0.0/4).
+    // RFC 6890 non-globally-reachable IPv4 blocks:
+    // - 0.0.0.0/8 ("this network" / unspecified)
+    // - 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 (RFC 1918 private)
+    // - 100.64.0.0/10 (RFC 6598 CGNAT)
+    // - 127.0.0.0/8 (loopback)
+    // - 169.254.0.0/16 (link-local / cloud metadata)
+    // - 192.0.0.0/24 (IETF Protocol Assignments)
+    // - 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24 (TEST-NET-1/2/3, RFC 5737)
+    // - 192.88.99.0/24 (deprecated 6to4 Relay Anycast, RFC 7526)
+    // - 198.18.0.0/15 (Benchmarking, RFC 2544)
+    // - 224.0.0.0/4 (multicast), 240.0.0.0/4 (reserved), 255.255.255.255/32 (broadcast)
     v4.is_loopback()
         || v4.is_private()
         || v4.is_link_local()
         || o[0] == 0
         || (o[0] == 100 && (o[1] & 0xC0) == 64)
+        || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99)
+        || (o[0] == 198 && (o[1] & 0xFE) == 18)
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
         || v4.is_multicast()
         || v4.is_broadcast()
         || o[0] >= 240
@@ -1802,6 +2367,35 @@ fn is_private_or_internal_ipv6(v6: Ipv6Addr) -> bool {
     if (segs[0] & 0xFFC0) == 0xFEC0 {
         return true;
     }
+    // RFC 6890 non-globally-reachable / tunneling IPv6 ranges (AG-27):
+    // - 100::/64 (Discard-Only, RFC 6666)
+    if segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 {
+        return true;
+    }
+    // - 64:ff9b:1::/48 (Local-Use IPv4/IPv6 Translation, RFC 8215)
+    if segs[0] == 0x0064 && segs[1] == 0xFF9B && segs[2] == 0x0001 {
+        return true;
+    }
+    // - 2002::/16 (6to4 tunneling, RFC 3056)
+    if segs[0] == 0x2002 {
+        return true;
+    }
+    // - 2001::/32 (Teredo tunneling, RFC 4380)
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        return true;
+    }
+    // - 2001:2::/48 (Benchmarking, RFC 5180)
+    if segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000 {
+        return true;
+    }
+    // - 2001:10::/28 (Deprecated ORCHID, RFC 4843) & 2001:20::/28 (ORCHIDv2, RFC 7343)
+    if segs[0] == 0x2001 && ((segs[1] & 0xFFF0) == 0x0010 || (segs[1] & 0xFFF0) == 0x0020) {
+        return true;
+    }
+    // - 2001:db8::/32 (Documentation, RFC 3849)
+    if segs[0] == 0x2001 && segs[1] == 0x0DB8 {
+        return true;
+    }
     // NAT64 well-known prefix 64:ff9b::/96 embedding an IPv4 address in the low 32 bits
     if segs[0] == 0x0064 && segs[1] == 0xFF9B && segs[2..6] == [0, 0, 0, 0] {
         let embedded = Ipv4Addr::new(
@@ -1828,16 +2422,54 @@ fn is_private_or_internal_ipv6(v6: Ipv6Addr) -> bool {
 fn resolve_and_validate_addrs(
     url: &ParsedHttpUrl,
     block_private_ips: bool,
+    deadline: Instant,
+    timeout_ms: u64,
 ) -> Result<Vec<SocketAddr>, SandboxPolicyError> {
     let addrs: Vec<SocketAddr> = if let Ok(ip) = url.host.parse::<IpAddr>() {
         vec![SocketAddr::new(ip, url.port)]
     } else {
-        (url.host.as_str(), url.port)
-            .to_socket_addrs()
+        // AG-27: Enforce HTTP deadline across blocking OS DNS resolution.
+        let rem = remaining_or_timeout(deadline, &url.canonical_host_port, timeout_ms)?;
+        let host = url.host.clone();
+        let port = url.port;
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("axiom-dns-resolve".to_string())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let res = (host.as_str(), port)
+                    .to_socket_addrs()
+                    .map(|it| it.collect::<Vec<SocketAddr>>());
+                let _ = tx.send(res);
+            })
             .map_err(|e| SandboxPolicyError::HttpTransportError {
-                message: format!("failed to resolve '{}': {e}", url.canonical_host_port),
-            })?
-            .collect()
+                message: format!(
+                    "failed to spawn DNS resolver for '{}': {e}",
+                    url.canonical_host_port
+                ),
+            })?;
+        match rx.recv_timeout(rem) {
+            Ok(Ok(resolved)) => resolved,
+            Ok(Err(e)) => {
+                return Err(SandboxPolicyError::HttpTransportError {
+                    message: format!("failed to resolve '{}': {e}", url.canonical_host_port),
+                });
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(SandboxPolicyError::HttpTimeout {
+                    host_port: url.canonical_host_port.clone(),
+                    timeout_ms,
+                });
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(SandboxPolicyError::HttpTransportError {
+                    message: format!(
+                        "DNS resolver channel disconnected for '{}'",
+                        url.canonical_host_port
+                    ),
+                });
+            }
+        }
     };
     if addrs.is_empty() {
         return Err(SandboxPolicyError::HttpTransportError {
@@ -1862,8 +2494,77 @@ fn resolve_and_validate_addrs(
 
 struct ResolvedSecretHeader {
     header_name: String,
-    header_value: String,
+    header_value: Zeroizing<String>,
+    raw_secret: Zeroizing<String>,
     audit_label: String,
+}
+
+fn percent_encode_rfc3986(s: &str, uppercase: bool) -> String {
+    let hex: &[u8; 16] = if uppercase {
+        b"0123456789ABCDEF"
+    } else {
+        b"0123456789abcdef"
+    };
+    let mut out = String::with_capacity(s.len() * 3);
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(hex[(b >> 4) as usize] as char);
+            out.push(hex[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn scrub_text_with_secrets(text: &str, secrets: &[Zeroizing<String>]) -> String {
+    if secrets.is_empty() || text.is_empty() {
+        return text.to_string();
+    }
+    const REDACTED: &str = "[REDACTED_SECRET]";
+    let mut out = text.to_string();
+    for secret in secrets {
+        let s = secret.as_str();
+        if s.is_empty() {
+            continue;
+        }
+        if out.contains(s) {
+            out = out.replace(s, REDACTED);
+        }
+        let url_upper = percent_encode_rfc3986(s, true);
+        if url_upper != s && out.contains(&url_upper) {
+            out = out.replace(&url_upper, REDACTED);
+        }
+        let url_lower = percent_encode_rfc3986(s, false);
+        if url_lower != s && url_lower != url_upper && out.contains(&url_lower) {
+            out = out.replace(&url_lower, REDACTED);
+        }
+        if s.len() >= 4 {
+            let b64_std = base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
+            if out.contains(&b64_std) {
+                out = out.replace(&b64_std, REDACTED);
+            }
+            let b64_std_nopad =
+                base64::engine::general_purpose::STANDARD_NO_PAD.encode(s.as_bytes());
+            if b64_std_nopad != b64_std && out.contains(&b64_std_nopad) {
+                out = out.replace(&b64_std_nopad, REDACTED);
+            }
+            let b64_url = base64::engine::general_purpose::URL_SAFE.encode(s.as_bytes());
+            if b64_url != b64_std && out.contains(&b64_url) {
+                out = out.replace(&b64_url, REDACTED);
+            }
+            let b64_url_nopad =
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s.as_bytes());
+            if b64_url_nopad != b64_url
+                && b64_url_nopad != b64_std_nopad
+                && out.contains(&b64_url_nopad)
+            {
+                out = out.replace(&b64_url_nopad, REDACTED);
+            }
+        }
+    }
+    out
 }
 
 fn is_http_token_byte(b: u8) -> bool {
@@ -1948,12 +2649,13 @@ fn resolve_secret_headers(
             });
         }
 
-        let env_val =
+        let env_val = Zeroizing::new(
             std::env::var(env_var).map_err(|_| SandboxPolicyError::HttpTransportError {
                 message: format!(
                     "secret binding '{header_name}' failed: environment variable '{env_var}' is not set"
                 ),
-            })?;
+            })?,
+        );
 
         if env_val.is_empty() {
             return Err(SandboxPolicyError::HttpTransportError {
@@ -1971,13 +2673,15 @@ fn resolve_secret_headers(
             });
         }
 
-        let mut header_value = String::with_capacity(binding.value_prefix.len() + env_val.len());
+        let mut header_value =
+            Zeroizing::new(String::with_capacity(binding.value_prefix.len() + env_val.len()));
         header_value.push_str(&binding.value_prefix);
         header_value.push_str(&env_val);
 
         out.push(ResolvedSecretHeader {
             header_name: header_name.to_string(),
             header_value,
+            raw_secret: env_val,
             audit_label: format!("{header_name} via env:{env_var}"),
         });
     }
@@ -1991,9 +2695,11 @@ fn build_tls_client_config(
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
     if let Some(pem_bytes) = custom_ca_pem {
-        let mut cursor = io::Cursor::new(pem_bytes);
+        use rustls_pki_types::pem::PemObject;
+        use rustls_pki_types::CertificateDer;
+
         let mut added = 0usize;
-        for cert_res in rustls_pemfile::certs(&mut cursor) {
+        for cert_res in CertificateDer::pem_slice_iter(pem_bytes) {
             let cert = cert_res.map_err(|e| SandboxPolicyError::HttpTransportError {
                 message: format!("invalid custom_ca_pem certificate: {e}"),
             })?;
@@ -2195,16 +2901,25 @@ fn execute_single_http11_request(
     timeout_ms: u64,
     max_response_bytes: usize,
     applied_secret_labels: &mut Vec<String>,
+    tracked_secrets: &mut Vec<Zeroizing<String>>,
 ) -> Result<(u16, BTreeMap<String, String>, String), SandboxPolicyError> {
     let _ = remaining_or_timeout(deadline, &url.canonical_host_port, timeout_ms)?;
 
-    // 1. Resolve DNS once and validate EVERY resolved IP against SSRF private-IP blocks
-    //    BEFORE connecting or resolving any secret credentials (zero DNS-rebinding TOCTOU).
-    let addrs = resolve_and_validate_addrs(url, policy.block_private_ips)?;
+    // 1. Resolve DNS once within deadline and validate EVERY resolved IP against RFC 6890
+    //    SSRF blocks BEFORE connecting or resolving any secret credentials.
+    let addrs = resolve_and_validate_addrs(url, policy.block_private_ips, deadline, timeout_ms)?;
 
     // 2. Evaluate & validate matching Zero-Secret Host Credential Broker bindings for the
     //    CURRENT validated URL only (never reused across redirects unless re-matched).
     let secret_headers = resolve_secret_headers(&policy.secret_bindings, url)?;
+    for sh in &secret_headers {
+        if !tracked_secrets
+            .iter()
+            .any(|existing| existing.as_str() == sh.raw_secret.as_str())
+        {
+            tracked_secrets.push(sh.raw_secret.clone());
+        }
+    }
 
     // 3. Connect directly to the validated SocketAddr(s).
     let mut tcp_stream = None;
@@ -2234,7 +2949,7 @@ fn execute_single_http11_request(
     let _ = tcp_stream.set_write_timeout(Some(io_rem));
     let _ = tcp_stream.set_read_timeout(Some(io_rem));
 
-    // 4. Wrap in pure-Rust TLS 1.3 (`rustls`) if scheme is `https`, completing the TLS
+    // 4. Wrap in pure-Rust TLS (`rustls`) if scheme is `https`, completing the TLS
     //    handshake and certificate verification BEFORE transmitting or auditing secrets.
     let mut stream = if url.scheme == "https" {
         let tls_config = build_tls_client_config(policy.custom_ca_pem.as_deref())?;
@@ -2264,12 +2979,13 @@ fn execute_single_http11_request(
         HttpTransport::Plain(tcp_stream)
     };
 
-    // 5. Serialize request & inject host-side secret headers (recording ONLY safe labels).
-    let mut req = format!(
-        "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AXIOM-WASI-Sandbox/0.7\r\nAccept: */*\r\nConnection: close\r\n",
+    // 5. Serialize request & inject host-side secret headers (recording ONLY safe labels;
+    //    zeroizing serialized request buffer immediately after transmission).
+    let mut req = Zeroizing::new(format!(
+        "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AXIOM-WASI-Sandbox/0.7\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
         url.path_and_query,
         url.http_host_header()
-    );
+    ));
     for sh in &secret_headers {
         req.push_str(&sh.header_name);
         req.push_str(": ");
@@ -2355,14 +3071,88 @@ fn execute_single_http11_request(
             message: format!("invalid HTTP status code '{code_str}'"),
         })?;
 
+    // AG-35: Strict HTTP/1.1 header framing validation — reject malformed lines, conflicting
+    // duplicate Content-Length / Transfer-Encoding / Location headers, and TE+CL smuggling.
     let mut headers = BTreeMap::new();
+    let mut content_length_val: Option<usize> = None;
+    let mut has_transfer_encoding = false;
+    let mut is_chunked = false;
+    let mut location_count = 0usize;
+
     for line in lines {
         if line.is_empty() {
             continue;
         }
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return Err(SandboxPolicyError::HttpTransportError {
+                message: "obsolete folded HTTP header line (obs-fold) rejected".into(),
+            });
         }
+        let Some((k, v)) = line.split_once(':') else {
+            return Err(SandboxPolicyError::HttpTransportError {
+                message: "malformed HTTP response header missing ':'".into(),
+            });
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().to_string();
+        if key.is_empty() || !key.bytes().all(is_http_token_byte) {
+            return Err(SandboxPolicyError::HttpTransportError {
+                message: format!("invalid HTTP response header name '{key}'"),
+            });
+        }
+
+        if key == "content-length" {
+            for part in val.split(',') {
+                let parsed = part.trim().parse::<usize>().map_err(|_| {
+                    SandboxPolicyError::HttpTransportError {
+                        message: format!("invalid Content-Length header '{val}'"),
+                    }
+                })?;
+                if let Some(prev) = content_length_val {
+                    if prev != parsed {
+                        return Err(SandboxPolicyError::HttpTransportError {
+                            message: "conflicting duplicate Content-Length headers".into(),
+                        });
+                    }
+                } else {
+                    content_length_val = Some(parsed);
+                }
+            }
+        } else if key == "transfer-encoding" {
+            if has_transfer_encoding {
+                return Err(SandboxPolicyError::HttpTransportError {
+                    message: "duplicate Transfer-Encoding headers rejected".into(),
+                });
+            }
+            has_transfer_encoding = true;
+            let tokens: Vec<String> = val
+                .split(',')
+                .map(|t| t.trim().to_ascii_lowercase())
+                .filter(|t| !t.is_empty())
+                .collect();
+            if tokens.as_slice() == ["chunked"] {
+                is_chunked = true;
+            } else {
+                return Err(SandboxPolicyError::HttpTransportError {
+                    message: format!("unsupported or conflicting Transfer-Encoding '{val}'"),
+                });
+            }
+        } else if key == "location" {
+            location_count += 1;
+            if location_count > 1 {
+                return Err(SandboxPolicyError::HttpTransportError {
+                    message: "duplicate Location headers in HTTP response rejected".into(),
+                });
+            }
+        }
+
+        headers.insert(key, val);
+    }
+
+    if has_transfer_encoding && content_length_val.is_some() {
+        return Err(SandboxPolicyError::HttpTransportError {
+            message: "conflicting Transfer-Encoding and Content-Length headers rejected".into(),
+        });
     }
 
     // For 3xx redirects, skip reading body and return headers immediately so redirect allowlist
@@ -2372,24 +3162,12 @@ fn execute_single_http11_request(
     }
 
     let initial_body_bytes = &raw_buf[header_end + 4..];
-    let is_chunked = headers
-        .get("transfer-encoding")
-        .map(|v| v.to_ascii_lowercase().contains("chunked"))
-        .unwrap_or(false);
 
     let body_bytes = if is_chunked {
-        let mut wire_body = initial_body_bytes.to_vec();
-        let wire_cap = max_response_bytes.saturating_add(MAX_HTTP_HEADER_BYTES);
-        loop {
-            if wire_body.len() > wire_cap {
-                return Err(SandboxPolicyError::ResponseTooLarge {
-                    bytes: wire_body.len(),
-                    max_bytes: max_response_bytes,
-                });
-            }
-            if let Some(decoded) = try_decode_chunked(&wire_body, max_response_bytes)? {
-                break decoded;
-            }
+        // AG-35: Streaming O(N) chunked transfer-encoding decoder with bounded line/trailer caps.
+        let mut decoder = ChunkedDecoder::new(max_response_bytes);
+        decoder.feed(initial_body_bytes)?;
+        while !decoder.is_done() {
             let step_rem = remaining_or_timeout(deadline, &url.canonical_host_port, timeout_ms)?;
             let _ = stream.set_read_timeout(Some(step_rem));
             let n = stream
@@ -2400,16 +3178,10 @@ fn execute_single_http11_request(
                     message: "unexpected EOF while decoding chunked HTTP body".into(),
                 });
             }
-            wire_body.extend_from_slice(&chunk[..n]);
+            decoder.feed(&chunk[..n])?;
         }
-    } else if let Some(cl_raw) = headers.get("content-length") {
-        let expected_len =
-            cl_raw
-                .trim()
-                .parse::<usize>()
-                .map_err(|_| SandboxPolicyError::HttpTransportError {
-                    message: format!("invalid Content-Length header '{cl_raw}'"),
-                })?;
+        decoder.into_bytes()
+    } else if let Some(expected_len) = content_length_val {
         if expected_len > max_response_bytes {
             return Err(SandboxPolicyError::ResponseTooLarge {
                 bytes: expected_len,
@@ -2427,7 +3199,13 @@ fn execute_single_http11_request(
                 .read(&mut chunk[..need])
                 .map_err(|e| map_io_err(e, &url.canonical_host_port, timeout_ms))?;
             if n == 0 {
-                break;
+                return Err(SandboxPolicyError::HttpTransportError {
+                    message: format!(
+                        "unexpected EOF: truncated HTTP body (received {} of {} Content-Length bytes)",
+                        out.len(),
+                        expected_len
+                    ),
+                });
             }
             out.extend_from_slice(&chunk[..n]);
         }
@@ -2470,59 +3248,171 @@ fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn try_decode_chunked(
-    raw: &[u8],
+const MAX_CHUNK_SIZE_LINE_BYTES: usize = 4096;
+
+enum ChunkedState {
+    ReadSizeLine,
+    ReadPayload { remaining: usize },
+    ReadPayloadCr,
+    ReadPayloadLf,
+    ReadTrailerLineStart,
+    ReadTrailerLineBody,
+    ReadFinalLf,
+    Done,
+}
+
+struct ChunkedDecoder {
+    state: ChunkedState,
     max_response_bytes: usize,
-) -> Result<Option<Vec<u8>>, SandboxPolicyError> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    loop {
-        let Some(rel_crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
-            return Ok(None);
-        };
-        let size_line = std::str::from_utf8(&raw[pos..pos + rel_crlf]).map_err(|_| {
-            SandboxPolicyError::HttpTransportError {
-                message: "non-UTF-8 chunk size line".into(),
-            }
-        })?;
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| {
-            SandboxPolicyError::HttpTransportError {
-                message: format!("invalid chunk size '{size_hex}'"),
-            }
-        })?;
-        pos += rel_crlf + 2;
+    line_buf: Vec<u8>,
+    trailer_bytes: usize,
+    out: Vec<u8>,
+}
 
-        if chunk_len == 0 {
-            if raw.len() < pos + 2 {
-                return Ok(None);
+impl ChunkedDecoder {
+    fn new(max_response_bytes: usize) -> Self {
+        Self {
+            state: ChunkedState::ReadSizeLine,
+            max_response_bytes,
+            line_buf: Vec::new(),
+            trailer_bytes: 0,
+            out: Vec::new(),
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        matches!(self.state, ChunkedState::Done)
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.out
+    }
+
+    fn feed(&mut self, mut input: &[u8]) -> Result<(), SandboxPolicyError> {
+        while !input.is_empty() && !self.is_done() {
+            match self.state {
+                ChunkedState::ReadSizeLine => {
+                    let b = input[0];
+                    input = &input[1..];
+                    self.line_buf.push(b);
+                    if self.line_buf.len() > MAX_CHUNK_SIZE_LINE_BYTES {
+                        return Err(SandboxPolicyError::HttpTransportError {
+                            message: "chunk size line exceeds maximum length".into(),
+                        });
+                    }
+                    if self.line_buf.ends_with(b"\r\n") {
+                        let line_bytes = &self.line_buf[..self.line_buf.len() - 2];
+                        let size_line = std::str::from_utf8(line_bytes).map_err(|_| {
+                            SandboxPolicyError::HttpTransportError {
+                                message: "non-UTF-8 chunk size line".into(),
+                            }
+                        })?;
+                        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+                        if size_hex.is_empty() {
+                            return Err(SandboxPolicyError::HttpTransportError {
+                                message: "empty chunk size line".into(),
+                            });
+                        }
+                        let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| {
+                            SandboxPolicyError::HttpTransportError {
+                                message: format!("invalid chunk size '{size_hex}'"),
+                            }
+                        })?;
+                        self.line_buf.clear();
+                        if chunk_len == 0 {
+                            self.state = ChunkedState::ReadTrailerLineStart;
+                        } else {
+                            let next_total = self.out.len().saturating_add(chunk_len);
+                            if next_total > self.max_response_bytes {
+                                return Err(SandboxPolicyError::ResponseTooLarge {
+                                    bytes: next_total,
+                                    max_bytes: self.max_response_bytes,
+                                });
+                            }
+                            self.state = ChunkedState::ReadPayload {
+                                remaining: chunk_len,
+                            };
+                        }
+                    }
+                }
+                ChunkedState::ReadPayload { remaining } => {
+                    let take = remaining.min(input.len());
+                    self.out.extend_from_slice(&input[..take]);
+                    input = &input[take..];
+                    let left = remaining - take;
+                    if left == 0 {
+                        self.state = ChunkedState::ReadPayloadCr;
+                    } else {
+                        self.state = ChunkedState::ReadPayload { remaining: left };
+                    }
+                }
+                ChunkedState::ReadPayloadCr => {
+                    let b = input[0];
+                    input = &input[1..];
+                    if b != b'\r' {
+                        return Err(SandboxPolicyError::HttpTransportError {
+                            message: "missing CR terminator after chunk payload".into(),
+                        });
+                    }
+                    self.state = ChunkedState::ReadPayloadLf;
+                }
+                ChunkedState::ReadPayloadLf => {
+                    let b = input[0];
+                    input = &input[1..];
+                    if b != b'\n' {
+                        return Err(SandboxPolicyError::HttpTransportError {
+                            message: "missing LF terminator after chunk payload".into(),
+                        });
+                    }
+                    self.state = ChunkedState::ReadSizeLine;
+                }
+                ChunkedState::ReadTrailerLineStart => {
+                    let b = input[0];
+                    input = &input[1..];
+                    self.trailer_bytes = self.trailer_bytes.saturating_add(1);
+                    if self.trailer_bytes > MAX_HTTP_HEADER_BYTES {
+                        return Err(SandboxPolicyError::ResponseTooLarge {
+                            bytes: self.trailer_bytes,
+                            max_bytes: MAX_HTTP_HEADER_BYTES,
+                        });
+                    }
+                    if b == b'\r' {
+                        self.state = ChunkedState::ReadFinalLf;
+                    } else {
+                        self.line_buf.clear();
+                        self.line_buf.push(b);
+                        self.state = ChunkedState::ReadTrailerLineBody;
+                    }
+                }
+                ChunkedState::ReadTrailerLineBody => {
+                    let b = input[0];
+                    input = &input[1..];
+                    self.trailer_bytes = self.trailer_bytes.saturating_add(1);
+                    if self.trailer_bytes > MAX_HTTP_HEADER_BYTES {
+                        return Err(SandboxPolicyError::ResponseTooLarge {
+                            bytes: self.trailer_bytes,
+                            max_bytes: MAX_HTTP_HEADER_BYTES,
+                        });
+                    }
+                    self.line_buf.push(b);
+                    if self.line_buf.ends_with(b"\r\n") {
+                        self.line_buf.clear();
+                        self.state = ChunkedState::ReadTrailerLineStart;
+                    }
+                }
+                ChunkedState::ReadFinalLf => {
+                    let b = input[0];
+                    input = &input[1..];
+                    if b != b'\n' {
+                        return Err(SandboxPolicyError::HttpTransportError {
+                            message: "malformed chunked terminator missing final LF".into(),
+                        });
+                    }
+                    self.state = ChunkedState::Done;
+                }
+                ChunkedState::Done => break,
             }
-            return Ok(Some(out));
         }
-
-        let next_total = out.len().saturating_add(chunk_len);
-        if next_total > max_response_bytes {
-            return Err(SandboxPolicyError::ResponseTooLarge {
-                bytes: next_total,
-                max_bytes: max_response_bytes,
-            });
-        }
-
-        let Some(chunk_end) = pos.checked_add(chunk_len).and_then(|e| e.checked_add(2)) else {
-            return Err(SandboxPolicyError::ResponseTooLarge {
-                bytes: usize::MAX,
-                max_bytes: max_response_bytes,
-            });
-        };
-        if raw.len() < chunk_end {
-            return Ok(None);
-        }
-        if &raw[pos + chunk_len..chunk_end] != b"\r\n" {
-            return Err(SandboxPolicyError::HttpTransportError {
-                message: "missing CRLF terminator after chunk payload".into(),
-            });
-        }
-        out.extend_from_slice(&raw[pos..pos + chunk_len]);
-        pos = chunk_end;
+        Ok(())
     }
 }

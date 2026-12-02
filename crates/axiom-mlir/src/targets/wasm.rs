@@ -12,8 +12,8 @@ use crate::passes::wire_to_axiom::{
     is_wasm_mem_intrinsic, is_word_mem_intrinsic, split_wasm_import_symbol,
 };
 use crate::targets::wasm_v70_runtime::{
-    emit_wat_v70_runtime, emit_wat_wasi_imports, format_wat_data_bytes, WASM_V70_RODATA_BASE,
-    WASM_V70_RODATA_LIMIT,
+    emit_wat_v70_runtime, emit_wat_wasi_imports, format_wat_data_bytes, WASM_V70_HDR_TABLE_BASE,
+    WASM_V70_MAX_STATIC_HDR_SLOTS, WASM_V70_RODATA_BASE, WASM_V70_RODATA_LIMIT,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
@@ -95,7 +95,7 @@ struct FuncEmitCtx<'a> {
     has_alloca: bool,
     ret_wat_ty: Option<&'static str>,
     uses_v70: bool,
-    rodata_strings: &'a HashMap<String, (u32, u32)>,
+    rodata_strings: &'a HashMap<String, (u32, u32, u32)>,
 }
 
 impl<'a> FuncEmitCtx<'a> {
@@ -236,16 +236,22 @@ pub fn emit_wasm(module: &MlirModule) -> Result<(Vec<u8>, Option<String>), MlirE
     let uses_v70 = module_uses_v70_wasm(module);
     let uses_multi_slices = module_uses_multi_slices_wasm(module) || uses_v70;
     let mut used_wasi: BTreeSet<&'static str> = BTreeSet::new();
-    let mut rodata_strings: HashMap<String, (u32, u32)> = HashMap::new();
-    let mut rodata_segments: Vec<(u32, String)> = Vec::new();
+    let mut rodata_strings: HashMap<String, (u32, u32, u32)> = HashMap::new();
+    let mut rodata_segments: Vec<(u32, u32, String)> = Vec::new();
+    let mut next_hdr_slot: u32 = 1;
     if uses_v70 {
         collect_used_wasi_imports(&module.body, &mut used_wasi);
+        // Reserve slot 1 for the canonical empty static string literal `""`.
+        rodata_strings.insert(String::new(), (WASM_V70_RODATA_BASE, 0, next_hdr_slot));
+        rodata_segments.push((next_hdr_slot, WASM_V70_RODATA_BASE, String::new()));
+        next_hdr_slot += 1;
         let mut next_rodata = WASM_V70_RODATA_BASE;
         collect_rodata_strings(
             &module.body,
             &mut rodata_strings,
             &mut rodata_segments,
             &mut next_rodata,
+            &mut next_hdr_slot,
         )?;
         emit_wat_wasi_imports(&mut wat, &used_wasi);
     }
@@ -271,9 +277,11 @@ pub fn emit_wasm(module: &MlirModule) -> Result<(Vec<u8>, Option<String>), MlirE
         writeln!(wat, "  (global $__slice_wp (mut i32) (i32.const 65536))").unwrap();
     }
     if uses_v70 {
-        writeln!(wat, "  (global $__v70_hdr_next (mut i32) (i32.const 1))").unwrap();
+        writeln!(wat, "  (global $__v70_hdr_base i32 (i32.const {next_hdr_slot}))").unwrap();
+        writeln!(wat, "  (global $__v70_hdr_next (mut i32) (i32.const {next_hdr_slot}))").unwrap();
         writeln!(wat, "  (global $__v70_reg_sp (mut i32) (i32.const 1024))").unwrap();
-        for (off, s) in &rodata_segments {
+        let mut static_hdr_bytes = Vec::with_capacity(rodata_segments.len() * 16);
+        for (_slot, off, s) in &rodata_segments {
             if !s.is_empty() {
                 writeln!(
                     wat,
@@ -282,7 +290,18 @@ pub fn emit_wasm(module: &MlirModule) -> Result<(Vec<u8>, Option<String>), MlirE
                 )
                 .unwrap();
             }
+            static_hdr_bytes.extend_from_slice(&off.to_le_bytes());
+            static_hdr_bytes.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            static_hdr_bytes.extend_from_slice(&0u32.to_le_bytes());
+            static_hdr_bytes.extend_from_slice(&2u32.to_le_bytes());
         }
+        writeln!(
+            wat,
+            "  (data (i32.const {}) {})",
+            WASM_V70_HDR_TABLE_BASE + 16,
+            format_wat_data_bytes(&static_hdr_bytes)
+        )
+        .unwrap();
     }
 
     // 3. Emit typed local helper stubs ONLY for internal/non-import callees in deterministic BTreeMap order
@@ -904,9 +923,10 @@ fn collect_used_wasi_imports(region: &MlirRegion, used: &mut BTreeSet<&'static s
 
 fn collect_rodata_strings(
     region: &MlirRegion,
-    map: &mut HashMap<String, (u32, u32)>,
-    segments: &mut Vec<(u32, String)>,
+    map: &mut HashMap<String, (u32, u32, u32)>,
+    segments: &mut Vec<(u32, u32, String)>,
     next_offset: &mut u32,
+    next_slot: &mut u32,
 ) -> Result<(), MlirError> {
     for block in &region.blocks {
         for op in &block.ops {
@@ -928,14 +948,21 @@ fn collect_rodata_strings(
                                 "Static string rodata ({end} B) exceeds 60 KiB Wasm rodata segment"
                             )));
                         }
-                        map.insert(s.clone(), (off, byte_len));
-                        segments.push((off, s.clone()));
+                        let slot = *next_slot;
+                        if slot >= WASM_V70_MAX_STATIC_HDR_SLOTS {
+                            return Err(MlirError::Wasm(format!(
+                                "Static string literal count ({slot}) exceeds {WASM_V70_MAX_STATIC_HDR_SLOTS} static StrHeader slots"
+                            )));
+                        }
+                        map.insert(s.clone(), (off, byte_len, slot));
+                        segments.push((slot, off, s.clone()));
                         *next_offset = end;
+                        *next_slot = slot + 1;
                     }
                 }
             }
             for nested in &op.regions {
-                collect_rodata_strings(nested, map, segments, next_offset)?;
+                collect_rodata_strings(nested, map, segments, next_offset, next_slot)?;
             }
         }
     }
@@ -1298,7 +1325,7 @@ fn emit_wat_func(
     func_op: &MlirOp,
     uses_word_mem: bool,
     uses_v70: bool,
-    rodata_strings: &HashMap<String, (u32, u32)>,
+    rodata_strings: &HashMap<String, (u32, u32, u32)>,
     callee_sigs: &HashMap<String, Vec<&'static str>>,
 ) -> Result<(), MlirError> {
     let func_name = func_op
@@ -1567,17 +1594,15 @@ fn emit_wat_op(wat: &mut String, op: &MlirOp, ctx: &FuncEmitCtx<'_>) -> Result<(
             if ctx.uses_v70
                 && matches!(res_info, Some((_, MlirType::Custom(t))) if t == "!axiom.str")
             {
-                let (off, len) = match op.get_attr("value") {
+                let hdr_slot = match op.get_attr("value") {
                     Some(MlirAttr::String(s)) => ctx
                         .rodata_strings
                         .get(s)
-                        .copied()
-                        .unwrap_or((WASM_V70_RODATA_BASE, 0)),
-                    _ => (WASM_V70_RODATA_BASE, 0),
+                        .map(|&(_, _, slot)| slot)
+                        .unwrap_or(1),
+                    _ => 1,
                 };
-                writeln!(wat, "    (i32.const {off})").unwrap();
-                writeln!(wat, "    (i32.const {len})").unwrap();
-                writeln!(wat, "    (call $__v70_str_from_rodata)").unwrap();
+                writeln!(wat, "    (i64.const {hdr_slot})").unwrap();
                 if let Some((MlirValue::Ssa(id), _)) = res_info {
                     writeln!(wat, "    (local.set $s{id})").unwrap();
                 }

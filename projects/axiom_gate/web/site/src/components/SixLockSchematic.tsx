@@ -7,7 +7,7 @@ import {
 } from "../data/siteData";
 
 interface SixLockSchematicProps {
-  /** Enables the integrated 6-scenario hardware bezel switcher (used in the Hero stage). */
+  /** Enables the integrated 6-scenario interactive bezel switcher (used in the Hero stage). */
   interactiveScenarios?: boolean;
   /** Controlled trace mode (used inside the Red-Team Workbench). */
   blockedLock?: number | null;
@@ -239,14 +239,14 @@ export function SixLockSchematic({
   return (
     <div
       className={`interlock-bench${compact ? " is-compact" : ""}`}
-      aria-label="AXIOM Gate Living 6-Lock Hardware Interlock"
+      aria-label="AXIOM Gate 6-Lock Fail-Closed Execution Interlock"
     >
       {interactiveScenarios && (
         <div className="interlock-bezel-bar">
           <div
             className="hsm-segmented"
             role="radiogroup"
-            aria-label="Live hardware interlock trace scenarios"
+            aria-label="Simulated execution interlock trace scenarios"
           >
             {HERO_TRACE_SCENARIOS.map((sc) => (
               <button
@@ -307,13 +307,13 @@ export function SixLockSchematic({
         </div>
       </div>
 
-      {/* Animated SVG Hardware Conduit */}
+      {/* Animated SVG Execution Conduit */}
       <div className="interlock-svg-wrap">
         <svg
           className="interlock-svg"
           viewBox={`0 0 ${TOTAL_W} 208`}
           role="img"
-          aria-label="Animated 6-lock security conduit from Untrusted AI through Signed Policy, Frozen TCB, Hash Pin, Wasm Jail, Secret Broker, and Signed Receipt"
+          aria-label="Animated 6-lock fail-closed software security conduit from Untrusted AI through Signed Policy, Frozen TCB, Hash Pin, Schema and Rate Limit, Wasm and Secret Broker, and Signed Receipt"
         >
           <defs>
             <pattern
@@ -432,7 +432,7 @@ export function SixLockSchematic({
             </g>
           )}
 
-          {/* 7 Hardware Chambers */}
+          {/* 7 Fail-Closed Execution Stages */}
           {SIX_LOCK_STAGES.map((stage, idx) => {
             const x = START_X + idx * (BOX_W + GAP);
             const state = getStageVisualState(stage.id);

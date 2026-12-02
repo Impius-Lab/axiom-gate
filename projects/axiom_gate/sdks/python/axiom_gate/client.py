@@ -7,14 +7,18 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
-import shutil
+import queue
 import subprocess
-import sys
 import threading
+import time
 from typing import Any, Mapping, Sequence
+
+from .cli import GATE_EXE, resolve_native_gate_binary
 
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
+DEFAULT_RPC_TIMEOUT_S = 30.0
+CLIENT_VERSION = "0.1.1"
 
 
 class AxiomGateError(RuntimeError):
@@ -90,60 +94,24 @@ def resolve_axiom_binary(
     axiom_bin: str | os.PathLike[str] | None = None,
     search_from: str | os.PathLike[str] | None = None,
 ) -> str:
-    """Resolves the `axiom-gate` (preferred) or `axiom` release binary path deterministically
-    without debug fallback.
+    """Resolves the native `axiom-gate` (preferred) or `axiom` binary path deterministically
+    without untrusted CWD/ancestor hijacking or shim recursion.
+
+    Resolution order:
+      1. Explicit `axiom_bin` argument
+      2. `AXIOM_GATE_BIN` / `AXIOM_BIN` environment variable
+      3. Local workspace `target/release` ONLY when `AXIOM_GATE_DEV_WORKSPACE=1`
+      4. `~/.axiom-gate/bin/axiom-gate(.exe)`
+      5. Native executable on `PATH` (skipping Python/npm/shell shims)
     """
-    if axiom_bin is not None:
-        explicit = Path(axiom_bin)
-        if explicit.is_file():
-            return str(explicit.resolve())
-        found = shutil.which(str(axiom_bin))
-        if found:
-            return found
-        return str(explicit)
-
-    for env_var in ("AXIOM_GATE_BIN", "AXIOM_BIN"):
-        env_bin = os.environ.get(env_var, "").strip()
-        if env_bin:
-            env_path = Path(env_bin)
-            if env_path.is_file():
-                return str(env_path.resolve())
-            found = shutil.which(env_bin)
-            if found:
-                return found
-
-    exe_names = (
-        ("axiom-gate.exe", "axiom.exe")
-        if sys.platform.startswith("win")
-        else ("axiom-gate", "axiom")
-    )
-    roots: list[Path] = []
-    if search_from is not None:
-        roots.append(Path(search_from).resolve())
-    roots.append(Path.cwd().resolve())
-    roots.append(Path(__file__).resolve().parent)
-
-    seen: set[Path] = set()
-    for base in roots:
-        for candidate_dir in (base, *base.parents):
-            if candidate_dir in seen:
-                continue
-            seen.add(candidate_dir)
-            for exe_name in exe_names:
-                release_bin = candidate_dir / "target" / "release" / exe_name
-                if release_bin.is_file():
-                    return str(release_bin)
-
-    cached_bin = Path.home() / ".axiom-gate" / "bin" / exe_names[0]
-    if cached_bin.is_file():
-        return str(cached_bin)
-
-    for cmd_name in ("axiom-gate", "axiom"):
-        which_bin = shutil.which(cmd_name)
-        if which_bin:
-            return which_bin
-
-    return exe_names[0]
+    try:
+        return resolve_native_gate_binary(
+            axiom_bin=axiom_bin,
+            search_from=search_from,
+            allow_auto_download=False,
+        )
+    except FileNotFoundError:
+        return GATE_EXE
 
 
 def _normalize_pubkeys(pubkey: str | Sequence[str] | None) -> list[str]:
@@ -156,10 +124,10 @@ def _normalize_pubkeys(pubkey: str | Sequence[str] | None) -> list[str]:
 
 
 class AxiomGateClient:
-    """Persistent stdio MCP client for AXIOM Gate with sub-5ms pooled calls.
+    """Persistent stdio MCP client for AXIOM Gate.
 
     Use as a context manager (`with AxiomGateClient(...) as gate:`) or call `close()`
-    explicitly when finished so the background `axiom gate mcp-serve` process exits cleanly.
+    explicitly when finished so the background `axiom-gate mcp-serve` process exits cleanly.
     """
 
     def __init__(
@@ -169,22 +137,34 @@ class AxiomGateClient:
         axiom_bin: str | os.PathLike[str] | None = None,
         ledger_path: str | os.PathLike[str] | None = None,
         pubkey: str | Sequence[str] | None = None,
+        allow_unpinned_dev: bool = False,
         license_token: str | None = None,
         license_pubkey: str | None = None,
         key_path: str | os.PathLike[str] | None = None,
+        rpc_timeout_s: float = DEFAULT_RPC_TIMEOUT_S,
         env: Mapping[str, str] | None = None,
     ) -> None:
+        if rpc_timeout_s <= 0:
+            raise ValueError(f"rpc_timeout_s must be positive, got {rpc_timeout_s!r}")
         self.policy_dir = Path(policy_dir).resolve()
         self.axiom_bin = resolve_axiom_binary(axiom_bin, search_from=self.policy_dir)
         self.ledger_path = Path(ledger_path).resolve() if ledger_path is not None else None
         self.pubkeys = _normalize_pubkeys(pubkey)
-        self.license_token = license_token.strip() if isinstance(license_token, str) and license_token.strip() else None
-        self.license_pubkey = license_pubkey.strip() if isinstance(license_pubkey, str) and license_pubkey.strip() else None
+        self.allow_unpinned_dev = bool(allow_unpinned_dev)
+        self.license_token = (
+            license_token.strip() if isinstance(license_token, str) and license_token.strip() else None
+        )
+        self.license_pubkey = (
+            license_pubkey.strip() if isinstance(license_pubkey, str) and license_pubkey.strip() else None
+        )
         self.key_path = Path(key_path).resolve() if key_path is not None else None
+        self.rpc_timeout_s = float(rpc_timeout_s)
         self._extra_env = dict(env) if env is not None else {}
 
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
+        self._stdout_queue: queue.Queue[str | None] = queue.Queue()
+        self._stdout_thread: threading.Thread | None = None
         self._stderr_tail: deque[str] = deque(maxlen=64)
         self._stderr_thread: threading.Thread | None = None
         self._next_id = 1
@@ -193,7 +173,7 @@ class AxiomGateClient:
 
     @property
     def pid(self) -> int | None:
-        """PID of the active persistent `axiom gate mcp-serve` subprocess, if running."""
+        """PID of the active persistent `axiom-gate mcp-serve` subprocess, if running."""
         proc = self._proc
         return proc.pid if proc is not None and proc.poll() is None else None
 
@@ -212,6 +192,12 @@ class AxiomGateClient:
     def _build_env(self) -> dict[str, str]:
         merged = dict(os.environ)
         merged.update(self._extra_env)
+        if self.license_token is not None:
+            merged["AXIOM_GATE_LICENSE"] = self.license_token
+        if self.license_pubkey is not None:
+            merged["AXIOM_GATE_LICENSE_PUBKEY"] = self.license_pubkey
+        if self.allow_unpinned_dev:
+            merged["AXIOM_GATE_ALLOW_UNPINNED_DEV"] = "1"
         return merged
 
     def _gate_cmd(self, *subargs: str) -> list[str]:
@@ -222,22 +208,25 @@ class AxiomGateClient:
     def _build_mcp_serve_args(self) -> list[str]:
         cmd = self._gate_cmd(
             "mcp-serve",
-            "--transport",
-            "stdio",
-            "--policy-dir",
-            str(self.policy_dir),
+            "--transport=stdio",
+            f"--policy-dir={self.policy_dir}",
         )
         if self.ledger_path is not None:
-            cmd.extend(["--ledger", str(self.ledger_path)])
+            cmd.append(f"--ledger={self.ledger_path}")
         if self.key_path is not None:
-            cmd.extend(["--key", str(self.key_path)])
+            cmd.append(f"--key={self.key_path}")
         for pk in self.pubkeys:
-            cmd.extend(["--pubkey", pk])
-        if self.license_token is not None:
-            cmd.extend(["--license", self.license_token])
-        if self.license_pubkey is not None:
-            cmd.extend(["--license-pubkey", self.license_pubkey])
+            cmd.append(f"--pubkey={pk}")
         return cmd
+
+    def _drain_stdout(self, stream: Any, target_queue: queue.Queue[str | None]) -> None:
+        try:
+            for line in stream:
+                target_queue.put(line)
+        except Exception:
+            pass
+        finally:
+            target_queue.put(None)
 
     def _drain_stderr(self, stream: Any) -> None:
         try:
@@ -259,6 +248,7 @@ class AxiomGateClient:
 
         cmd = self._build_mcp_serve_args()
         self._stderr_tail.clear()
+        self._stdout_queue = queue.Queue()
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -277,10 +267,18 @@ class AxiomGateClient:
             ) from exc
 
         self._proc = proc
+        if proc.stdout is not None:
+            t_out = threading.Thread(
+                target=self._drain_stdout,
+                args=(proc.stdout, self._stdout_queue),
+                daemon=True,
+            )
+            t_out.start()
+            self._stdout_thread = t_out
         if proc.stderr is not None:
-            t = threading.Thread(target=self._drain_stderr, args=(proc.stderr,), daemon=True)
-            t.start()
-            self._stderr_thread = t
+            t_err = threading.Thread(target=self._drain_stderr, args=(proc.stderr,), daemon=True)
+            t_err.start()
+            self._stderr_thread = t_err
 
         try:
             init_res = self._send_rpc_unlocked(
@@ -288,7 +286,7 @@ class AxiomGateClient:
                 {
                     "protocolVersion": MCP_PROTOCOL_VERSION,
                     "capabilities": {},
-                    "clientInfo": {"name": "axiom-gate-python", "version": "0.1.0"},
+                    "clientInfo": {"name": "axiom-gate-python", "version": CLIENT_VERSION},
                 },
             )
             if isinstance(init_res, dict) and isinstance(init_res.get("serverInfo"), dict):
@@ -336,9 +334,23 @@ class AxiomGateClient:
                 f"Failed writing MCP request '{method}': {exc}{self._stderr_summary()}"
             ) from exc
 
+        deadline = time.monotonic() + self.rpc_timeout_s
         while True:
-            raw_line = proc.stdout.readline()
-            if not raw_line:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._terminate_process_unlocked()
+                raise AxiomGateError(
+                    f"AXIOM Gate MCP request '{method}' timed out after {self.rpc_timeout_s:.1f}s{self._stderr_summary()}"
+                )
+            try:
+                raw_line = self._stdout_queue.get(timeout=remaining)
+            except queue.Empty:
+                self._terminate_process_unlocked()
+                raise AxiomGateError(
+                    f"AXIOM Gate MCP request '{method}' timed out after {self.rpc_timeout_s:.1f}s{self._stderr_summary()}"
+                ) from None
+
+            if raw_line is None or raw_line == "":
                 rc = proc.poll()
                 raise AxiomGateError(
                     f"AXIOM Gate MCP server closed stdout unexpectedly (rc={rc}){self._stderr_summary()}"
@@ -349,9 +361,16 @@ class AxiomGateClient:
             try:
                 msg = json.loads(stripped)
             except json.JSONDecodeError as exc:
+                self._terminate_process_unlocked()
                 raise AxiomGateError(
                     f"Malformed JSON-RPC response from AXIOM Gate: {exc}: {stripped!r}"
                 ) from exc
+
+            if not isinstance(msg, dict):
+                self._terminate_process_unlocked()
+                raise AxiomGateError(
+                    f"Unexpected non-object JSON-RPC frame from AXIOM Gate: {stripped!r}"
+                )
 
             if msg.get("id") != req_id:
                 continue
@@ -383,7 +402,9 @@ class AxiomGateClient:
                 GateToolSpec(
                     name=str(entry.get("name", "")),
                     description=str(entry.get("description", "")),
-                    input_schema=dict(schema) if isinstance(schema, dict) else {"type": "object", "properties": {}},
+                    input_schema=dict(schema)
+                    if isinstance(schema, dict)
+                    else {"type": "object", "properties": {}},
                 )
             )
         return specs
@@ -419,12 +440,11 @@ class AxiomGateClient:
         cmd = self._gate_cmd(
             "audit",
             "verify",
-            "--ledger",
-            str(target),
+            f"--ledger={target}",
             "--json",
         )
         for pk in _normalize_pubkeys(pubkey):
-            cmd.extend(["--pubkey", pk])
+            cmd.append(f"--pubkey={pk}")
 
         return self._run_cli_json(cmd, allow_nonzero_json=True)
 
@@ -437,33 +457,29 @@ class AxiomGateClient:
         """Runs 1 or all 10 live adversarial Attack Arena scenarios against real compiled Wasm tools."""
         cmd = self._gate_cmd(
             "arena",
-            "--policy-dir",
-            str(self.policy_dir),
+            f"--policy-dir={self.policy_dir}",
             "--json",
         )
         cleaned = scenario_id.strip() if isinstance(scenario_id, str) else ""
         if cleaned and cleaned.lower() != "all":
-            cmd.extend(["--scenario", cleaned])
+            cmd.append(f"--scenario={cleaned}")
         target_ledger = Path(ledger_path).resolve() if ledger_path is not None else None
         if target_ledger is not None:
-            cmd.extend(["--ledger", str(target_ledger)])
+            cmd.append(f"--ledger={target_ledger}")
         if self.key_path is not None and target_ledger is not None:
-            cmd.extend(["--key", str(self.key_path)])
+            cmd.append(f"--key={self.key_path}")
         return self._run_cli_json(cmd, allow_nonzero_json=True)
 
     def mcp_server_config(self, client: str = "claude") -> dict[str, Any]:
         """Emits ready-to-paste MCP client configuration JSON (`claude|cursor|vscode|antigravity`)."""
         cmd = self._gate_cmd(
             "mcp-config",
-            "--client",
-            client,
-            "--policy-dir",
-            str(self.policy_dir),
-            "--axiom-bin",
-            self.axiom_bin,
+            f"--client={client}",
+            f"--policy-dir={self.policy_dir}",
+            f"--axiom-bin={self.axiom_bin}",
         )
         if self.ledger_path is not None:
-            cmd.extend(["--ledger", str(self.ledger_path)])
+            cmd.append(f"--ledger={self.ledger_path}")
         return self._run_cli_json(cmd, allow_nonzero_json=False)
 
     def _run_cli_json(self, cmd: list[str], *, allow_nonzero_json: bool) -> dict[str, Any]:
@@ -475,8 +491,13 @@ class AxiomGateClient:
                 encoding="utf-8",
                 errors="replace",
                 check=False,
+                timeout=self.rpc_timeout_s,
                 env=self._build_env(),
             )
+        except subprocess.TimeoutExpired as exc:
+            raise AxiomGateError(
+                f"AXIOM Gate CLI command timed out after {self.rpc_timeout_s:.1f}s"
+            ) from exc
         except OSError as exc:
             raise AxiomGateError(f"Failed executing AXIOM Gate CLI '{cmd[0]}': {exc}") from exc
 
@@ -522,7 +543,7 @@ class AxiomGateClient:
                         pass
 
     def close(self) -> None:
-        """Terminates the pooled `axiom gate mcp-serve` subprocess cleanly."""
+        """Terminates the pooled `axiom-gate mcp-serve` subprocess cleanly."""
         with self._lock:
             self._closed = True
             self._terminate_process_unlocked()
@@ -560,7 +581,9 @@ def _parse_mcp_call_result(mcp_res: Any) -> GateCallResult:
         receipt = meta.get("audit_receipt")
 
     allowed = bool(outcome.get("allowed", not mcp_res.get("isError", True)))
-    verdict = str(outcome.get("verdict") or meta.get("verdict") or ("ALLOWED" if allowed else "BLOCKED"))
+    verdict = str(
+        outcome.get("verdict") or meta.get("verdict") or ("ALLOWED" if allowed else "BLOCKED")
+    )
 
     failed_lock_raw = outcome.get("failed_lock", meta.get("failed_lock"))
     failed_lock = int(failed_lock_raw) if isinstance(failed_lock_raw, int) else None

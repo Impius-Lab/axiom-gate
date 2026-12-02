@@ -6,16 +6,17 @@ use std_generic
 
 fn send_alert_webhook(c_http: Cap<"net.http">, c_io: Cap<"io">, c_clk: Cap<"clock">, webhook_url: Str, channel: Str, message: Str, max_bytes: u64) -> Result<u64, u64> with [net.http, io, clock]
   ens str_len(webhook_url) != 0 || ret == Err { err: 9 }
-  ens str_len(webhook_url) == 0 || str_len(message) != 0 || ret == Err { err: 1003 }
-  ens str_len(webhook_url) == 0 || str_len(message) == 0 || str_len(message) <= max_bytes || ret == Err { err: 1003 } {
+  ens str_len(webhook_url) == 0 || (str_len(channel) != 0 && str_len(channel) <= 128) || ret == Err { err: 1003 }
+  ens str_len(webhook_url) == 0 || str_len(channel) == 0 || str_len(channel) > 128 || str_len(message) != 0 || ret == Err { err: 1003 }
+  ens str_len(webhook_url) == 0 || str_len(channel) == 0 || str_len(channel) > 128 || str_len(message) == 0 || str_len(message) <= max_bytes || ret == Err { err: 1003 } {
   if str_len(webhook_url) == 0 then {
-Err { err: 9 }
+    Err { err: 9 }
   } else {
-if str_len(message) == 0 || str_len(message) > max_bytes then {
-Err { err: 1003 }
+    if str_len(channel) == 0 || str_len(channel) > 128 || str_len(message) == 0 || str_len(message) > max_bytes then {
+      Err { err: 1003 }
     } else {
-if contains_secret_marker(message) || contains_secret_marker(channel) then {
-Err { err: 1004 }
+      if contains_secret_marker(message) || contains_secret_marker(channel) then {
+        Err { err: 1004 }
       } else {
         let ts = clock_now_ms(c_clk);
         let body = build_webhook_payload(channel, message, ts);

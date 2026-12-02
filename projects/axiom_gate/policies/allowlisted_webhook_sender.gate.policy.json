@@ -2,13 +2,15 @@
   "schema_version": "axiom-gate/v1",
   "tool_name": "allowlisted_webhook_sender",
   "pack_tier": "core",
-  "description": "Send outbound operational alerts strictly to allowlisted Slack webhooks with host-pinned payload ceiling and pre-flight secret scanning",
+  "description": "Send outbound operational alerts strictly to a host-pinned Slack webhook URL with host-pinned payload ceiling and pre-flight secret scanning",
   "entry_function": "send_alert_webhook",
   "module_path": "../tools/core/allowlisted_webhook_sender.axiom",
   "trust_manifest_path": "allowlisted_webhook_sender.trust.jsonld",
   "pcc_bundle_path": "allowlisted_webhook_sender.pcc.json",
-  "module_blake3": "blake3:556139f5bca71ffc6a4198bf2390eec851b3fd2e60462687c95680c6a8340d95",
-  "manifest_id": "axiom_gate_allowlisted_webhook_sender_556139f5bca71ffc",
+  "module_blake3": "blake3:734b9a38e5951fb32a1b7ce76c12dd6821b983d7eb80503ac7312c3e51bbd4b5",
+  "pcc_blake3": "blake3:43b765ebc12edbcfbf5f685b3023d7594a707d648f359db4d4da3d6ceb50b021",
+  "trust_manifest_blake3": "blake3:2208b57a06f6a5db4939ac99c18f4772bdbff445dbbb015a8318c5e113f18b4a",
+  "manifest_id": "axiom_gate_allowlisted_webhook_sender_734b9a38e5951fb3",
   "execution_backend": "wasm",
   "fuel_limit": 50000000,
   "rate_limit_per_minute": 60,
@@ -20,36 +22,28 @@
         "scheme": "https",
         "method": "POST",
         "host_port": "hooks.slack.com:443",
-        "path_prefix": "/services/"
+        "path_prefix": "/services/T00000000/B00000000/",
+        "max_request_bytes": 16384
       }
     ],
     "block_private_ips": true,
-    "secret_bindings": [
-      {
-        "scheme": "https",
-        "host_port": "hooks.slack.com:443",
-        "path_prefix": "/services/",
-        "header_name": "Authorization",
-        "env_var": "SLACK_WEBHOOK_TOKEN",
-        "value_prefix": "Bearer "
-      }
-    ]
+    "secret_bindings": []
   },
   "input_schema": {
     "additionalProperties": false,
     "properties": {
       "channel": {
+        "maxLength": 128,
+        "minLength": 1,
         "type": "string"
       },
       "message": {
-        "type": "string"
-      },
-      "webhook_url": {
+        "maxLength": 2048,
+        "minLength": 1,
         "type": "string"
       }
     },
     "required": [
-      "webhook_url",
       "channel",
       "message"
     ],
@@ -62,8 +56,9 @@
     "max_bytes"
   ],
   "pinned_args": {
-    "max_bytes": 2048
+    "max_bytes": 2048,
+    "webhook_url": "https://hooks.slack.com/services/T00000000/B00000000/REPLACE_ME"
   },
   "signer_public_key": "ed25519:7d1f2eeda04dcad42460262c125586c242432c2050139e76e62034dafeb52f4d",
-  "signature": "ed25519:f549b0f75b6cfbe31a3ec97818ed3ef24f85448ad75504553e95fbba4ee3a6c6b9942cc5898684094f89061cd1928f22e3e84978411ac159e4d1f4ffcdc5c306"
+  "signature": "ed25519:a213a118caae4d300f9901886ebf5c2cdc777bbf99aa2afd5c989cf3988f46a26f929bc5a846c2d2af5feadb23d46088c30772f8432c3cfe70c909b504d97400"
 }

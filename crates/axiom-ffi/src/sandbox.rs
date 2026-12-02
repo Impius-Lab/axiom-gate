@@ -28,6 +28,16 @@ pub const DEFAULT_BUMP_ALLOC_BASE: u32 = 65536;
 /// Upper bound on fuel allocated to a single untrusted `axiom_guest_alloc` call (`SWM-039`).
 pub const MAX_GUEST_ALLOC_FUEL: u64 = 100_000;
 
+/// Bounded Windows execution stack for `wasmi` calls: `16 MiB` in release
+/// builds, `64 MiB` in unoptimized debug builds (where `wasmi 2.0` interpreter
+/// frames are larger on long loops).
+#[cfg(windows)]
+const WINDOWS_WASM_EXEC_STACK_BYTES: usize = if cfg!(debug_assertions) {
+    64 * 1024 * 1024
+} else {
+    16 * 1024 * 1024
+};
+
 fn with_wasm_exec_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     #[cfg(windows)]
     {
@@ -46,12 +56,12 @@ fn with_wasm_exec_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
         std::thread::scope(|s| {
             std::thread::Builder::new()
                 .name("axiom-ffi-wasm".to_string())
-                .stack_size(512 * 1024 * 1024)
+                .stack_size(WINDOWS_WASM_EXEC_STACK_BYTES)
                 .spawn_scoped(s, || {
                     ON_WASM_STACK.with(|flag| flag.set(true));
                     f()
                 })
-                .expect("Failed to spawn 512 MiB Wasm execution thread")
+                .expect("Failed to spawn bounded Wasm execution thread")
                 .join()
                 .expect("Wasm execution thread panicked")
         })
@@ -104,6 +114,13 @@ pub struct SandboxExecutionStats {
     pub elapsed_duration: Duration,
 }
 
+#[derive(Debug, Clone)]
+struct PendingHostOutput {
+    op: &'static str,
+    key: String,
+    payload: String,
+}
+
 /// Host state stored inside `wasmi::Store`.
 #[derive(Debug)]
 pub struct SandboxStoreData {
@@ -111,10 +128,91 @@ pub struct SandboxStoreData {
     pub bump_alloc_base: u32,
     pub bump_alloc_offset: u32,
     pub wasi_host: WasiCapabilityHost,
+    pending_output: Option<PendingHostOutput>,
 }
 
 const AXIOM_WASI_HOST_MODULE: &str = "axiom_wasi";
-const ERR_GUEST_OUTPUT_BUFFER_TOO_SMALL: i64 = -16;
+/// Sentinel negative status code returned by `axiom_wasi` host imports when a host
+/// response exceeds the guest-supplied output buffer capacity (`AG-24`).
+/// Distinct from `SandboxPolicyError::PrivateIpBlocked` (`16`).
+pub const ERR_GUEST_OUTPUT_BUFFER_TOO_SMALL: i64 = -100;
+
+const HOST_FUEL_CLOCK: u64 = 100;
+const HOST_FUEL_IO_BASE: u64 = 200;
+const HOST_FUEL_FS_READ_BASE: u64 = 1_000;
+const HOST_FUEL_FS_WRITE_BASE: u64 = 2_000;
+const HOST_FUEL_HTTP_BASE: u64 = 10_000;
+
+fn consume_host_fuel(
+    caller: &mut Caller<'_, SandboxStoreData>,
+    units: u64,
+) -> Result<(), wasmi::Error> {
+    let cost = units.max(1);
+    let remaining = caller.as_context().get_fuel().unwrap_or(0);
+    if remaining < cost {
+        let _ = caller.as_context_mut().set_fuel(0);
+        return Err(wasmi::Error::from(TrapCode::OutOfFuel));
+    }
+    caller
+        .as_context_mut()
+        .set_fuel(remaining - cost)
+        .map_err(|_| wasmi::Error::from(TrapCode::OutOfFuel))
+}
+
+fn try_serve_pending_output(
+    caller: &mut Caller<'_, SandboxStoreData>,
+    op: &'static str,
+    key: &str,
+    out_ptr: i32,
+    out_cap: i32,
+) -> Result<Option<i64>, wasmi::Error> {
+    let matches = caller
+        .data()
+        .pending_output
+        .as_ref()
+        .is_some_and(|p| p.op == op && p.key == key);
+    if !matches {
+        caller.data_mut().pending_output = None;
+        return Ok(None);
+    }
+    if out_ptr < 0 || out_cap < 0 {
+        return Err(wasmi::Error::new(
+            "axiom_wasi: negative guest output pointer or capacity",
+        ));
+    }
+    let payload_len = caller
+        .data()
+        .pending_output
+        .as_ref()
+        .map(|p| p.payload.len())
+        .unwrap_or(0);
+    if payload_len > out_cap as usize {
+        return Ok(Some(ERR_GUEST_OUTPUT_BUFFER_TOO_SMALL));
+    }
+    let pending = caller.data_mut().pending_output.take().unwrap();
+    let written = write_guest_utf8(caller, out_ptr, out_cap, &pending.payload)?;
+    Ok(Some(written))
+}
+
+fn write_or_cache_guest_output(
+    caller: &mut Caller<'_, SandboxStoreData>,
+    op: &'static str,
+    key: String,
+    out_ptr: i32,
+    out_cap: i32,
+    text: String,
+) -> Result<i64, wasmi::Error> {
+    consume_host_fuel(caller, text.len() as u64)?;
+    let res = write_guest_utf8(caller, out_ptr, out_cap, &text)?;
+    if res == ERR_GUEST_OUTPUT_BUFFER_TOO_SMALL {
+        caller.data_mut().pending_output = Some(PendingHostOutput {
+            op,
+            key,
+            payload: text,
+        });
+    }
+    Ok(res)
+}
 
 fn read_guest_utf8(
     caller: &Caller<'_, SandboxStoreData>,
@@ -187,6 +285,7 @@ fn register_axiom_wasi_host_imports(
             AXIOM_WASI_HOST_MODULE,
             "clock_now_ms",
             |mut caller: Caller<'_, SandboxStoreData>| -> Result<i64, wasmi::Error> {
+                consume_host_fuel(&mut caller, HOST_FUEL_CLOCK)?;
                 map_wasi_policy_result_i64(caller.data_mut().wasi_host.clock_now_ms())
             },
         )
@@ -203,6 +302,7 @@ fn register_axiom_wasi_host_imports(
              len: i32|
              -> Result<i64, wasmi::Error> {
                 let msg = read_guest_utf8(&caller, ptr, len)?;
+                consume_host_fuel(&mut caller, HOST_FUEL_IO_BASE.saturating_add(msg.len() as u64))?;
                 map_wasi_policy_result_i64(caller.data_mut().wasi_host.io_print(&msg))
             },
         )
@@ -218,8 +318,21 @@ fn register_axiom_wasi_host_imports(
              out_ptr: i32,
              out_cap: i32|
              -> Result<i64, wasmi::Error> {
+                if let Some(cached) =
+                    try_serve_pending_output(&mut caller, "io_read_line", "", out_ptr, out_cap)?
+                {
+                    return Ok(cached);
+                }
+                consume_host_fuel(&mut caller, HOST_FUEL_IO_BASE)?;
                 match caller.data_mut().wasi_host.io_read_line() {
-                    Ok(line) => write_guest_utf8(&mut caller, out_ptr, out_cap, &line),
+                    Ok(line) => write_or_cache_guest_output(
+                        &mut caller,
+                        "io_read_line",
+                        String::new(),
+                        out_ptr,
+                        out_cap,
+                        line,
+                    ),
                     Err(SandboxPolicyError::UnauthorizedCapability { capability }) => {
                         Err(wasmi::Error::new(format!(
                             "E0302_UNAUTHORIZED_CAPABILITY:{capability}"
@@ -244,8 +357,24 @@ fn register_axiom_wasi_host_imports(
              out_cap: i32|
              -> Result<i64, wasmi::Error> {
                 let path = read_guest_utf8(&caller, path_ptr, path_len)?;
+                if let Some(cached) =
+                    try_serve_pending_output(&mut caller, "fs_read_str", &path, out_ptr, out_cap)?
+                {
+                    return Ok(cached);
+                }
+                consume_host_fuel(
+                    &mut caller,
+                    HOST_FUEL_FS_READ_BASE.saturating_add(path.len() as u64),
+                )?;
                 match caller.data_mut().wasi_host.fs_read_str(&path) {
-                    Ok(content) => write_guest_utf8(&mut caller, out_ptr, out_cap, &content),
+                    Ok(content) => write_or_cache_guest_output(
+                        &mut caller,
+                        "fs_read_str",
+                        path,
+                        out_ptr,
+                        out_cap,
+                        content,
+                    ),
                     Err(SandboxPolicyError::UnauthorizedCapability { capability }) => {
                         Err(wasmi::Error::new(format!(
                             "E0302_UNAUTHORIZED_CAPABILITY:{capability}"
@@ -269,8 +398,15 @@ fn register_axiom_wasi_host_imports(
              data_ptr: i32,
              data_len: i32|
              -> Result<i64, wasmi::Error> {
+                caller.data_mut().pending_output = None;
                 let path = read_guest_utf8(&caller, path_ptr, path_len)?;
                 let payload = read_guest_utf8(&caller, data_ptr, data_len)?;
+                consume_host_fuel(
+                    &mut caller,
+                    HOST_FUEL_FS_WRITE_BASE
+                        .saturating_add(path.len() as u64)
+                        .saturating_add(payload.len() as u64),
+                )?;
                 map_wasi_policy_result_i64(caller.data_mut().wasi_host.fs_write_str(&path, &payload))
             },
         )
@@ -289,8 +425,24 @@ fn register_axiom_wasi_host_imports(
              out_cap: i32|
              -> Result<i64, wasmi::Error> {
                 let url = read_guest_utf8(&caller, url_ptr, url_len)?;
+                if let Some(cached) =
+                    try_serve_pending_output(&mut caller, "http_get", &url, out_ptr, out_cap)?
+                {
+                    return Ok(cached);
+                }
+                consume_host_fuel(
+                    &mut caller,
+                    HOST_FUEL_HTTP_BASE.saturating_add(url.len() as u64),
+                )?;
                 match caller.data_mut().wasi_host.http_get(&url) {
-                    Ok(body) => write_guest_utf8(&mut caller, out_ptr, out_cap, &body),
+                    Ok(body) => write_or_cache_guest_output(
+                        &mut caller,
+                        "http_get",
+                        url,
+                        out_ptr,
+                        out_cap,
+                        body,
+                    ),
                     Err(SandboxPolicyError::UnauthorizedCapability { capability }) => {
                         Err(wasmi::Error::new(format!(
                             "E0302_UNAUTHORIZED_CAPABILITY:{capability}"
@@ -318,8 +470,31 @@ fn register_axiom_wasi_host_imports(
              -> Result<i64, wasmi::Error> {
                 let url = read_guest_utf8(&caller, url_ptr, url_len)?;
                 let body = read_guest_utf8(&caller, body_ptr, body_len)?;
+                let cache_key = format!("{url}\0{body}");
+                if let Some(cached) = try_serve_pending_output(
+                    &mut caller,
+                    "http_post",
+                    &cache_key,
+                    out_ptr,
+                    out_cap,
+                )? {
+                    return Ok(cached);
+                }
+                consume_host_fuel(
+                    &mut caller,
+                    HOST_FUEL_HTTP_BASE
+                        .saturating_add(url.len() as u64)
+                        .saturating_add(body.len() as u64),
+                )?;
                 match caller.data_mut().wasi_host.http_post(&url, &body) {
-                    Ok(resp) => write_guest_utf8(&mut caller, out_ptr, out_cap, &resp),
+                    Ok(resp) => write_or_cache_guest_output(
+                        &mut caller,
+                        "http_post",
+                        cache_key,
+                        out_ptr,
+                        out_cap,
+                        resp,
+                    ),
                     Err(SandboxPolicyError::UnauthorizedCapability { capability }) => {
                         Err(wasmi::Error::new(format!(
                             "E0302_UNAUTHORIZED_CAPABILITY:{capability}"
@@ -792,6 +967,9 @@ impl SandboxedInstance {
         let budget = fuel_budget
             .unwrap_or(self.config.default_fuel)
             .min(self.config.max_fuel);
+
+        self.store.data_mut().pending_output = None;
+        self.store.data_mut().wasi_host.reset_invocation_counters();
 
         self.store
             .set_fuel(budget)
@@ -1434,13 +1612,16 @@ pub struct WitHost {
     capability_policy: CapabilitySandboxPolicy,
     initial_stdin_lines: Vec<String>,
     active_instance: Option<Box<SandboxedInstance>>,
+    pcc_preverified: bool,
 }
 
 impl WitHost {
-    /// Creates a new `WitHost` with fuel metering enabled and a default-deny WASI capability policy.
+    /// Creates a new `WitHost` with fuel metering enabled, multi-memory disabled,
+    /// and a default-deny WASI capability policy.
     pub fn new(config: SandboxConfig) -> Self {
         let mut wasmi_config = Config::default();
         wasmi_config.consume_fuel(true);
+        wasmi_config.wasm_multi_memory(false);
         let engine = Engine::new(&wasmi_config);
         Self {
             engine,
@@ -1449,7 +1630,21 @@ impl WitHost {
             capability_policy: CapabilitySandboxPolicy::deny_all(),
             initial_stdin_lines: Vec::new(),
             active_instance: None,
+            pcc_preverified: false,
         }
+    }
+
+    /// Marks PCC bundles passed to `instantiate_linked` as already verified by the caller
+    /// (e.g. AXIOM Gate Lock 2) so `instantiate_linked` skips a redundant second `verify_bundle`.
+    /// Default is `false` (fail-closed) for all direct `axiom-ffi` callers.
+    pub fn set_pcc_preverified(&mut self, preverified: bool) {
+        self.pcc_preverified = preverified;
+    }
+
+    /// Builder-style helper configuring `pcc_preverified`.
+    pub fn with_pcc_preverified(mut self, preverified: bool) -> Self {
+        self.pcc_preverified = preverified;
+        self
     }
 
     /// Configures the WASI 0.2 `CapabilitySandboxPolicy` enforced by `axiom_wasi` host imports.
@@ -1647,9 +1842,18 @@ impl WitHost {
         module_label: &str,
         pcc_json: Option<&str>,
         require_pcc: bool,
+        pcc_preverified: bool,
     ) -> Result<(), FfiError> {
         match (require_pcc, pcc_json) {
             (_, Some(bundle_str)) => {
+                if pcc_preverified {
+                    if bundle_str.trim().is_empty() {
+                        return Err(FfiError::UntrustedModuleCertificate(format!(
+                            "{module_label} preverified PCC bundle cannot be empty"
+                        )));
+                    }
+                    return Ok(());
+                }
                 let report = axiom_tcb::verify_bundle(bundle_str).map_err(|e| {
                     FfiError::UntrustedModuleCertificate(format!(
                         "{module_label} PCC bundle rejected by TCB: {e}"
@@ -1696,11 +1900,17 @@ impl WitHost {
                 &format!("dependency '{}'", dep.module_name),
                 dep.pcc_bundle_json,
                 require_pcc,
+                self.pcc_preverified,
             )?;
         }
-        Self::verify_pre_link_pcc("root module", root_pcc_json, require_pcc)?;
+        Self::verify_pre_link_pcc(
+            "root module",
+            root_pcc_json,
+            require_pcc,
+            self.pcc_preverified,
+        )?;
 
-        // 2. Shared Store enforcing StoreLimits and unified deterministic fuel metering
+        // 2. Shared Store enforcing bounded StoreLimits and unified deterministic fuel metering
         let max_mem_bytes = (self.config.max_memory_pages as usize)
             .checked_mul(65536)
             .ok_or_else(|| FfiError::InstantiationError {
@@ -1709,6 +1919,10 @@ impl WitHost {
 
         let store_limits = StoreLimitsBuilder::new()
             .memory_size(max_mem_bytes)
+            .memories(1)
+            .tables(2)
+            .table_elements(10_000)
+            .instances(16)
             .trap_on_grow_failure(true)
             .build();
 
@@ -1719,6 +1933,7 @@ impl WitHost {
                 bump_alloc_base: DEFAULT_BUMP_ALLOC_BASE,
                 bump_alloc_offset: DEFAULT_BUMP_ALLOC_BASE,
                 wasi_host: self.build_wasi_host(),
+                pending_output: None,
             },
         );
         store.limiter(|data| &mut data.limits);
@@ -1817,6 +2032,10 @@ impl WitHost {
 
         let store_limits = StoreLimitsBuilder::new()
             .memory_size(max_mem_bytes)
+            .memories(1)
+            .tables(2)
+            .table_elements(10_000)
+            .instances(16)
             .trap_on_grow_failure(true)
             .build();
 
@@ -1827,6 +2046,7 @@ impl WitHost {
                 bump_alloc_base: DEFAULT_BUMP_ALLOC_BASE,
                 bump_alloc_offset: DEFAULT_BUMP_ALLOC_BASE,
                 wasi_host: self.build_wasi_host(),
+                pending_output: None,
             },
         );
         store.limiter(|data| &mut data.limits);

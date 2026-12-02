@@ -1,0 +1,5 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+
+Sitemap: https://axiom-gate-site.weight-space-engineering.workers.dev/sitemap.xml

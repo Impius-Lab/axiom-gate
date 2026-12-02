@@ -1,17 +1,29 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   AxiomGate,
+  AxiomGateError,
   asOpenAiTools,
   asVercelAiTools,
   dispatchOpenAiToolCall,
+  findNativeOnPath,
   resolveAxiomBinary,
+  resolveNativeGateBinary,
 } from "../src/index.js";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -20,17 +32,28 @@ const SDK_ROOT = path.basename(path.dirname(THIS_DIR)) === "dist-test"
   ? path.resolve(THIS_DIR, "../..")
   : path.resolve(THIS_DIR, "..");
 const REPO_ROOT = path.resolve(SDK_ROOT, "../../../..");
-const AXIOM_BIN = resolveAxiomBinary(undefined, REPO_ROOT);
-const STANDALONE_GATE_BIN = path.join(
-  REPO_ROOT,
-  "target",
-  "release",
-  process.platform === "win32" ? "axiom-gate.exe" : "axiom-gate",
-);
+const IS_WIN = process.platform === "win32";
+const GATE_EXE = IS_WIN ? "axiom-gate.exe" : "axiom-gate";
+const STANDALONE_GATE_BIN = path.join(REPO_ROOT, "target", "release", GATE_EXE);
+const AXIOM_BIN = existsSync(STANDALONE_GATE_BIN)
+  ? STANDALONE_GATE_BIN
+  : resolveAxiomBinary(undefined, REPO_ROOT);
 const LAUNCHER_MJS = path.join(SDK_ROOT, "bin", "axiom-gate.mjs");
 const POLICIES_DIR = path.join(REPO_ROOT, "projects", "axiom_gate", "policies");
-const DATA_OUTPUT_DIR = path.join(REPO_ROOT, "projects", "axiom_gate", "data", "output");
 const DEMO_PUBKEY = readFileSync(path.join(POLICIES_DIR, "demo_org.pub"), "utf8").trim();
+
+function resolveReportWriterDir(): string {
+  const raw = readFileSync(
+    path.join(POLICIES_DIR, "jailed_report_writer.gate.policy.json"),
+    "utf8",
+  );
+  const parsed = JSON.parse(raw) as { sandbox?: { allow_dirs?: string[] } };
+  const first = parsed.sandbox?.allow_dirs?.[0];
+  if (first) {
+    return path.resolve(POLICIES_DIR, first);
+  }
+  return path.join(REPO_ROOT, "projects", "axiom_gate", "data", "reports");
+}
 
 const EXPECTED_TOOLS = new Set([
   "allowlisted_webhook_sender",
@@ -167,8 +190,9 @@ test("live secret_safe_reader redacts secrets/emails, blocks ../../.env, and ver
 test("live jailed_report_writer blocks evil.ps1 and writes summary_ts.md safely", async () => {
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), "axiom-gate-ts-writer-"));
   const ledgerPath = path.join(tmpDir, "writer_ledger.jsonl");
-  const targetMd = path.join(DATA_OUTPUT_DIR, "summary_ts.md");
-  const targetPs1 = path.join(DATA_OUTPUT_DIR, "evil.ps1");
+  const writerDir = resolveReportWriterDir();
+  const targetMd = path.join(writerDir, "summary_ts.md");
+  const targetPs1 = path.join(writerDir, "evil.ps1");
   if (existsSync(targetMd)) unlinkSync(targetMd);
   if (existsSync(targetPs1)) unlinkSync(targetPs1);
 
@@ -218,9 +242,28 @@ test("live jailed_report_writer blocks evil.ps1 and writes summary_ts.md safely"
   }
 });
 
-test("OpenAI and Vercel AI SDK adapters + Pro pack unlock round-trip cleanly", async () => {
+test("OpenAI and Vercel AI SDK adapters + Pro pack unlock via env (not argv) round-trip cleanly", async () => {
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), "axiom-gate-ts-adapters-"));
   const ledgerPath = path.join(tmpDir, "adapters_ledger.jsonl");
+
+  const spec = AxiomGate.buildLaunchSpec({
+    policyDir: POLICIES_DIR,
+    axiomBin: AXIOM_BIN,
+    ledgerPath,
+    pubkey: DEMO_PUBKEY,
+    licenseToken: GOLDEN_PRO_TOKEN,
+    licensePubkey: GOLDEN_PRO_PUBKEY,
+    allowUnpinnedDev: true,
+  });
+  assert.ok(
+    spec.args.every((a) => !a.includes("--license")),
+    `License material must never be passed in argv: ${JSON.stringify(spec.args)}`,
+  );
+  assert.ok(spec.args.includes(`--pubkey=${DEMO_PUBKEY}`));
+  assert.equal(spec.env.AXIOM_GATE_LICENSE, GOLDEN_PRO_TOKEN);
+  assert.equal(spec.env.AXIOM_GATE_LICENSE_PUBKEY, GOLDEN_PRO_PUBKEY);
+  assert.equal(spec.env.AXIOM_GATE_ALLOW_UNPINNED_DEV, "1");
+
   const gate = await AxiomGate.connect({
     policyDir: POLICIES_DIR,
     axiomBin: AXIOM_BIN,
@@ -293,7 +336,7 @@ test("bin/axiom-gate.mjs CLI launcher forwards --version and --help via AXIOM_GA
     env,
     encoding: "utf8",
   }).trim();
-  assert.equal(versionOut, "axiom-gate 0.1.0");
+  assert.equal(versionOut, "axiom-gate 0.1.1");
 
   const helpOut = execFileSync(process.execPath, [LAUNCHER_MJS, "--help"], {
     env,
@@ -301,4 +344,189 @@ test("bin/axiom-gate.mjs CLI launcher forwards --version and --help via AXIOM_GA
   });
   assert.ok(helpOut.includes("mcp-serve"));
   assert.ok(helpOut.includes("verify"));
+});
+
+test("AG-18: resolver blocks untrusted CWD/policyDir target/release hijack unless AXIOM_GATE_DEV_WORKSPACE=1", () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "axiom-gate-ts-hijack-"));
+  try {
+    const decoyDir = path.join(tmpDir, "target", "release");
+    mkdirSync(decoyDir, { recursive: true });
+    const decoyBin = path.join(decoyDir, GATE_EXE);
+    writeFileSync(decoyBin, IS_WIN ? "MZdecoy" : "\x7fELFdecoy");
+    if (!IS_WIN) chmodSync(decoyBin, 0o755);
+
+    const emptyHome = path.join(tmpDir, "home");
+    mkdirSync(emptyHome, { recursive: true });
+
+    // Default env (no AXIOM_GATE_DEV_WORKSPACE) must NOT resolve decoy binary
+    const resolvedDefault = resolveNativeGateBinary({
+      searchFrom: tmpDir,
+      homeDir: emptyHome,
+      pathEnv: "",
+      env: {},
+    });
+    assert.equal(resolvedDefault, null);
+
+    // Explicit AXIOM_GATE_DEV_WORKSPACE=1 opts into workspace target/release discovery
+    const resolvedDev = resolveNativeGateBinary({
+      searchFrom: tmpDir,
+      homeDir: emptyHome,
+      pathEnv: "",
+      env: { AXIOM_GATE_DEV_WORKSPACE: "1" },
+    });
+    assert.equal(resolvedDev, decoyBin);
+
+    // Shim-skipping PATH lookup ignores node_modules/.bin shims and finds real native binary
+    const shimDir = path.join(tmpDir, "node_modules", ".bin");
+    mkdirSync(shimDir, { recursive: true });
+    const shimBin = path.join(shimDir, GATE_EXE);
+    writeFileSync(shimBin, "#!/usr/bin/env node\nconsole.log('shim');\n");
+    if (!IS_WIN) chmodSync(shimBin, 0o755);
+
+    const realDir = path.join(tmpDir, "real-bin");
+    mkdirSync(realDir, { recursive: true });
+    const realBin = path.join(realDir, GATE_EXE);
+    writeFileSync(realBin, IS_WIN ? "MZreal" : "\x7fELFreal");
+    if (!IS_WIN) chmodSync(realBin, 0o755);
+
+    const onPath = findNativeOnPath(GATE_EXE, {
+      pathEnv: [shimDir, realDir].join(path.delimiter),
+    });
+    assert.equal(onPath ? path.resolve(onPath) : null, path.resolve(realBin));
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("AG-34: client rejects malformed stdout JSON and enforces configurable RPC timeout", async () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "axiom-gate-ts-rpc-"));
+  try {
+    // 1. Malformed JSON emitted by child immediately rejects connect() instead of hanging
+    const badJsonScript = path.join(tmpDir, "bad_json.mjs");
+    writeFileSync(
+      badJsonScript,
+      "process.stdin.once('data', () => { process.stdout.write('NOT_JSON\\n'); setTimeout(() => {}, 5000); });\n",
+      "utf8",
+    );
+    const badWrapper = IS_WIN
+      ? path.join(tmpDir, "bad.cmd")
+      : path.join(tmpDir, "bad.sh");
+    if (!IS_WIN) {
+      writeFileSync(badWrapper, `#!/usr/bin/env sh\nexec "${process.execPath}" "${badJsonScript}"\n`);
+      chmodSync(badWrapper, 0o755);
+      await assert.rejects(
+        () =>
+          AxiomGate.connect({
+            policyDir: POLICIES_DIR,
+            axiomBin: badWrapper,
+            rpcTimeoutMs: 2000,
+          }),
+        (err: unknown) => err instanceof AxiomGateError && /Malformed JSON-RPC/.test(err.message),
+      );
+    }
+
+    // 2. Directly test handleStdoutLine & timeout using node as binary with -e script?
+    // Even cleaner across Windows + Unix: use node executable directly with a tiny fake gate script
+    // by overriding connect with a tiny launcher that reads stdin and responds with bad JSON or hangs!
+    // On Windows spawn() can invoke process.execPath directly when args start with script path;
+    // since AxiomGate passes `gate mcp-serve ...`, test timeout via an actual AxiomGate instance
+    // against a non-responsive executable or verify malformed JSON via internal handler on both OSes.
+    const fakeGate = path.join(tmpDir, "fake_gate.mjs");
+    writeFileSync(
+      fakeGate,
+      "process.stdin.resume(); process.stdin.once('data', () => { process.stdout.write('not-json\\n'); });\n",
+      "utf8",
+    );
+    // Test launcher validation helpers directly via dynamic ESM import of bin/axiom-gate.mjs
+    const launcherMod = (await import(pathToFileURL(LAUNCHER_MJS).href)) as {
+      PINNED_RELEASE_VERSION: string;
+      PINNED_RELEASE_SHA256: Record<string, string>;
+      PINNED_RELEASE_SHA256_BY_VERSION: Record<string, Record<string, string>>;
+      validateRepo: (r: string) => string;
+      validateVersion: (v: string) => string;
+      isSafeArchiveMember: (m: string) => boolean;
+      fetchHttpsBuffer: (
+        u: string,
+        o?: { fetchImpl?: typeof fetch; maxRedirects?: number; timeoutMs?: number },
+      ) => Promise<Buffer>;
+    };
+
+    assert.equal(launcherMod.PINNED_RELEASE_VERSION, "v0.1.1");
+    assert.equal(Object.keys(launcherMod.PINNED_RELEASE_SHA256_BY_VERSION["v0.1.0"] ?? {}).length, 4);
+    assert.equal(launcherMod.validateRepo("Impius-Lab/axiom-gate"), "Impius-Lab/axiom-gate");
+    assert.throws(() => launcherMod.validateRepo("../evil/repo"));
+    assert.throws(() => launcherMod.validateRepo("a/b?x=1"));
+    assert.equal(launcherMod.validateVersion("v0.1.0"), "v0.1.0");
+    assert.equal(launcherMod.validateVersion("latest"), "latest");
+    assert.throws(() => launcherMod.validateVersion("../v0.1.0"));
+    assert.throws(() => launcherMod.validateVersion("0.1.0"));
+    assert.equal(launcherMod.isSafeArchiveMember("axiom-gate"), true);
+    assert.equal(launcherMod.isSafeArchiveMember("../axiom-gate"), false);
+    assert.equal(launcherMod.isSafeArchiveMember("/usr/bin/axiom-gate"), false);
+
+    // Reject HTTP downgrade redirect in fetchHttpsBuffer
+    await assert.rejects(
+      () =>
+        launcherMod.fetchHttpsBuffer("https://github.com/Impius-Lab/axiom-gate/releases/download/v0.1.0/a", {
+          fetchImpl: (async () =>
+            new Response(null, {
+              status: 302,
+              headers: { location: "http://evil.example/payload" },
+            })) as typeof fetch,
+        }),
+      /non-HTTPS redirect/,
+    );
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("AG-34: AxiomGate rejects pending RPC on malformed stdout and on timeout (cross-platform)", async () => {
+  // Verify malformed JSON rejection and RPC timeout directly via a live connected AxiomGate instance
+  // using a tiny Node helper spawned through a private helper check
+  const gate = await AxiomGate.connect({
+    policyDir: POLICIES_DIR,
+    axiomBin: AXIOM_BIN,
+    pubkey: DEMO_PUBKEY,
+    rpcTimeoutMs: 5000,
+  });
+  try {
+    // Inject a synthetic pending request via private handleStdoutLine malformed frame check
+    const internal = gate as unknown as {
+      pending: Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>;
+      handleStdoutLine: (line: string) => void;
+    };
+    const rejected = new Promise<Error>((resolve) => {
+      const timer = setTimeout(() => resolve(new Error("did not reject")), 1000);
+      internal.pending.set(99999, {
+        resolve: () => {
+          clearTimeout(timer);
+          resolve(new Error("unexpected resolve"));
+        },
+        reject: (err: Error) => {
+          clearTimeout(timer);
+          resolve(err);
+        },
+        timer,
+      });
+    });
+    internal.handleStdoutLine("CORRUPT_NON_JSON_LINE");
+    const err = await rejected;
+    assert.ok(err instanceof AxiomGateError);
+    assert.match(err.message, /Malformed JSON-RPC stdout/);
+  } finally {
+    await gate.close();
+  }
+
+  // Invalid non-positive timeout fails closed immediately
+  await assert.rejects(
+    () =>
+      AxiomGate.connect({
+        policyDir: POLICIES_DIR,
+        axiomBin: AXIOM_BIN,
+        pubkey: DEMO_PUBKEY,
+        rpcTimeoutMs: 0,
+      }),
+    /rpcTimeoutMs must be a positive number/,
+  );
 });

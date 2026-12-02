@@ -1000,6 +1000,22 @@ summary:focus-visible {
   background-color: var(--seal-green-bg);
 }
 
+.composer-warning-banner {
+  margin-bottom: 0.75rem;
+  padding: 0.62rem 0.78rem;
+  background-color: var(--jail-amber-bg);
+  border: 1px solid var(--jail-amber);
+  border-left: 4px solid var(--jail-amber);
+  border-radius: 2px;
+  font-size: 0.8rem;
+  color: var(--ink);
+  line-height: 1.45;
+}
+
+.composer-warning-banner strong {
+  color: var(--jail-amber);
+}
+
 .sign-result-card--error {
   border-color: var(--stamp-red);
   border-left-color: var(--stamp-red);

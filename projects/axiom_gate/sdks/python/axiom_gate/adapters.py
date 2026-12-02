@@ -135,7 +135,6 @@ def dispatch_anthropic_tool_use(
         "tool_use_id": tool_use_id,
         "is_error": not result.ok,
         "content": result.to_json(),
-        "gate_result": result.to_dict(),
     }
 
 

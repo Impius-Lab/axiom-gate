@@ -4,10 +4,14 @@ startCommand:
     type: object
     required:
       - policyDir
+      - pubkey
     properties:
       policyDir:
         type: string
         description: Directory containing signed *.gate.policy.json policy bundles
+      pubkey:
+        type: string
+        description: Trusted organization Ed25519 public key (ed25519:<64-hex> or path to demo_org.pub keyring file; fail-closed by default)
       ledgerPath:
         type: string
         description: Optional path to append-only BLAKE3 + Ed25519 audit_ledger.jsonl
@@ -20,13 +24,12 @@ startCommand:
         "-y",
         "@impius/axiom-gate",
         "mcp-serve",
-        "--transport",
-        "stdio",
-        "--policy-dir",
-        config.policyDir
+        "--transport=stdio",
+        `--policy-dir=${config.policyDir}`,
+        `--pubkey=${config.pubkey}`
       ];
       if (config.ledgerPath) {
-        args.push("--ledger", config.ledgerPath);
+        args.push(`--ledger=${config.ledgerPath}`);
       }
       const env = {};
       if (config.licenseToken) {

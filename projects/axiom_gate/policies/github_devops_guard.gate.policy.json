@@ -2,19 +2,21 @@
   "schema_version": "axiom-gate/v1",
   "tool_name": "github_devops_guard",
   "pack_tier": "pro_github",
-  "description": "Post GitHub issue/PR comments guarded by host-pinned size bounds, credential scanning, and redacted jailed repo context",
+  "description": "Post GitHub issue/PR comments strictly to a host-pinned repository base URL guarded by host-pinned size bounds, credential scanning, and redacted jailed repo context",
   "entry_function": "post_guarded_issue_comment",
   "module_path": "../tools/pro_github/github_devops_guard.axiom",
   "trust_manifest_path": "github_devops_guard.trust.jsonld",
   "pcc_bundle_path": "github_devops_guard.pcc.json",
-  "module_blake3": "blake3:137a6f786ebcd3fab4a65ba81009a7751ee027ba76c2d2ff3ce2d275d640e84c",
-  "manifest_id": "axiom_gate_github_devops_guard_137a6f786ebcd3fa",
+  "module_blake3": "blake3:ee5e10cb8aef0472d6fc9abfbd9f660b0ffb70e7be1cad5d161db545b0c79844",
+  "pcc_blake3": "blake3:f89c42fe03af7763830e06d0923403448394addb8189b7b6171ba7d762b3305b",
+  "trust_manifest_blake3": "blake3:e088d731aab7722e53a855828b6c990e56c4aea5b102d03bb40e0fa7dfc8c898",
+  "manifest_id": "axiom_gate_github_devops_guard_ee5e10cb8aef0472",
   "execution_backend": "wasm",
   "fuel_limit": 50000000,
   "rate_limit_per_minute": 60,
   "sandbox": {
     "allow_dirs": [
-      "../data"
+      "../data/input"
     ],
     "allow_hosts": [],
     "allow_routes": [
@@ -22,7 +24,8 @@
         "scheme": "https",
         "method": "POST",
         "host_port": "api.github.com:443",
-        "path_prefix": "/repos/"
+        "path_prefix": "/repos/my-org/my-repo/issues/",
+        "max_request_bytes": 32768
       }
     ],
     "block_private_ips": true,
@@ -30,7 +33,7 @@
       {
         "scheme": "https",
         "host_port": "api.github.com:443",
-        "path_prefix": "/repos/",
+        "path_prefix": "/repos/my-org/my-repo/issues/",
         "header_name": "Authorization",
         "env_var": "GITHUB_TOKEN",
         "value_prefix": "Bearer "
@@ -40,23 +43,22 @@
   "input_schema": {
     "additionalProperties": false,
     "properties": {
-      "api_url": {
-        "type": "string"
-      },
       "comment_body": {
+        "maxLength": 4096,
+        "minLength": 1,
         "type": "string"
       },
       "issue_num": {
-        "minimum": 0,
+        "minimum": 1,
         "type": "integer"
       },
       "repo_file_path": {
+        "maxLength": 256,
         "type": "string"
       }
     },
     "required": [
       "repo_file_path",
-      "api_url",
       "issue_num",
       "comment_body"
     ],
@@ -64,14 +66,15 @@
   },
   "arg_mapping": [
     "repo_file_path",
-    "api_url",
+    "repo_api_base",
     "issue_num",
     "comment_body",
     "max_body_bytes"
   ],
   "pinned_args": {
-    "max_body_bytes": 4096
+    "max_body_bytes": 4096,
+    "repo_api_base": "https://api.github.com/repos/my-org/my-repo"
   },
   "signer_public_key": "ed25519:7d1f2eeda04dcad42460262c125586c242432c2050139e76e62034dafeb52f4d",
-  "signature": "ed25519:c6d02858e13ee994aa4c529e932bb27592a63aeb1c63dcc09ada074dfdabd21d40b4ab98d3e1426c0a0eda3ac3da56e122795a1c1d662bc539d7327af3b2fb01"
+  "signature": "ed25519:a4970adcfb85196b130b5bac16cb35bd7c80b52711cf798377191e31977a5311970a94dc7aeb3e97f3d0f06cd909b707b5be40159c55bc13930af41d56c0e607"
 }

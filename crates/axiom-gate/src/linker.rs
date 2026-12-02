@@ -27,6 +27,8 @@ pub const ERR_MODULE_DEPENDENCY_CYCLE: &str = "E0807_MODULE_DEPENDENCY_CYCLE";
 pub const ERR_MODULE_NOT_FOUND: &str = "E0806_MODULE_NOT_FOUND";
 pub const ERR_AMBIGUOUS_IMPORT: &str = "E0808_AMBIGUOUS_IMPORT";
 pub const WASM_HOST_STRUCT_ARG_BASE: u32 = 196_608;
+const MAX_WASM_COMPOSITE_DEPTH: usize = 64;
+const MAX_DECODE_VEC_LEN: usize = 1_048_576;
 
 /// Output of resolving and linking transitive `use <module>` imports.
 #[derive(Debug, Clone)]
@@ -1024,18 +1026,26 @@ fn parse_i64_json_arg(val: &serde_json::Value, ctx: &str) -> Result<i64, GateErr
 }
 
 fn parse_f64_json_arg(val: &serde_json::Value, ctx: &str) -> Result<f64, GateError> {
-    match val {
+    let f = match val {
         serde_json::Value::Number(n) => n.as_f64().ok_or_else(|| {
             GateError::SchemaInvalid(format!("Expected float for {ctx}, got {val}"))
-        }),
+        })?,
         serde_json::Value::String(s) => s
             .trim()
             .parse::<f64>()
-            .map_err(|e| GateError::SchemaInvalid(format!("Invalid float for {ctx} ('{s}'): {e}"))),
-        _ => Err(GateError::SchemaInvalid(format!(
-            "Expected float for {ctx}, got {val}"
-        ))),
+            .map_err(|e| GateError::SchemaInvalid(format!("Invalid float for {ctx} ('{s}'): {e}")))?,
+        _ => {
+            return Err(GateError::SchemaInvalid(format!(
+                "Expected float for {ctx}, got {val}"
+            )));
+        }
+    };
+    if !f.is_finite() {
+        return Err(GateError::SchemaInvalid(format!(
+            "Non-finite float value rejected for {ctx}"
+        )));
     }
+    Ok(f)
 }
 
 fn parse_bool_json_arg(val: &serde_json::Value, ctx: &str) -> Result<bool, GateError> {
@@ -1153,16 +1163,76 @@ fn normalize_composite_arg_json(
     )))
 }
 
+fn checked_narrow_u64<T>(val: u64, ty_label: &str, ctx: &str) -> Result<T, GateError>
+where
+    T: TryFrom<u64>,
+{
+    T::try_from(val).map_err(|_| {
+        GateError::SchemaInvalid(format!(
+            "Integer value {val} out of range for {ty_label} in {ctx}"
+        ))
+    })
+}
+
+fn checked_narrow_i64<T>(val: i64, ty_label: &str, ctx: &str) -> Result<T, GateError>
+where
+    T: TryFrom<i64>,
+{
+    T::try_from(val).map_err(|_| {
+        GateError::SchemaInvalid(format!(
+            "Integer value {val} out of range for {ty_label} in {ctx}"
+        ))
+    })
+}
+
 fn scalar_field_word_from_json(
     val: &serde_json::Value,
     fty: &str,
     ctx: &str,
 ) -> Result<u64, GateError> {
     match fty.trim() {
-        "u8" | "u16" | "u32" | "u64" => parse_u64_json_arg(val, ctx),
-        "i8" | "i16" | "i32" | "i64" => Ok(parse_i64_json_arg(val, ctx)? as u64),
+        "u8" => Ok(u64::from(checked_narrow_u64::<u8>(
+            parse_u64_json_arg(val, ctx)?,
+            "u8",
+            ctx,
+        )?)),
+        "u16" => Ok(u64::from(checked_narrow_u64::<u16>(
+            parse_u64_json_arg(val, ctx)?,
+            "u16",
+            ctx,
+        )?)),
+        "u32" => Ok(u64::from(checked_narrow_u64::<u32>(
+            parse_u64_json_arg(val, ctx)?,
+            "u32",
+            ctx,
+        )?)),
+        "u64" => parse_u64_json_arg(val, ctx),
+        "i8" => Ok(i64::from(checked_narrow_i64::<i8>(
+            parse_i64_json_arg(val, ctx)?,
+            "i8",
+            ctx,
+        )?) as u64),
+        "i16" => Ok(i64::from(checked_narrow_i64::<i16>(
+            parse_i64_json_arg(val, ctx)?,
+            "i16",
+            ctx,
+        )?) as u64),
+        "i32" => Ok(i64::from(checked_narrow_i64::<i32>(
+            parse_i64_json_arg(val, ctx)?,
+            "i32",
+            ctx,
+        )?) as u64),
+        "i64" => Ok(parse_i64_json_arg(val, ctx)? as u64),
         "f64" => Ok(parse_f64_json_arg(val, ctx)?.to_bits()),
-        "f32" => Ok((parse_f64_json_arg(val, ctx)? as f32).to_bits() as u64),
+        "f32" => {
+            let f = parse_f64_json_arg(val, ctx)? as f32;
+            if !f.is_finite() {
+                return Err(GateError::SchemaInvalid(format!(
+                    "Float value overflows finite f32 range in {ctx}"
+                )));
+            }
+            Ok(f.to_bits() as u64)
+        }
         "bool" => Ok(u64::from(parse_bool_json_arg(val, ctx)?)),
         other => Err(GateError::SchemaInvalid(format!(
             "Unsupported scalar field type '{other}' in {ctx}"
@@ -1285,7 +1355,13 @@ fn encode_wasm_value_word(
     ctx: &str,
     wire_typedefs: &HashMap<String, Vec<(String, String)>>,
     enums: &HashMap<String, Vec<SurfaceVariant>>,
+    depth: usize,
 ) -> Result<u64, GateError> {
+    if depth > MAX_WASM_COMPOSITE_DEPTH {
+        return Err(GateError::SchemaInvalid(format!(
+            "Composite argument nesting depth exceeded limit ({MAX_WASM_COMPOSITE_DEPTH}) in {ctx}"
+        )));
+    }
     if parse_cap_type(fty).is_some() {
         return Ok(val.as_u64().unwrap_or(0));
     }
@@ -1297,7 +1373,15 @@ fn encode_wasm_value_word(
         return Ok(alloc_wasm_str_arg(inst, &s)? as u64);
     }
     if let Some((_, elem_ty)) = parse_vec_type(fty) {
-        return Ok(alloc_wasm_vec_arg(inst, val, ctx, &elem_ty, wire_typedefs, enums)? as u64);
+        return Ok(alloc_wasm_vec_arg(
+            inst,
+            val,
+            ctx,
+            &elem_ty,
+            wire_typedefs,
+            enums,
+            depth + 1,
+        )? as u64);
     }
     let clean = fty
         .trim()
@@ -1305,7 +1389,7 @@ fn encode_wasm_value_word(
         .trim_start_matches('&')
         .trim();
     if wire_typedefs.contains_key(clean) {
-        let sub_ptr = alloc_wasm_composite_arg(inst, val, clean, wire_typedefs, enums)?;
+        let sub_ptr = alloc_wasm_composite_arg(inst, val, clean, wire_typedefs, enums, depth + 1)?;
         return Ok((sub_ptr as u32) as u64);
     }
     scalar_field_word_from_json(val, clean, ctx)
@@ -1318,7 +1402,13 @@ fn alloc_wasm_vec_arg(
     elem_ty: &str,
     wire_typedefs: &HashMap<String, Vec<(String, String)>>,
     enums: &HashMap<String, Vec<SurfaceVariant>>,
+    depth: usize,
 ) -> Result<i64, GateError> {
+    if depth > MAX_WASM_COMPOSITE_DEPTH {
+        return Err(GateError::SchemaInvalid(format!(
+            "Vec argument nesting depth exceeded limit ({MAX_WASM_COMPOSITE_DEPTH}) in {param_name}"
+        )));
+    }
     let arr_vals: Vec<serde_json::Value> = match val {
         serde_json::Value::Array(a) => a.clone(),
         serde_json::Value::String(s) if elem_ty.trim() == "u8" => {
@@ -1348,6 +1438,7 @@ fn alloc_wasm_vec_arg(
             &format!("{param_name}[{idx}]"),
             wire_typedefs,
             enums,
+            depth + 1,
         )?;
         let _ = call_wasm_helper_i64(
             inst,
@@ -1403,7 +1494,13 @@ fn alloc_wasm_composite_arg(
     ty_name: &str,
     wire_typedefs: &HashMap<String, Vec<(String, String)>>,
     enums: &HashMap<String, Vec<SurfaceVariant>>,
+    depth: usize,
 ) -> Result<i32, GateError> {
+    if depth > MAX_WASM_COMPOSITE_DEPTH {
+        return Err(GateError::SchemaInvalid(format!(
+            "Composite struct nesting depth exceeded limit ({MAX_WASM_COMPOSITE_DEPTH}) for '{ty_name}'"
+        )));
+    }
     let clean_ty = ty_name
         .trim()
         .trim_start_matches("mut ")
@@ -1451,6 +1548,7 @@ fn alloc_wasm_composite_arg(
                 &format!("{clean_ty}.{short_field}"),
                 wire_typedefs,
                 enums,
+                depth + 1,
             )?);
             continue;
         }
@@ -1464,6 +1562,7 @@ fn alloc_wasm_composite_arg(
             &format!("{clean_ty}.{fname}"),
             wire_typedefs,
             enums,
+            depth + 1,
         )?);
     }
 
@@ -1515,7 +1614,14 @@ fn decode_wasm_word_for_type(
     fty: &str,
     wire_typedefs: &HashMap<String, Vec<(String, String)>>,
     enums: &HashMap<String, Vec<SurfaceVariant>>,
+    depth: usize,
 ) -> Result<serde_json::Value, GateError> {
+    if depth > MAX_WASM_COMPOSITE_DEPTH {
+        return Err(GateError::sandbox(
+            ERR_GATE_EXECUTION_ERROR,
+            format!("Wasm return decode recursion limit ({MAX_WASM_COMPOSITE_DEPTH}) exceeded"),
+        ));
+    }
     if parse_cap_type(fty).is_some() {
         return Ok(serde_json::json!(word));
     }
@@ -1523,7 +1629,7 @@ fn decode_wasm_word_for_type(
         return Ok(serde_json::json!(decode_wasm_str_handle(inst, word as i64)?));
     }
     if let Some((_, elem_ty)) = parse_vec_type(fty) {
-        return decode_wasm_vec_handle(inst, word as i64, &elem_ty, wire_typedefs, enums);
+        return decode_wasm_vec_handle(inst, word as i64, &elem_ty, wire_typedefs, enums, depth + 1);
     }
     let clean = fty
         .trim()
@@ -1531,7 +1637,14 @@ fn decode_wasm_word_for_type(
         .trim_start_matches('&')
         .trim();
     if wire_typedefs.contains_key(clean) {
-        return decode_wasm_composite_return(inst, word as i32, clean, wire_typedefs, enums);
+        return decode_wasm_composite_return(
+            inst,
+            word as i32,
+            clean,
+            wire_typedefs,
+            enums,
+            depth + 1,
+        );
     }
     Ok(decode_scalar_word_to_json(word, clean))
 }
@@ -1542,7 +1655,14 @@ fn decode_wasm_vec_handle(
     elem_ty: &str,
     wire_typedefs: &HashMap<String, Vec<(String, String)>>,
     enums: &HashMap<String, Vec<SurfaceVariant>>,
+    depth: usize,
 ) -> Result<serde_json::Value, GateError> {
+    if depth > MAX_WASM_COMPOSITE_DEPTH {
+        return Err(GateError::sandbox(
+            ERR_GATE_EXECUTION_ERROR,
+            format!("Wasm Vec decode recursion limit ({MAX_WASM_COMPOSITE_DEPTH}) exceeded"),
+        ));
+    }
     let len_i64 = call_wasm_helper_i64(inst, "axiom_vec_len", &[WasmVal::I64(handle)])?;
     if len_i64 < 0 {
         return Err(GateError::sandbox(
@@ -1550,7 +1670,25 @@ fn decode_wasm_vec_handle(
             format!("Negative guest Vec length {len_i64}"),
         ));
     }
-    let len = len_i64 as usize;
+    let len = usize::try_from(len_i64).map_err(|_| {
+        GateError::sandbox(
+            ERR_GATE_EXECUTION_ERROR,
+            format!("Guest Vec length {len_i64} overflows host usize"),
+        )
+    })?;
+    let mem_bytes = inst
+        .memory()
+        .map(|m| m.byte_size(&inst.store))
+        .unwrap_or(0);
+    let max_possible_elems = (mem_bytes / 8).min(MAX_DECODE_VEC_LEN);
+    if len > max_possible_elems {
+        return Err(GateError::sandbox(
+            ERR_GATE_EXECUTION_ERROR,
+            format!(
+                "Guest Vec length {len} exceeds linear memory capacity ({max_possible_elems} elements for {mem_bytes} bytes)"
+            ),
+        ));
+    }
     let mut items = Vec::with_capacity(len);
     for idx in 0..len {
         let w = call_wasm_helper_i64(
@@ -1564,6 +1702,7 @@ fn decode_wasm_vec_handle(
             elem_ty,
             wire_typedefs,
             enums,
+            depth + 1,
         )?);
     }
     Ok(serde_json::Value::Array(items))
@@ -1575,7 +1714,16 @@ fn decode_wasm_composite_return(
     ty_name: &str,
     wire_typedefs: &HashMap<String, Vec<(String, String)>>,
     enums: &HashMap<String, Vec<SurfaceVariant>>,
+    depth: usize,
 ) -> Result<serde_json::Value, GateError> {
+    if depth > MAX_WASM_COMPOSITE_DEPTH {
+        return Err(GateError::sandbox(
+            ERR_GATE_EXECUTION_ERROR,
+            format!(
+                "Wasm composite return recursion limit ({MAX_WASM_COMPOSITE_DEPTH}) exceeded on '{ty_name}'"
+            ),
+        ));
+    }
     let clean_ty = ty_name
         .trim()
         .trim_start_matches("mut ")
@@ -1618,7 +1766,8 @@ fn decode_wasm_composite_return(
 
         for ((fname, fty), &w) in fields.iter().zip(words.iter()).skip(1) {
             if let Some(short_f) = extract_enum_short_field_name(clean_ty, fname, tag) {
-                let decoded = decode_wasm_word_for_type(inst, w, fty, wire_typedefs, enums)?;
+                let decoded =
+                    decode_wasm_word_for_type(inst, w, fty, wire_typedefs, enums, depth + 1)?;
                 out.insert(short_f, decoded);
             }
         }
@@ -1627,7 +1776,7 @@ fn decode_wasm_composite_return(
 
     let mut out = serde_json::Map::new();
     for ((fname, fty), &w) in fields.iter().zip(words.iter()) {
-        let decoded = decode_wasm_word_for_type(inst, w, fty, wire_typedefs, enums)?;
+        let decoded = decode_wasm_word_for_type(inst, w, fty, wire_typedefs, enums, depth + 1)?;
         out.insert(fname.clone(), decoded);
     }
     Ok(serde_json::Value::Object(out))
@@ -1657,7 +1806,7 @@ fn build_wasm_ffi_arg(
     }
 
     if let Some((is_mut, elem_ty)) = parse_vec_type(param_ty) {
-        let handle = alloc_wasm_vec_arg(inst, val, param_name, &elem_ty, wire_typedefs, enums)?;
+        let handle = alloc_wasm_vec_arg(inst, val, param_name, &elem_ty, wire_typedefs, enums, 0)?;
         let mut_rec = is_mut.then(|| {
             (
                 param_name.to_string(),
@@ -1737,18 +1886,77 @@ fn build_wasm_ffi_arg(
             "u8" => {
                 let mut v = Vec::with_capacity(arr_vals.len());
                 for x in &arr_vals {
-                    v.push((parse_u64_json_arg(x, param_name)? & 0xFF) as u8);
+                    v.push(checked_narrow_u64::<u8>(
+                        parse_u64_json_arg(x, param_name)?,
+                        "u8",
+                        param_name,
+                    )?);
                 }
                 FfiValue::SliceU8(v)
             }
-            "u16" | "u32" | "u64" => {
+            "u16" => {
+                let mut v = Vec::with_capacity(arr_vals.len());
+                for x in &arr_vals {
+                    v.push(u64::from(checked_narrow_u64::<u16>(
+                        parse_u64_json_arg(x, param_name)?,
+                        "u16",
+                        param_name,
+                    )?));
+                }
+                FfiValue::SliceU64(v)
+            }
+            "u32" => {
+                let mut v = Vec::with_capacity(arr_vals.len());
+                for x in &arr_vals {
+                    v.push(u64::from(checked_narrow_u64::<u32>(
+                        parse_u64_json_arg(x, param_name)?,
+                        "u32",
+                        param_name,
+                    )?));
+                }
+                FfiValue::SliceU64(v)
+            }
+            "u64" => {
                 let mut v = Vec::with_capacity(arr_vals.len());
                 for x in &arr_vals {
                     v.push(parse_u64_json_arg(x, param_name)?);
                 }
                 FfiValue::SliceU64(v)
             }
-            "i8" | "i16" | "i32" | "i64" => {
+            "i8" => {
+                let mut v = Vec::with_capacity(arr_vals.len());
+                for x in &arr_vals {
+                    v.push(i64::from(checked_narrow_i64::<i8>(
+                        parse_i64_json_arg(x, param_name)?,
+                        "i8",
+                        param_name,
+                    )?));
+                }
+                FfiValue::SliceI64(v)
+            }
+            "i16" => {
+                let mut v = Vec::with_capacity(arr_vals.len());
+                for x in &arr_vals {
+                    v.push(i64::from(checked_narrow_i64::<i16>(
+                        parse_i64_json_arg(x, param_name)?,
+                        "i16",
+                        param_name,
+                    )?));
+                }
+                FfiValue::SliceI64(v)
+            }
+            "i32" => {
+                let mut v = Vec::with_capacity(arr_vals.len());
+                for x in &arr_vals {
+                    v.push(i64::from(checked_narrow_i64::<i32>(
+                        parse_i64_json_arg(x, param_name)?,
+                        "i32",
+                        param_name,
+                    )?));
+                }
+                FfiValue::SliceI64(v)
+            }
+            "i64" => {
                 let mut v = Vec::with_capacity(arr_vals.len());
                 for x in &arr_vals {
                     v.push(parse_i64_json_arg(x, param_name)?);
@@ -1765,7 +1973,13 @@ fn build_wasm_ffi_arg(
             "f32" => {
                 let mut v = Vec::with_capacity(arr_vals.len());
                 for x in &arr_vals {
-                    v.push(parse_f64_json_arg(x, param_name)? as f32);
+                    let f = parse_f64_json_arg(x, param_name)? as f32;
+                    if !f.is_finite() {
+                        return Err(GateError::SchemaInvalid(format!(
+                            "Float value overflows finite f32 range in {param_name}"
+                        )));
+                    }
+                    v.push(f);
                 }
                 FfiValue::SliceF32(v)
             }
@@ -1791,19 +2005,51 @@ fn build_wasm_ffi_arg(
         .trim_start_matches('&')
         .trim();
     let fv = match clean {
-        "u8" => FfiValue::U8((parse_u64_json_arg(val, param_name)? & 0xFF) as u8),
-        "u16" => FfiValue::U16((parse_u64_json_arg(val, param_name)? & 0xFFFF) as u16),
-        "u32" => FfiValue::U32((parse_u64_json_arg(val, param_name)? & 0xFFFF_FFFF) as u32),
+        "u8" => FfiValue::U8(checked_narrow_u64::<u8>(
+            parse_u64_json_arg(val, param_name)?,
+            "u8",
+            param_name,
+        )?),
+        "u16" => FfiValue::U16(checked_narrow_u64::<u16>(
+            parse_u64_json_arg(val, param_name)?,
+            "u16",
+            param_name,
+        )?),
+        "u32" => FfiValue::U32(checked_narrow_u64::<u32>(
+            parse_u64_json_arg(val, param_name)?,
+            "u32",
+            param_name,
+        )?),
         "u64" => FfiValue::U64(parse_u64_json_arg(val, param_name)?),
-        "i8" => FfiValue::I8(parse_i64_json_arg(val, param_name)? as i8),
-        "i16" => FfiValue::I16(parse_i64_json_arg(val, param_name)? as i16),
-        "i32" => FfiValue::I32(parse_i64_json_arg(val, param_name)? as i32),
+        "i8" => FfiValue::I8(checked_narrow_i64::<i8>(
+            parse_i64_json_arg(val, param_name)?,
+            "i8",
+            param_name,
+        )?),
+        "i16" => FfiValue::I16(checked_narrow_i64::<i16>(
+            parse_i64_json_arg(val, param_name)?,
+            "i16",
+            param_name,
+        )?),
+        "i32" => FfiValue::I32(checked_narrow_i64::<i32>(
+            parse_i64_json_arg(val, param_name)?,
+            "i32",
+            param_name,
+        )?),
         "i64" => FfiValue::I64(parse_i64_json_arg(val, param_name)?),
         "f64" => FfiValue::F64(parse_f64_json_arg(val, param_name)?),
-        "f32" => FfiValue::F32(parse_f64_json_arg(val, param_name)? as f32),
+        "f32" => {
+            let f = parse_f64_json_arg(val, param_name)? as f32;
+            if !f.is_finite() {
+                return Err(GateError::SchemaInvalid(format!(
+                    "Float value overflows finite f32 range in {param_name}"
+                )));
+            }
+            FfiValue::F32(f)
+        }
         "bool" => FfiValue::Bool(parse_bool_json_arg(val, param_name)?),
         other if wire_typedefs.contains_key(other) => {
-            let ptr = alloc_wasm_composite_arg(inst, val, other, wire_typedefs, enums)?;
+            let ptr = alloc_wasm_composite_arg(inst, val, other, wire_typedefs, enums, 0)?;
             FfiValue::I32(ptr)
         }
         other => {
@@ -1895,7 +2141,7 @@ fn decode_wasm_return_value(
                 ));
             }
         };
-        return decode_wasm_vec_handle(inst, handle, &elem_ty, wire_typedefs, enums);
+        return decode_wasm_vec_handle(inst, handle, &elem_ty, wire_typedefs, enums, 0);
     }
 
     if wire_typedefs.contains_key(clean) {
@@ -1909,7 +2155,7 @@ fn decode_wasm_return_value(
                 ));
             }
         };
-        return decode_wasm_composite_return(inst, ptr, clean, wire_typedefs, enums);
+        return decode_wasm_composite_return(inst, ptr, clean, wire_typedefs, enums, 0);
     }
 
     let json_val = match clean {
@@ -2034,7 +2280,7 @@ pub fn invoke_wasm_typed(
     for (p_name, handle, len, elem_tag) in direct_mut_records {
         if let Some(vec_elem_ty) = elem_tag.strip_prefix("__v70_vec__:") {
             let decoded =
-                decode_wasm_vec_handle(inst, handle as i64, vec_elem_ty, wire_typedefs, enums)?;
+                decode_wasm_vec_handle(inst, handle as i64, vec_elem_ty, wire_typedefs, enums, 0)?;
             mut_map.insert(p_name, decoded);
         } else if len == 0 {
             mut_map.insert(p_name, serde_json::json!([]));

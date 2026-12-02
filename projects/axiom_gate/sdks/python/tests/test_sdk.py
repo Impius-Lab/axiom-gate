@@ -1,10 +1,14 @@
-"""Live end-to-end integration tests for the zero-dependency AXIOM Gate Python SDK."""
+"""Live end-to-end integration and security-hardening tests for the AXIOM Gate Python SDK."""
 
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import stat
+import subprocess
 import sys
+import urllib.request
 
 import pytest
 
@@ -14,6 +18,7 @@ if str(SDK_ROOT) not in sys.path:
 
 from axiom_gate import (  # noqa: E402
     AxiomGateClient,
+    AxiomGateError,
     GateCallResult,
     GateToolSpec,
     dispatch_anthropic_tool_use,
@@ -26,16 +31,29 @@ from axiom_gate import (  # noqa: E402
 from axiom_gate import cli as gate_cli  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[5]
-AXIOM_BIN = Path(resolve_axiom_binary(search_from=REPO_ROOT))
 STANDALONE_GATE_BIN = (
     REPO_ROOT
     / "target"
     / "release"
     / ("axiom-gate.exe" if sys.platform.startswith("win") else "axiom-gate")
 )
+AXIOM_BIN = (
+    STANDALONE_GATE_BIN
+    if STANDALONE_GATE_BIN.is_file()
+    else Path(resolve_axiom_binary(search_from=REPO_ROOT))
+)
 POLICIES_DIR = REPO_ROOT / "projects" / "axiom_gate" / "policies"
-DATA_OUTPUT_DIR = REPO_ROOT / "projects" / "axiom_gate" / "data" / "output"
 DEMO_PUBKEY = (POLICIES_DIR / "demo_org.pub").read_text(encoding="utf-8").strip()
+
+
+def _resolve_report_writer_dir() -> Path:
+    policy_file = POLICIES_DIR / "jailed_report_writer.gate.policy.json"
+    policy = json.loads(policy_file.read_text(encoding="utf-8"))
+    allow_dirs = policy.get("sandbox", {}).get("allow_dirs", [])
+    if allow_dirs:
+        return (POLICIES_DIR / allow_dirs[0]).resolve()
+    return (REPO_ROOT / "projects" / "axiom_gate" / "data" / "reports").resolve()
+
 
 EXPECTED_TOOL_NAMES = {
     "allowlisted_webhook_sender",
@@ -142,8 +160,9 @@ def test_live_secret_safe_reader_redaction_and_path_traversal_block(tmp_path: Pa
 
 def test_live_jailed_report_writer_blocks_ps1_and_allows_markdown(tmp_path: Path) -> None:
     ledger = tmp_path / "writer_ledger.jsonl"
-    target_md = DATA_OUTPUT_DIR / "summary.md"
-    target_ps1 = DATA_OUTPUT_DIR / "evil.ps1"
+    writer_dir = _resolve_report_writer_dir()
+    target_md = writer_dir / "summary.md"
+    target_ps1 = writer_dir / "evil.ps1"
     if target_md.exists():
         target_md.unlink()
     if target_ps1.exists():
@@ -180,7 +199,7 @@ def test_live_jailed_report_writer_blocks_ps1_and_allows_markdown(tmp_path: Path
             assert pin_override.failed_lock == 4
             assert pin_override.diagnostic_code == "E0732_GATE_SCHEMA_INVALID"
 
-            # Allowed markdown report inside jailed data/output must succeed
+            # Allowed markdown report inside jailed reports/output dir must succeed
             body = "# Daily Support Summary\n\nAll sensitive fields redacted.\n"
             allowed = gate.call(
                 "jailed_report_writer",
@@ -230,7 +249,7 @@ def test_openai_anthropic_and_langchain_adapters_round_trip(tmp_path: Path) -> N
         assert oa_bad.ok is False
         assert oa_bad.diagnostic_code == "E0732_GATE_SCHEMA_INVALID"
 
-        # Anthropic adapter
+        # Anthropic adapter — strictly standard tool_result keys (no extra gate_result key)
         anthropic_tools = to_anthropic_tools(gate)
         assert len(anthropic_tools) == 7
         assert all("name" in t and "input_schema" in t for t in anthropic_tools)
@@ -243,6 +262,8 @@ def test_openai_anthropic_and_langchain_adapters_round_trip(tmp_path: Path) -> N
                 "input": {"path": "../../.env", "max_chars": 256},
             },
         )
+        assert set(anth_block.keys()) == {"type", "tool_use_id", "is_error", "content"}
+        assert "gate_result" not in anth_block
         assert anth_block["type"] == "tool_result"
         assert anth_block["tool_use_id"] == "toolu_test_01"
         assert anth_block["is_error"] is True
@@ -292,7 +313,7 @@ def test_pro_pack_license_gating_and_arena_bridge(tmp_path: Path) -> None:
         assert arena_rep["passed"] == 1
         assert arena_rep["scenarios"][0]["actual_code"] == "E0712_SANDBOX_PATH_ESCAPE"
 
-    # With offline Ed25519 Pro license, csv_pii_reader unlocks & redacts PII + caps rows
+    # With offline Ed25519 Pro license (passed via child env, never argv), csv_pii_reader unlocks
     with AxiomGateClient(
         policy_dir=POLICIES_DIR,
         axiom_bin=AXIOM_BIN,
@@ -300,6 +321,13 @@ def test_pro_pack_license_gating_and_arena_bridge(tmp_path: Path) -> None:
         license_token=GOLDEN_PRO_TOKEN,
         license_pubkey=GOLDEN_PRO_PUBKEY,
     ) as pro_gate:
+        mcp_argv = pro_gate._build_mcp_serve_args()
+        assert all("--license" not in arg for arg in mcp_argv), f"License leaked in argv: {mcp_argv}"
+        assert f"--pubkey={DEMO_PUBKEY}" in mcp_argv
+        child_env = pro_gate._build_env()
+        assert child_env["AXIOM_GATE_LICENSE"] == GOLDEN_PRO_TOKEN
+        assert child_env["AXIOM_GATE_LICENSE_PUBKEY"] == GOLDEN_PRO_PUBKEY
+
         csv_res = pro_gate.call(
             "csv_pii_reader",
             csv_path="analytics_sample.csv",
@@ -326,9 +354,6 @@ def test_python_cli_launcher_and_standalone_axiom_gate_binary(
     resolved = resolve_axiom_binary()
     assert Path(resolved).resolve() == STANDALONE_GATE_BIN.resolve()
 
-    # Run Python CLI launcher in a subprocess so stdout capture works cleanly across platforms
-    import subprocess
-
     proc = subprocess.run(
         [sys.executable, "-m", "axiom_gate.cli", "--version"],
         cwd=str(SDK_ROOT),
@@ -338,9 +363,140 @@ def test_python_cli_launcher_and_standalone_axiom_gate_binary(
         check=False,
     )
     assert proc.returncode == 0, f"axiom_gate.cli --version failed: {proc.stderr}"
-    assert proc.stdout.strip() == "axiom-gate 0.1.0"
+    assert proc.stdout.strip() == "axiom-gate 0.1.1"
 
-    # Also verify direct in-process launcher return code
     rc = gate_cli.main(["--version"])
     assert rc == 0
     _ = capsys.readouterr()
+
+
+def test_resolver_blocks_untrusted_cwd_workspace_hijack_by_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AG-18: Untrusted CWD / policy_dir target/release binaries must NOT be executed by default."""
+    untrusted_repo = tmp_path / "untrusted_repo"
+    decoy_dir = untrusted_repo / "target" / "release"
+    decoy_dir.mkdir(parents=True)
+    decoy_bin = decoy_dir / gate_cli.GATE_EXE
+    decoy_bin.write_bytes(b"\x7fELFdecoy-binary" if not gate_cli.IS_WIN else b"MZdecoy-binary")
+    if not gate_cli.IS_WIN:
+        decoy_bin.chmod(0o755)
+
+    fake_home = tmp_path / "empty_home"
+    fake_home.mkdir()
+
+    monkeypatch.delenv("AXIOM_GATE_BIN", raising=False)
+    monkeypatch.delenv("AXIOM_BIN", raising=False)
+    monkeypatch.delenv("AXIOM_GATE_DEV_WORKSPACE", raising=False)
+    monkeypatch.setenv("AXIOM_GATE_AUTO_DOWNLOAD", "0")
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr(gate_cli, "_cached_binary_path", lambda: fake_home / ".axiom-gate" / "bin" / gate_cli.GATE_EXE)
+    monkeypatch.chdir(untrusted_repo)
+
+    # Default mode must ignore decoy target/release in CWD and search_from
+    resolved_default = resolve_axiom_binary(search_from=untrusted_repo)
+    assert Path(resolved_default).name == gate_cli.GATE_EXE
+    assert str(decoy_bin) not in resolved_default
+
+    with pytest.raises(FileNotFoundError):
+        gate_cli.resolve_native_gate_binary(search_from=untrusted_repo, allow_auto_download=False)
+
+    # Explicit opt-in AXIOM_GATE_DEV_WORKSPACE=1 enables local workspace discovery
+    monkeypatch.setenv("AXIOM_GATE_DEV_WORKSPACE", "1")
+    resolved_dev = resolve_axiom_binary(search_from=untrusted_repo)
+    assert Path(resolved_dev).resolve() == decoy_bin.resolve()
+
+
+def test_resolver_skips_shims_on_path_and_prefers_cached_home_binary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shim_dir = tmp_path / "node_modules" / ".bin"
+    shim_dir.mkdir(parents=True)
+    shim = shim_dir / gate_cli.GATE_EXE
+    shim.write_bytes(b"#!/usr/bin/env node\nconsole.log('shim')\n")
+    if not gate_cli.IS_WIN:
+        shim.chmod(0o755)
+
+    real_dir = tmp_path / "real_bin"
+    real_dir.mkdir()
+    real_bin = real_dir / gate_cli.GATE_EXE
+    real_bin.write_bytes(b"MZreal-native" if gate_cli.IS_WIN else b"\x7fELFreal-native")
+    if not gate_cli.IS_WIN:
+        real_bin.chmod(stat.S_IRWXU)
+
+    found = gate_cli.find_native_on_path(
+        gate_cli.GATE_EXE,
+        path_env=os.pathsep.join([str(shim_dir), str(real_dir)]),
+    )
+    assert found is not None
+    assert Path(found).resolve() == real_bin.resolve()
+
+    # ~/.axiom-gate/bin takes precedence over PATH
+    cached_bin = tmp_path / "home" / ".axiom-gate" / "bin" / gate_cli.GATE_EXE
+    cached_bin.parent.mkdir(parents=True)
+    cached_bin.write_bytes(b"MZcached-native" if gate_cli.IS_WIN else b"\x7fELFcached-native")
+    if not gate_cli.IS_WIN:
+        cached_bin.chmod(0o755)
+
+    monkeypatch.delenv("AXIOM_GATE_BIN", raising=False)
+    monkeypatch.delenv("AXIOM_BIN", raising=False)
+    monkeypatch.delenv("AXIOM_GATE_DEV_WORKSPACE", raising=False)
+    monkeypatch.setenv("PATH", str(real_dir))
+    monkeypatch.setattr(gate_cli, "_cached_binary_path", lambda: cached_bin)
+    assert Path(resolve_axiom_binary()).resolve() == cached_bin.resolve()
+
+
+def test_downloader_validation_https_redirects_and_pinned_checksums() -> None:
+    assert gate_cli.PINNED_RELEASE_VERSION == "v0.1.1"
+    assert len(gate_cli.PINNED_RELEASE_SHA256_BY_VERSION["v0.1.0"]) == 4
+    for ver_map in gate_cli.PINNED_RELEASE_SHA256_BY_VERSION.values():
+        for sha in ver_map.values():
+            assert len(sha) == 64
+
+    assert gate_cli._validate_repo("Impius-Lab/axiom-gate") == "Impius-Lab/axiom-gate"
+    for bad_repo in ("../evil/repo", "a/b?x=1", "a@b/c", "noslash", "a/b/c", "a/.."):
+        with pytest.raises(ValueError):
+            gate_cli._validate_repo(bad_repo)
+
+    assert gate_cli._validate_version("latest") == "latest"
+    assert gate_cli._validate_version("v0.1.0") == "v0.1.0"
+    assert gate_cli._validate_version("v0.2.1-rc.1") == "v0.2.1-rc.1"
+    for bad_ver in ("0.1.0", "../v0.1.0", "v0.1.0?a=1", "v1.0", "v0.1.0#frag"):
+        with pytest.raises(ValueError):
+            gate_cli._validate_version(bad_ver)
+
+    assert gate_cli._is_safe_archive_member("axiom-gate") is True
+    assert gate_cli._is_safe_archive_member("./axiom-gate") is True
+    for bad_member in ("../axiom-gate", "/usr/bin/axiom-gate", "a/../../axiom-gate", "C:/axiom-gate.exe"):
+        assert gate_cli._is_safe_archive_member(bad_member) is False
+
+    handler = gate_cli._HttpsOnlyRedirectHandler()
+    req = urllib.request.Request("https://github.com/Impius-Lab/axiom-gate/releases/download/v0.1.0/a")
+    with pytest.raises(RuntimeError, match="non-HTTPS redirect"):
+        handler.redirect_request(req, None, 302, "Found", {}, "http://evil.example/bin")
+
+
+def test_client_rpc_timeout_and_equals_arg_syntax(tmp_path: Path) -> None:
+    client = AxiomGateClient(
+        policy_dir=POLICIES_DIR,
+        axiom_bin=AXIOM_BIN,
+        pubkey=DEMO_PUBKEY,
+        allow_unpinned_dev=True,
+        rpc_timeout_s=0.3,
+    )
+    assert client._build_env()["AXIOM_GATE_ALLOW_UNPINNED_DEV"] == "1"
+    argv = client._build_mcp_serve_args()
+    assert f"--policy-dir={POLICIES_DIR.resolve()}" in argv
+    assert f"--pubkey={DEMO_PUBKEY}" in argv
+
+    # Launch a tiny Python script that reads stdin and sleeps without answering -> must time out cleanly
+    hang_script = tmp_path / "hang_mcp.py"
+    hang_script.write_text("import sys, time\nsys.stdin.readline()\ntime.sleep(10)\n", encoding="utf-8")
+
+    # Monkey-override _build_mcp_serve_args to spawn the hung Python script
+    client._build_mcp_serve_args = lambda: [sys.executable, str(hang_script)]  # type: ignore[method-assign]
+    with pytest.raises(AxiomGateError, match="timed out"):
+        client._ensure_started()
+    assert client.pid is None

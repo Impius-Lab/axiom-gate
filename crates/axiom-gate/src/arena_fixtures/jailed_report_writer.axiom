@@ -1,0 +1,14 @@
+mod jailed_report_writer
+type Result<T, E> = Ok { val: T } | Err { err: E }
+fn write_safe_report(c_fw: Cap<"fs.write">, c_clk: Cap<"clock">, output_path: Str, content: Str, max_bytes: u64) -> Result<u64, u64> with [fs.write, clock]
+  ens str_len(output_path) != 0 || ret == Err { err: 2 } {
+  if str_len(output_path) == 0 then { Err { err: 2 } } else {
+    if str_len(content) > max_bytes then { Err { err: 1005 } } else {
+      let n = str_len(output_path);
+      if n >= 4 && str_eq(str_slice(output_path, n - 4, n), ".ps1") then { Err { err: 1006 } } else {
+        let _t = clock_now_ms(c_clk);
+        fs_write_str(c_fw, output_path, content)
+      }
+    }
+  }
+}

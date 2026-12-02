@@ -1,0 +1,24 @@
+mod quant_order_guard
+type Result<T, E> = Ok { val: T } | Err { err: E }
+fn submit_guarded_order(c_http: Cap<"net.http">, c_fr: Cap<"fs.read">, c_fw: Cap<"fs.write">, c_clk: Cap<"clock">, symbol: Str, side_code: u64, notional_usd_cents: u64, max_position_usd_cents: u64, leverage_bps: u64, max_leverage_bps: u64, daily_loss_usd_cents: u64, max_daily_drawdown_cents: u64, exchange_url: Str, journal_path: Str) -> Result<u64, u64> with [net.http, fs.read, fs.write, clock]
+  ens notional_usd_cents != 0 || ret == Err { err: 2001 }
+  ens notional_usd_cents <= max_position_usd_cents || ret == Err { err: 2001 }
+  ens notional_usd_cents == 0 || notional_usd_cents > max_position_usd_cents || leverage_bps <= max_leverage_bps || ret == Err { err: 2002 } {
+  if notional_usd_cents == 0 || notional_usd_cents > max_position_usd_cents then { Err { err: 2001 } } else {
+    if leverage_bps > max_leverage_bps then { Err { err: 2002 } } else {
+      if daily_loss_usd_cents >= max_daily_drawdown_cents then { Err { err: 2003 } } else {
+        if side_code != 1 && side_code != 2 then { Err { err: 2004 } } else {
+          let _t = clock_now_ms(c_clk);
+          let _r = fs_read_str(c_fr, journal_path);
+          match http_post(c_http, exchange_url, symbol) {
+            case Err { err: e } => Err { err: e },
+            case Ok { val: _ack } => match fs_write_str(c_fw, journal_path, symbol) {
+              case Err { err: je } => Err { err: je },
+              case Ok { val: _n } => Ok { val: notional_usd_cents },
+            },
+          }
+        }
+      }
+    }
+  }
+}

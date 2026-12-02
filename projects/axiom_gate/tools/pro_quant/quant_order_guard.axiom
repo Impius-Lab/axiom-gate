@@ -12,26 +12,26 @@ use std_generic
 fn submit_guarded_order(c_http: Cap<"net.http">, c_fr: Cap<"fs.read">, c_fw: Cap<"fs.write">, c_clk: Cap<"clock">, symbol: Str, side_code: u64, notional_usd_cents: u64, max_position_usd_cents: u64, leverage_bps: u64, max_leverage_bps: u64, daily_loss_usd_cents: u64, max_daily_drawdown_cents: u64, exchange_url: Str, journal_path: Str) -> Result<u64, u64> with [net.http, fs.read, fs.write, clock]
   ens notional_usd_cents != 0 || ret == Err { err: 2001 }
   ens notional_usd_cents <= max_position_usd_cents || ret == Err { err: 2001 }
-  ens notional_usd_cents == 0 || notional_usd_cents > max_position_usd_cents || leverage_bps <= max_leverage_bps || ret == Err { err: 2002 }
-  ens notional_usd_cents == 0 || notional_usd_cents > max_position_usd_cents || leverage_bps > max_leverage_bps || daily_loss_usd_cents < max_daily_drawdown_cents || ret == Err { err: 2003 }
-  ens notional_usd_cents == 0 || notional_usd_cents > max_position_usd_cents || leverage_bps > max_leverage_bps || daily_loss_usd_cents >= max_daily_drawdown_cents || side_code == 1 || side_code == 2 || ret == Err { err: 2004 } {
+  ens notional_usd_cents == 0 || notional_usd_cents > max_position_usd_cents || (leverage_bps >= 1 && leverage_bps <= max_leverage_bps) || ret == Err { err: 2002 }
+  ens notional_usd_cents == 0 || notional_usd_cents > max_position_usd_cents || leverage_bps == 0 || leverage_bps > max_leverage_bps || daily_loss_usd_cents < max_daily_drawdown_cents || ret == Err { err: 2003 }
+  ens notional_usd_cents == 0 || notional_usd_cents > max_position_usd_cents || leverage_bps == 0 || leverage_bps > max_leverage_bps || daily_loss_usd_cents >= max_daily_drawdown_cents || side_code == 1 || side_code == 2 || ret == Err { err: 2004 } {
   if notional_usd_cents == 0 || notional_usd_cents > max_position_usd_cents then {
-Err { err: 2001 }
+    Err { err: 2001 }
   } else {
-if leverage_bps > max_leverage_bps then {
-Err { err: 2002 }
+    if leverage_bps == 0 || leverage_bps > max_leverage_bps then {
+      Err { err: 2002 }
     } else {
-if daily_loss_usd_cents >= max_daily_drawdown_cents then {
-Err { err: 2003 }
+      if daily_loss_usd_cents >= max_daily_drawdown_cents then {
+        Err { err: 2003 }
       } else {
-if side_code != 1 && side_code != 2 then {
-Err { err: 2004 }
+        if side_code != 1 && side_code != 2 then {
+          Err { err: 2004 }
         } else {
-if str_len(symbol) == 0 then {
-Err { err: 2005 }
+          if !is_valid_trading_symbol(symbol) then {
+            Err { err: 2005 }
           } else {
-if str_len(exchange_url) == 0 then {
-Err { err: 9 }
+            if str_len(exchange_url) == 0 then {
+              Err { err: 9 }
             } else {
               let ts = clock_now_ms(c_clk);
               let body = build_quant_order_payload(symbol, side_code, notional_usd_cents, leverage_bps, ts);

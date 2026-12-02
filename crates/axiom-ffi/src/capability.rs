@@ -10,14 +10,25 @@
 //! prior to guest linear memory allocation or WebAssembly execution.
 
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 
 use crate::error::FfiError;
 
-const TOKEN_DOMAIN_TAG: &[u8] = b"AXIOM_CAPABILITY_TOKEN_BLAKE3_V1";
+const TOKEN_DOMAIN_TAG: &[u8] = b"AXIOM_CAPABILITY_TOKEN_BLAKE3_KEYED_V2";
+
+fn process_token_key() -> &'static [u8; 32] {
+    static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let mut key = [0u8; 32];
+        getrandom::getrandom(&mut key)
+            .expect("OS CSPRNG failure while initializing per-process CapFfiToken key");
+        key
+    })
+}
 
 fn compute_token_signature(interface: Option<&str>) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = blake3::Hasher::new_keyed(process_token_key());
     hasher.update(TOKEN_DOMAIN_TAG);
     match interface {
         Some(iface) => {
@@ -68,10 +79,10 @@ impl CapFfiToken {
         self.interface.as_deref()
     }
 
-    /// Validates the BLAKE3 cryptographic signature of this token.
+    /// Validates the per-process keyed BLAKE3 cryptographic MAC of this token in constant time.
     pub fn is_valid(&self) -> bool {
         let expected = compute_token_signature(self.interface.as_deref());
-        self.signature == expected
+        blake3::Hash::from_bytes(self.signature) == blake3::Hash::from_bytes(expected)
     }
 
     /// Checks if this token authorizes the requested interface.
