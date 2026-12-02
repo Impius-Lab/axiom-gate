@@ -31,6 +31,7 @@ export interface WorkerEnv {
   WHOP_PRODUCT_PRO_GITHUB?: string;
   WHOP_PRODUCT_PRO_CSV?: string;
   WHOP_PRODUCT_TEAM_ORG?: string;
+  WHOP_IGNORED_PRODUCTS?: string;
   GOOGLE_SITE_VERIFICATION?: string;
   RESEND_API_KEY?: string;
   LICENSE_FROM_EMAIL?: string;
@@ -411,6 +412,20 @@ async function handleWhopWebhook(
       readString(data, "tier") ?? readString(metadataObj, "tier");
     const tier = resolveProductTier(productCandidates, explicitTier, env);
     if (!tier) {
+      const ignoredSet = new Set(
+        (env.WHOP_IGNORED_PRODUCTS ?? "")
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+      );
+      if (productCandidates.some((cid) => ignoredSet.has(cid))) {
+        return jsonResponse({
+          ok: true,
+          ignored: true,
+          reason: "sibling_product_ignored",
+          product_id: productId,
+        });
+      }
       return jsonResponse(
         { ok: false, error: `Unmapped Whop product_id: ${productId ?? "none"}` },
         400,
@@ -562,7 +577,9 @@ async function handleWhopWebhook(
     eventType === "membership.deactivated" ||
     eventType === "membership.went_invalid" ||
     eventType === "membership.cancelled" ||
-    eventType === "payment.refunded"
+    eventType === "payment.refunded" ||
+    eventType === "refund.created" ||
+    eventType === "refund.updated"
   ) {
     const whopMembershipId =
       readString(membershipObj, "id") ??

@@ -33,11 +33,13 @@
   //   - AXIOM_GATE_LICENSE_PRIVKEY_HEX
   "vars": {
     "AXIOM_GATE_LICENSE_PUBKEY_HEX": "70308151048772ebc5d471c99b973bb3b81395184c1d744850c77eabb638f4b3",
-    "WHOP_PRODUCT_PRO_ALL": "prod_axiom_gate_pro_all",
-    "WHOP_PRODUCT_PRO_QUANT": "prod_axiom_gate_pro_quant",
-    "WHOP_PRODUCT_PRO_GITHUB": "prod_axiom_gate_pro_github",
-    "WHOP_PRODUCT_PRO_CSV": "prod_axiom_gate_pro_csv",
-    "WHOP_PRODUCT_TEAM_ORG": "prod_axiom_gate_team_org",
+    "WHOP_PRODUCT_PRO_ALL": "prod_sVjBvutLpgmkd",
+    "WHOP_PRODUCT_PRO_QUANT": "prod_9MG8rNNer2qwr",
+    "WHOP_PRODUCT_PRO_GITHUB": "prod_ZZh8CTmT5mH0a",
+    "WHOP_PRODUCT_PRO_CSV": "prod_XFCVs5JydTfr9",
+    "WHOP_PRODUCT_TEAM_ORG": "prod_74EMgMA3T0iyj",
+    "WHOP_IGNORED_PRODUCTS": "prod_by0dkdsvWEVja",
+    "AXIOM_GATE_SITE_URL": "https://axiom-gate-site.weight-space-engineering.workers.dev",
     "LICENSE_FROM_EMAIL": "licenses@axiom-gate.dev",
     "GOOGLE_SITE_VERIFICATION": ""
   }

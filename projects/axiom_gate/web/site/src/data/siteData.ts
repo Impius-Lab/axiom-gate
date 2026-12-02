@@ -1100,12 +1100,19 @@ export interface EnterpriseOfferSpec {
   mailtoHref: string;
 }
 
-function readCheckoutUrl(val: string | undefined): string | undefined {
-  if (!val) {
-    return undefined;
+function readCheckoutUrl(
+  val: string | undefined,
+  fallbackUrl?: string,
+): string | undefined {
+  if (val) {
+    const trimmed = val.trim();
+    if (/^https:\/\/.+/.test(trimmed)) {
+      return trimmed;
+    }
   }
-  const trimmed = val.trim();
-  return /^https:\/\/.+/.test(trimmed) ? trimmed : undefined;
+  return fallbackUrl && /^https:\/\/.+/.test(fallbackUrl)
+    ? fallbackUrl
+    : undefined;
 }
 
 export const PRO_OFFERS: ProOfferSpec[] = [
@@ -1124,7 +1131,10 @@ export const PRO_OFFERS: ProOfferSpec[] = [
       "Perpetual v1.x offline Ed25519 token (expires_at_ms: null)",
     ],
     envKey: "VITE_WHOP_CHECKOUT_PRO_ALL",
-    checkoutUrl: readCheckoutUrl(import.meta.env.VITE_WHOP_CHECKOUT_PRO_ALL),
+    checkoutUrl: readCheckoutUrl(
+      import.meta.env.VITE_WHOP_CHECKOUT_PRO_ALL,
+      "https://whop.com/checkout/plan_svH1civ3H8oSx/",
+    ),
   },
   {
     tier: "pro_quant",
@@ -1139,7 +1149,10 @@ export const PRO_OFFERS: ProOfferSpec[] = [
       "Pinned exchange/signer-proxy HTTPS route + zero-secret host broker",
     ],
     envKey: "VITE_WHOP_CHECKOUT_PRO_QUANT",
-    checkoutUrl: readCheckoutUrl(import.meta.env.VITE_WHOP_CHECKOUT_PRO_QUANT),
+    checkoutUrl: readCheckoutUrl(
+      import.meta.env.VITE_WHOP_CHECKOUT_PRO_QUANT,
+      "https://whop.com/checkout/plan_9naip7VWomgss/",
+    ),
   },
   {
     tier: "pro_github",
@@ -1154,7 +1167,10 @@ export const PRO_OFFERS: ProOfferSpec[] = [
       "Host-only GITHUB_TOKEN injection + outbound secret block",
     ],
     envKey: "VITE_WHOP_CHECKOUT_PRO_GITHUB",
-    checkoutUrl: readCheckoutUrl(import.meta.env.VITE_WHOP_CHECKOUT_PRO_GITHUB),
+    checkoutUrl: readCheckoutUrl(
+      import.meta.env.VITE_WHOP_CHECKOUT_PRO_GITHUB,
+      "https://whop.com/checkout/plan_7RfrJVoiwIvK2/",
+    ),
   },
   {
     tier: "pro_csv",
@@ -1169,7 +1185,10 @@ export const PRO_OFFERS: ProOfferSpec[] = [
       "Zero network capability proven by frozen axiom-tcb",
     ],
     envKey: "VITE_WHOP_CHECKOUT_PRO_CSV",
-    checkoutUrl: readCheckoutUrl(import.meta.env.VITE_WHOP_CHECKOUT_PRO_CSV),
+    checkoutUrl: readCheckoutUrl(
+      import.meta.env.VITE_WHOP_CHECKOUT_PRO_CSV,
+      "https://whop.com/checkout/plan_X9cO8wFpNKANW/",
+    ),
   },
   {
     tier: "team_org",
@@ -1186,7 +1205,10 @@ export const PRO_OFFERS: ProOfferSpec[] = [
       "Priority email support for policy architecture and MCP rollouts",
     ],
     envKey: "VITE_WHOP_CHECKOUT_TEAM_ORG",
-    checkoutUrl: readCheckoutUrl(import.meta.env.VITE_WHOP_CHECKOUT_TEAM_ORG),
+    checkoutUrl: readCheckoutUrl(
+      import.meta.env.VITE_WHOP_CHECKOUT_TEAM_ORG,
+      "https://whop.com/checkout/plan_7y9BOhrEMDxnW/",
+    ),
   },
 ];
 
