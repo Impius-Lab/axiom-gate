@@ -1,0 +1,69 @@
+{
+  "schema_version": "axiom-gate/v1",
+  "tool_name": "allowlisted_webhook_sender",
+  "pack_tier": "core",
+  "description": "Send outbound operational alerts strictly to allowlisted Slack webhooks with host-pinned payload ceiling and pre-flight secret scanning",
+  "entry_function": "send_alert_webhook",
+  "module_path": "../tools/core/allowlisted_webhook_sender.axiom",
+  "trust_manifest_path": "allowlisted_webhook_sender.trust.jsonld",
+  "pcc_bundle_path": "allowlisted_webhook_sender.pcc.json",
+  "module_blake3": "blake3:556139f5bca71ffc6a4198bf2390eec851b3fd2e60462687c95680c6a8340d95",
+  "manifest_id": "axiom_gate_allowlisted_webhook_sender_556139f5bca71ffc",
+  "execution_backend": "wasm",
+  "fuel_limit": 50000000,
+  "rate_limit_per_minute": 60,
+  "sandbox": {
+    "allow_dirs": [],
+    "allow_hosts": [],
+    "allow_routes": [
+      {
+        "scheme": "https",
+        "method": "POST",
+        "host_port": "hooks.slack.com:443",
+        "path_prefix": "/services/"
+      }
+    ],
+    "block_private_ips": true,
+    "secret_bindings": [
+      {
+        "scheme": "https",
+        "host_port": "hooks.slack.com:443",
+        "path_prefix": "/services/",
+        "header_name": "Authorization",
+        "env_var": "SLACK_WEBHOOK_TOKEN",
+        "value_prefix": "Bearer "
+      }
+    ]
+  },
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "channel": {
+        "type": "string"
+      },
+      "message": {
+        "type": "string"
+      },
+      "webhook_url": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "webhook_url",
+      "channel",
+      "message"
+    ],
+    "type": "object"
+  },
+  "arg_mapping": [
+    "webhook_url",
+    "channel",
+    "message",
+    "max_bytes"
+  ],
+  "pinned_args": {
+    "max_bytes": 2048
+  },
+  "signer_public_key": "ed25519:7d1f2eeda04dcad42460262c125586c242432c2050139e76e62034dafeb52f4d",
+  "signature": "ed25519:f549b0f75b6cfbe31a3ec97818ed3ef24f85448ad75504553e95fbba4ee3a6c6b9942cc5898684094f89061cd1928f22e3e84978411ac159e4d1f4ffcdc5c306"
+}

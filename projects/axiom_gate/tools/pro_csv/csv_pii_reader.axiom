@@ -1,0 +1,37 @@
+// AXIOM Gate Commercial Pro Pack C (pro_csv) — Source-Available for Audit
+// Production execution requires a valid GATE-PRO-V1 license (pro_csv, pro_all, or team_org).
+// See COMMERCIAL-PRO-LICENSE.md for full open-core and commercial terms.
+
+mod csv_pii_reader
+
+use std_str
+use gate_common
+use std_generic
+
+fn read_redacted_csv(c_fr: Cap<"fs.read">, c_clk: Cap<"clock">, csv_path: Str, max_rows: u64, max_chars: u64) -> Result<Str, u64> with [fs.read, clock]
+  ens str_len(csv_path) != 0 || ret == Err { err: 2 }
+  ens str_len(csv_path) == 0 || max_rows != 0 || ret == Err { err: 4001 }
+  ens str_len(csv_path) == 0 || max_rows == 0 || max_chars != 0 || ret == Err { err: 4002 } {
+  if str_len(csv_path) == 0 then {
+Err { err: 2 }
+  } else {
+if max_rows == 0 then {
+Err { err: 4001 }
+    } else {
+if max_chars == 0 then {
+Err { err: 4002 }
+      } else {
+        let _ts = clock_now_ms(c_clk);
+        match fs_read_str(c_fr, csv_path) {
+          case Err { err: code } => Err { err: code },
+          case Ok { val: raw } => {
+            let sliced = slice_csv_rows(raw, max_rows);
+            let redacted = redact_sensitive_text(sliced);
+            let clean_csv = truncate_str(redacted, max_chars);
+            Ok { val: clean_csv }
+          },
+        }
+      }
+    }
+  }
+}

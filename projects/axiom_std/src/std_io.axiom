@@ -1,0 +1,63 @@
+mod std_io
+
+use std_str
+use std_generic
+
+fn read_config_u64(c_fr: Cap<"fs.read">, path: Str) -> Result<u64, u64> with [fs.read]
+  ens str_len(path) != 0 || ret == Err { err: 2 } {
+  if str_len(path) == 0 then {
+Err { err: 2 }
+  } else {
+match fs_read_str(c_fr, path) {
+      case Err { err: code } => Err { err: code },
+      case Ok { val: raw } => str_parse_u64(str_trim_ascii(raw)),
+    }
+  }
+}
+
+fn append_audit_line(c_fr: Cap<"fs.read">, c_fw: Cap<"fs.write">, path: Str, line: Str) -> Result<u64, u64> with [fs.read, fs.write]
+  ens str_len(path) != 0 || ret == Err { err: 2 } {
+  if str_len(path) == 0 then {
+Err { err: 2 }
+  } else {
+    let payload = if str_len(line) > 0 then {
+if str_byte_at(line, str_len(line) - 1) == 10 then {
+line
+  } else {
+str_concat(line, "\n")
+  }
+} else {
+str_concat(line, "\n")
+};
+    match fs_read_str(c_fr, path) {
+      case Ok { val: prev } => if str_len(prev) == 0 then {
+fs_write_str(c_fw, path, payload)
+      } else {
+if str_byte_at(prev, str_len(prev) - 1) == 10 then {
+fs_write_str(c_fw, path, str_concat(prev, payload))
+        } else {
+fs_write_str(c_fw, path, str_concat(str_concat(prev, "\n"), payload))
+        }
+      },
+      case Err { err: code } => if code == 5 then {
+fs_write_str(c_fw, path, payload)
+      } else {
+Err { err: code }
+      },
+    }
+  }
+}
+
+fn post_json_metric(c_http: Cap<"net.http">, url: Str, key: Str, val: u64) -> Result<Str, u64> with [net.http]
+  ens str_len(url) != 0 || ret == Err { err: 9 }
+  ens str_len(key) != 0 || ret == Err { err: 9 } {
+  if str_len(url) == 0 || str_len(key) == 0 then {
+Err { err: 9 }
+  } else {
+    let p0 = str_concat("{\"metric\":\"", key);
+    let p1 = str_concat(p0, "\",\"value\":");
+    let p2 = str_concat(p1, str_from_u64(val));
+    let body = str_concat(p2, "}");
+    http_post(c_http, url, body)
+  }
+}

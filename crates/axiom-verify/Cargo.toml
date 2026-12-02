@@ -1,0 +1,24 @@
+[package]
+name = "axiom-verify"
+version = "0.1.0"
+edition = "2021"
+description = "Stratified Verification Engine (Tiers 0 & 1) for the AXIOM Programming Language"
+license = "MIT OR Apache-2.0"
+authors = ["AXIOM Research Collective"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+axiom-core = { path = "../axiom-core" }
+axiom-codec = { path = "../axiom-codec" }
+axiom-tcb = { path = "../axiom-tcb" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+blake3 = { version = "1.5", features = ["std"] }
+ed25519-dalek = { version = "2.1", default-features = false, features = ["std", "serde"] }
+hex = "0.4"
+
+[dev-dependencies]
+axiom-runtime = { path = "../axiom-runtime" }
+proptest = "1.4"

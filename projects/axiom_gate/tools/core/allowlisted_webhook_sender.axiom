@@ -1,0 +1,33 @@
+mod allowlisted_webhook_sender
+
+use std_str
+use gate_common
+use std_generic
+
+fn send_alert_webhook(c_http: Cap<"net.http">, c_io: Cap<"io">, c_clk: Cap<"clock">, webhook_url: Str, channel: Str, message: Str, max_bytes: u64) -> Result<u64, u64> with [net.http, io, clock]
+  ens str_len(webhook_url) != 0 || ret == Err { err: 9 }
+  ens str_len(webhook_url) == 0 || str_len(message) != 0 || ret == Err { err: 1003 }
+  ens str_len(webhook_url) == 0 || str_len(message) == 0 || str_len(message) <= max_bytes || ret == Err { err: 1003 } {
+  if str_len(webhook_url) == 0 then {
+Err { err: 9 }
+  } else {
+if str_len(message) == 0 || str_len(message) > max_bytes then {
+Err { err: 1003 }
+    } else {
+if contains_secret_marker(message) || contains_secret_marker(channel) then {
+Err { err: 1004 }
+      } else {
+        let ts = clock_now_ms(c_clk);
+        let body = build_webhook_payload(channel, message, ts);
+        match http_post(c_http, webhook_url, body) {
+          case Err { err: http_err } => Err { err: http_err },
+          case Ok { val: _ack } => {
+            let log_line = str_concat(str_concat("webhook_sent: channel=", escape_json_str(channel)), str_concat(" bytes=", str_from_u64(str_len(message))));
+            let _p = io_print(c_io, log_line);
+            Ok { val: str_len(message) }
+          },
+        }
+      }
+    }
+  }
+}

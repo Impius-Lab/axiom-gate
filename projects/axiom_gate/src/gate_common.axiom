@@ -1,0 +1,787 @@
+mod gate_common
+
+use std_str
+use std_generic
+
+fn utf8_floor_boundary(s: Str, idx: u64) -> u64 with [pure]
+  req idx <= str_len(s)
+  ens ret <= idx
+  ens ret <= str_len(s) {
+  let n = str_len(s);
+  if idx == 0 || idx >= n then {
+if idx <= n then {
+idx
+    } else {
+n
+    }
+  } else {
+if str_byte_at(s, idx) & 192 != 128 then {
+idx
+    } else {
+if idx >= 1 then {
+if str_byte_at(s, idx - 1) & 192 != 128 then {
+idx - 1
+        } else {
+if idx >= 2 then {
+if str_byte_at(s, idx - 2) & 192 != 128 then {
+idx - 2
+            } else {
+if idx >= 3 then {
+if str_byte_at(s, idx - 3) & 192 != 128 then {
+idx - 3
+                } else {
+0
+                }
+              } else {
+0
+              }
+            }
+          } else {
+0
+          }
+        }
+      } else {
+0
+      }
+    }
+  }
+}
+
+fn is_ascii_digit(b: u8) -> bool with [pure]
+  ens ret == (b >= 48 && b <= 57) {
+  b >= 48 && b <= 57
+}
+
+fn scan_digits_end(s: Str, start: u64) -> u64 with [pure]
+  req start <= str_len(s)
+  ens ret >= start
+  ens ret <= str_len(s) {
+  let n = str_len(s);
+  let pos = loop(i = start, found = n; i < n && found == n; i + 1, if is_ascii_digit(str_byte_at(s, i)) then {
+n
+} else {
+i
+});
+  if pos >= start && pos <= n then {
+pos
+  } else {
+n
+  }
+}
+
+fn hex_nibble_upper(v: u8) -> u8 with [pure] {
+  if v < 10 then {
+48 + v
+  } else {
+55 + v
+  }
+}
+
+fn validate_csv_read_args(csv_path: Str, max_rows: u64, max_chars: u64) -> Result<u64, u64> with [pure]
+  ens str_len(csv_path) != 0 || ret == Err { err: 2 }
+  ens str_len(csv_path) == 0 || max_rows != 0 || ret == Err { err: 4001 }
+  ens str_len(csv_path) == 0 || max_rows == 0 || max_chars != 0 || ret == Err { err: 4002 } {
+  if str_len(csv_path) == 0 then {
+Err { err: 2 }
+  } else {
+if max_rows == 0 then {
+Err { err: 4001 }
+    } else {
+if max_chars == 0 then {
+Err { err: 4002 }
+      } else {
+Ok { val: max_rows }
+      }
+    }
+  }
+}
+
+fn high_hex_nibble(b: u8) -> u8 with [pure] {
+  if b < 128 then {
+if b < 64 then {
+if b < 32 then {
+if b < 16 then {
+0
+        } else {
+1
+        }
+      } else {
+if b < 48 then {
+2
+        } else {
+3
+        }
+      }
+    } else {
+if b < 96 then {
+if b < 80 then {
+4
+        } else {
+5
+        }
+      } else {
+if b < 112 then {
+6
+        } else {
+7
+        }
+      }
+    }
+  } else {
+if b < 192 then {
+if b < 160 then {
+if b < 144 then {
+8
+        } else {
+9
+        }
+      } else {
+if b < 176 then {
+10
+        } else {
+11
+        }
+      }
+    } else {
+if b < 224 then {
+if b < 208 then {
+12
+        } else {
+13
+        }
+      } else {
+if b < 240 then {
+14
+        } else {
+15
+        }
+      }
+    }
+  }
+}
+
+fn push_str_to_vec(dst: mut Vec<u8>, src: Str) -> u64 with [pure]
+  ens str_len(src) != 0 || ret == vec_len(dst) {
+  let m = str_len(src);
+  if m == 0 then {
+vec_len(dst)
+  } else {
+    let _done = loop(i = 0; i < m; let _p = vec_push(dst, str_byte_at(src, i));
+i + 1);
+    vec_len(dst)
+  }
+}
+
+fn slice_csv_rows(raw: Str, max_rows: u64) -> Str with [pure]
+  ens max_rows != 0 || str_len(ret) == 0
+  ens str_len(ret) <= str_len(raw) {
+  let n = str_len(raw);
+  if max_rows == 0 || n == 0 then {
+str_slice(raw, 0, 0)
+  } else {
+    let cut_raw = loop(i = 0, lines = 0, cut = n; i < n && cut == n; i + 1, if str_byte_at(raw, i) == 10 then {
+lines + 1
+} else {
+lines
+}, if str_byte_at(raw, i) == 10 then {
+if lines + 1 >= max_rows then {
+i
+  } else {
+n
+  }
+} else {
+n
+});
+    let cut = if cut_raw <= n then {
+cut_raw
+} else {
+n
+};
+    let final_cut = if cut > 0 && cut < n then {
+if str_byte_at(raw, cut - 1) == 13 then {
+cut - 1
+  } else {
+cut
+  }
+} else {
+cut
+};
+    str_slice(raw, 0, final_cut)
+  }
+}
+
+fn contains_sub(hay: Str, needle: Str) -> bool with [pure]
+  ens str_len(needle) != 0 || ret == true
+  ens str_len(needle) <= str_len(hay) || ret == false {
+  let hl = str_len(hay);
+  let nl = str_len(needle);
+  if nl == 0 then {
+true
+  } else {
+if nl > hl then {
+false
+    } else {
+match str_find(hay, needle) {
+        case None => false,
+        case Some { val: _p } => true,
+      }
+    }
+  }
+}
+
+fn contains_secret_marker(s: Str) -> bool with [pure]
+  ens str_len(s) != 0 || ret == false {
+  if str_len(s) == 0 then {
+false
+  } else {
+contains_sub(s, "sk_live_") || contains_sub(s, "sk_test_") || contains_sub(s, "ghp_") || contains_sub(s, "gho_") || contains_sub(s, "AKIA") || contains_sub(s, "Bearer ") || contains_sub(s, "PRIVATE KEY") || contains_sub(s, "eyJ")
+  }
+}
+
+fn validate_quant_order_args(symbol: Str, side_code: u64, notional_usd_cents: u64, max_position_usd_cents: u64, leverage_bps: u64, max_leverage_bps: u64, daily_loss_usd_cents: u64, max_daily_drawdown_cents: u64, exchange_url: Str) -> Result<u64, u64> with [pure]
+  ens notional_usd_cents != 0 || ret == Err { err: 2001 }
+  ens notional_usd_cents <= max_position_usd_cents || ret == Err { err: 2001 }
+  ens notional_usd_cents == 0 || notional_usd_cents > max_position_usd_cents || leverage_bps <= max_leverage_bps || ret == Err { err: 2002 }
+  ens notional_usd_cents == 0 || notional_usd_cents > max_position_usd_cents || leverage_bps > max_leverage_bps || daily_loss_usd_cents < max_daily_drawdown_cents || ret == Err { err: 2003 }
+  ens notional_usd_cents == 0 || notional_usd_cents > max_position_usd_cents || leverage_bps > max_leverage_bps || daily_loss_usd_cents >= max_daily_drawdown_cents || side_code == 1 || side_code == 2 || ret == Err { err: 2004 } {
+  if notional_usd_cents == 0 || notional_usd_cents > max_position_usd_cents then {
+Err { err: 2001 }
+  } else {
+if leverage_bps > max_leverage_bps then {
+Err { err: 2002 }
+    } else {
+if daily_loss_usd_cents >= max_daily_drawdown_cents then {
+Err { err: 2003 }
+      } else {
+if side_code != 1 && side_code != 2 then {
+Err { err: 2004 }
+        } else {
+if str_len(symbol) == 0 then {
+Err { err: 2005 }
+          } else {
+if str_len(exchange_url) == 0 then {
+Err { err: 9 }
+            } else {
+Ok { val: notional_usd_cents }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn is_email_byte(b: u8) -> bool with [pure] {
+  b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 46 || b == 95 || b == 45 || b == 43 || b == 37
+}
+
+fn validate_webhook_args(webhook_url: Str, channel: Str, message: Str, max_bytes: u64) -> Result<u64, u64> with [pure]
+  ens str_len(webhook_url) != 0 || ret == Err { err: 9 }
+  ens str_len(webhook_url) == 0 || str_len(message) != 0 || ret == Err { err: 1003 }
+  ens str_len(webhook_url) == 0 || str_len(message) == 0 || str_len(message) <= max_bytes || ret == Err { err: 1003 } {
+  if str_len(webhook_url) == 0 then {
+Err { err: 9 }
+  } else {
+if str_len(message) == 0 || str_len(message) > max_bytes then {
+Err { err: 1003 }
+    } else {
+if contains_secret_marker(message) || contains_secret_marker(channel) then {
+Err { err: 1004 }
+      } else {
+Ok { val: str_len(message) }
+      }
+    }
+  }
+}
+
+fn validate_safe_read_args(path: Str, max_chars: u64) -> Result<u64, u64> with [pure]
+  ens str_len(path) != 0 || ret == Err { err: 2 }
+  ens str_len(path) == 0 || max_chars != 0 || ret == Err { err: 1002 } {
+  if str_len(path) == 0 then {
+Err { err: 2 }
+  } else {
+if max_chars == 0 then {
+Err { err: 1002 }
+    } else {
+Ok { val: max_chars }
+    }
+  }
+}
+
+fn truncate_str(s: Str, max_bytes: u64) -> Str with [pure]
+  ens str_len(ret) <= max_bytes
+  ens str_len(ret) <= str_len(s) {
+  let n = str_len(s);
+  if max_bytes == 0 || n == 0 then {
+str_slice(s, 0, 0)
+  } else {
+if n <= max_bytes then {
+s
+    } else {
+      let cut_raw = utf8_floor_boundary(s, max_bytes);
+      let cut = if cut_raw <= max_bytes && cut_raw <= n then {
+cut_raw
+} else {
+0
+};
+      str_slice(s, 0, cut)
+    }
+  }
+}
+
+fn is_url_unreserved(b: u8) -> bool with [pure] {
+  b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 45 || b == 46 || b == 95 || b == 126
+}
+
+fn validate_refund_args(order_id: Str, amount_cents: u64, max_refund_cents: u64, billing_url: Str) -> Result<u64, u64> with [pure]
+  ens amount_cents != 0 || ret == Err { err: 1001 }
+  ens amount_cents <= max_refund_cents || ret == Err { err: 1001 }
+  ens amount_cents == 0 || amount_cents > max_refund_cents || str_len(order_id) != 0 || ret == Err { err: 1002 }
+  ens amount_cents == 0 || amount_cents > max_refund_cents || str_len(order_id) == 0 || str_len(billing_url) != 0 || ret == Err { err: 9 } {
+  if amount_cents == 0 || amount_cents > max_refund_cents then {
+Err { err: 1001 }
+  } else {
+if str_len(order_id) == 0 then {
+Err { err: 1002 }
+    } else {
+if str_len(billing_url) == 0 then {
+Err { err: 9 }
+      } else {
+Ok { val: amount_cents }
+      }
+    }
+  }
+}
+
+fn escape_json_str(s: Str) -> Str with [pure]
+  ens str_len(s) != 0 || str_len(ret) == 0 {
+  let n = str_len(s);
+  if n == 0 then {
+str_slice(s, 0, 0)
+  } else {
+    let mut out = vec_new<u8>(n + 16);
+    let _done = loop(i = 0; i < n; let b = str_byte_at(s, i);
+let _w = if b == 34 then {
+  let _p1 = vec_push(out, 92);
+  vec_push(out, 34)
+} else {
+if b == 92 then {
+    let _p1 = vec_push(out, 92);
+    vec_push(out, 92)
+  } else {
+if b == 10 then {
+      let _p1 = vec_push(out, 92);
+      vec_push(out, 110)
+    } else {
+if b == 13 then {
+        let _p1 = vec_push(out, 92);
+        vec_push(out, 114)
+      } else {
+if b == 9 then {
+          let _p1 = vec_push(out, 92);
+          vec_push(out, 116)
+        } else {
+if b < 32 then {
+vec_push(out, 32)
+          } else {
+vec_push(out, b)
+          }
+        }
+      }
+    }
+  }
+};
+i + 1);
+    match str_from_utf8(vec_as_slice(out)) {
+      case Ok { val: escaped } => escaped,
+      case Err { err: _e } => str_slice(s, 0, 0),
+    }
+  }
+}
+
+fn build_webhook_payload(channel: Str, message: Str, ts_ms: u64) -> Str with [pure] {
+  let p0 = str_concat("{\"channel\":\"", escape_json_str(channel));
+  let p1 = str_concat(p0, "\",\"text\":\"");
+  let p2 = str_concat(p1, escape_json_str(message));
+  let p3 = str_concat(p2, "\",\"ts_ms\":");
+  let p4 = str_concat(p3, str_from_u64(ts_ms));
+  str_concat(p4, "}")
+}
+
+fn match_email_end(s: Str, start: u64) -> u64 with [pure]
+  req start <= str_len(s)
+  ens ret <= str_len(s) {
+  let n = str_len(s);
+  if start >= n then {
+0
+  } else {
+if !is_email_byte(str_byte_at(s, start)) then {
+0
+    } else {
+      let p1_raw = loop(i = start, found = n; i < n && found == n; i + 1, if is_email_byte(str_byte_at(s, i)) then {
+n
+} else {
+i
+});
+      let p1 = if p1_raw >= start && p1_raw <= n then {
+p1_raw
+} else {
+n
+};
+      if p1 == start || p1 >= n then {
+0
+      } else {
+if str_byte_at(s, p1) != 64 then {
+0
+        } else {
+          let dom_start = p1 + 1;
+          if dom_start >= n then {
+0
+          } else {
+            let p2_raw = loop(j = dom_start, found = n; j < n && found == n; j + 1, if is_email_byte(str_byte_at(s, j)) then {
+n
+} else {
+j
+});
+            let p2 = if p2_raw >= dom_start && p2_raw <= n then {
+p2_raw
+} else {
+n
+};
+            let dom_end_raw = loop(e = p2, found = dom_start; e > dom_start && e <= n && found == dom_start; e - 1, if str_byte_at(s, e - 1) == 46 then {
+dom_start
+} else {
+e
+});
+            let dom_end = if dom_end_raw >= dom_start && dom_end_raw <= n then {
+dom_end_raw
+} else {
+dom_start
+};
+            if dom_end - dom_start < 3 then {
+0
+            } else {
+if str_byte_at(s, dom_start) == 46 then {
+0
+              } else {
+                let last_dot_limit = dom_end - 1;
+                let has_dot = loop(d = dom_start + 1, ok = false; d < last_dot_limit && (!ok); d + 1, str_byte_at(s, d) == 46);
+                if has_dot then {
+dom_end
+                } else {
+0
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn build_github_comment_payload(body: Str) -> Str with [pure] {
+  let p0 = str_concat("{\"body\":\"", escape_json_str(body));
+  str_concat(p0, "\"}")
+}
+
+fn is_token_delim(b: u8) -> bool with [pure] {
+  b == 32 || b == 9 || b == 10 || b == 13 || b == 34 || b == 39 || b == 44 || b == 59 || b == 41 || b == 93 || b == 125 || b == 62
+}
+
+fn scan_token_end(s: Str, start: u64) -> u64 with [pure]
+  req start <= str_len(s)
+  ens ret >= start
+  ens ret <= str_len(s) {
+  let n = str_len(s);
+  let pos = loop(i = start, found = n; i < n && found == n; i + 1, if is_token_delim(str_byte_at(s, i)) then {
+i
+} else {
+n
+});
+  if pos >= start && pos <= n then {
+pos
+  } else {
+n
+  }
+}
+
+fn validate_github_comment_args(api_url: Str, issue_num: u64, comment_body: Str, max_body_bytes: u64) -> Result<u64, u64> with [pure]
+  ens issue_num != 0 || ret == Err { err: 3001 }
+  ens issue_num == 0 || str_len(comment_body) != 0 || ret == Err { err: 3002 }
+  ens issue_num == 0 || str_len(comment_body) == 0 || str_len(comment_body) <= max_body_bytes || ret == Err { err: 3002 } {
+  if issue_num == 0 then {
+Err { err: 3001 }
+  } else {
+if str_len(comment_body) == 0 || str_len(comment_body) > max_body_bytes then {
+Err { err: 3002 }
+    } else {
+if contains_secret_marker(comment_body) then {
+Err { err: 3003 }
+      } else {
+if str_len(api_url) == 0 then {
+Err { err: 9 }
+        } else {
+Ok { val: issue_num }
+        }
+      }
+    }
+  }
+}
+
+fn skip_spaces_from(s: Str, start: u64) -> u64 with [pure]
+  req start <= str_len(s)
+  ens ret >= start
+  ens ret <= str_len(s) {
+  let n = str_len(s);
+  let pos = loop(i = start, found = n; i < n && found == n; i + 1, let b = str_byte_at(s, i);
+if b == 32 || b == 9 then {
+n
+} else {
+i
+});
+  if pos >= start && pos <= n then {
+pos
+  } else {
+n
+  }
+}
+
+fn starts_with_at(s: Str, pos: u64, pat: Str) -> bool with [pure]
+  req pos <= str_len(s)
+  ens str_len(pat) <= str_len(s) - pos || ret == false {
+  let n = str_len(s);
+  let m = str_len(pat);
+  if m == 0 then {
+true
+  } else {
+if m > n - pos then {
+false
+    } else {
+loop(i = 0, ok = true; i < m && ok; i + 1, str_byte_at(s, pos + i) == str_byte_at(pat, i))
+    }
+  }
+}
+
+fn has_secret_prefix_at(s: Str, pos: u64) -> bool with [pure]
+  req pos <= str_len(s) {
+  starts_with_at(s, pos, "sk_live_") || starts_with_at(s, pos, "sk_test_") || starts_with_at(s, pos, "ghp_") || starts_with_at(s, pos, "gho_") || starts_with_at(s, pos, "AKIA") || starts_with_at(s, pos, "eyJ")
+}
+
+fn redact_line_into(out: mut Vec<u8>, line: Str, has_at: bool) -> u64 with [pure] {
+  let n = str_len(line);
+  if n == 0 then {
+vec_len(out)
+  } else {
+    let _done = loop(pos = 0; pos < n; let next_pos = if has_secret_prefix_at(line, pos) then {
+  let _r = push_str_to_vec(out, "[REDACTED]");
+  let tok_end = scan_token_end(line, pos);
+  if tok_end > pos then {
+tok_end
+  } else {
+pos + 1
+  }
+} else {
+if starts_with_at(line, pos, "Bearer ") then {
+    let _r = push_str_to_vec(out, "[REDACTED]");
+    let after_bearer = if pos + 7 <= n then {
+pos + 7
+} else {
+n
+};
+    let tok_start_raw = skip_spaces_from(line, after_bearer);
+    let tok_start = if tok_start_raw <= n then {
+tok_start_raw
+} else {
+n
+};
+    let tok_end = scan_token_end(line, tok_start);
+    if tok_end > pos then {
+tok_end
+    } else {
+after_bearer
+    }
+  } else {
+    let email_end = if has_at then {
+match_email_end(line, pos)
+} else {
+0
+};
+    if email_end > pos && email_end <= n then {
+      let _r = push_str_to_vec(out, "[REDACTED]");
+      email_end
+    } else {
+      let b = str_byte_at(line, pos);
+      if is_ascii_digit(b) then {
+        let dig_end = scan_digits_end(line, pos);
+        if dig_end >= pos && dig_end - pos >= 16 && dig_end <= n then {
+          let _r = push_str_to_vec(out, "[REDACTED]");
+          dig_end
+        } else {
+          let _p = vec_push(out, b);
+          pos + 1
+        }
+      } else {
+        let _p = vec_push(out, b);
+        pos + 1
+      }
+    }
+  }
+};
+if next_pos > pos && next_pos <= n then {
+next_pos
+} else {
+pos + 1
+});
+    vec_len(out)
+  }
+}
+
+fn build_quant_order_payload(symbol: Str, side_code: u64, notional_usd_cents: u64, leverage_bps: u64, ts_ms: u64) -> Str with [pure] {
+  let side_str = if side_code == 1 then {
+"BUY"
+} else {
+"SELL"
+};
+  let p0 = str_concat("{\"symbol\":\"", escape_json_str(symbol));
+  let p1 = str_concat(p0, "\",\"side\":\"");
+  let p2 = str_concat(p1, side_str);
+  let p3 = str_concat(p2, "\",\"notional_usd_cents\":");
+  let p4 = str_concat(p3, str_from_u64(notional_usd_cents));
+  let p5 = str_concat(p4, ",\"leverage_bps\":");
+  let p6 = str_concat(p5, str_from_u64(leverage_bps));
+  let p7 = str_concat(p6, ",\"ts_ms\":");
+  let p8 = str_concat(p7, str_from_u64(ts_ms));
+  str_concat(p8, "}")
+}
+
+fn ends_with_str(s: Str, suffix: Str) -> bool with [pure]
+  ens str_len(suffix) <= str_len(s) || ret == false {
+  let n = str_len(s);
+  let m = str_len(suffix);
+  if m == 0 then {
+true
+  } else {
+if m > n then {
+false
+    } else {
+      let base = n - m;
+      loop(i = 0, ok = true; i < m && ok; i + 1, str_byte_at(s, base + i) == str_byte_at(suffix, i))
+    }
+  }
+}
+
+fn has_allowed_report_extension(path: Str) -> bool with [pure]
+  ens str_len(path) >= 3 || ret == false {
+  if str_len(path) < 3 then {
+false
+  } else {
+ends_with_str(path, ".md") || ends_with_str(path, ".txt") || ends_with_str(path, ".json") || ends_with_str(path, ".csv")
+  }
+}
+
+fn validate_report_write_args(output_path: Str, content: Str, max_bytes: u64) -> Result<u64, u64> with [pure]
+  ens str_len(output_path) != 0 || ret == Err { err: 2 }
+  ens str_len(output_path) == 0 || str_len(content) <= max_bytes || ret == Err { err: 1005 } {
+  if str_len(output_path) == 0 then {
+Err { err: 2 }
+  } else {
+if str_len(content) > max_bytes then {
+Err { err: 1005 }
+    } else {
+if !has_allowed_report_extension(output_path) then {
+Err { err: 1006 }
+      } else {
+if contains_secret_marker(content) then {
+Err { err: 1004 }
+        } else {
+Ok { val: str_len(content) }
+        }
+      }
+    }
+  }
+}
+
+fn url_encode_component(s: Str) -> Str with [pure]
+  ens str_len(s) != 0 || str_len(ret) == 0 {
+  let n = str_len(s);
+  if n == 0 then {
+str_slice(s, 0, 0)
+  } else {
+    let mut out = vec_new<u8>(n * 3 + 8);
+    let _done = loop(i = 0; i < n; let b = str_byte_at(s, i);
+let _w = if is_url_unreserved(b) then {
+vec_push(out, b)
+} else {
+  let _p0 = vec_push(out, 37);
+  let _p1 = vec_push(out, hex_nibble_upper(high_hex_nibble(b)));
+  vec_push(out, hex_nibble_upper(b & 15))
+};
+i + 1);
+    match str_from_utf8(vec_as_slice(out)) {
+      case Ok { val: encoded } => encoded,
+      case Err { err: _e } => str_slice(s, 0, 0),
+    }
+  }
+}
+
+fn build_refund_payload(order_id: Str, amount_cents: u64, ts_ms: u64) -> Str with [pure] {
+  let p0 = str_concat("charge=", url_encode_component(order_id));
+  let p1 = str_concat(p0, "&amount=");
+  let p2 = str_concat(p1, str_from_u64(amount_cents));
+  let p3 = str_concat(p2, "&metadata%5Baxiom_ts_ms%5D=");
+  str_concat(p3, str_from_u64(ts_ms))
+}
+
+fn find_next_nl(s: Str, start: u64) -> u64 with [pure]
+  req start <= str_len(s)
+  ens ret >= start
+  ens ret <= str_len(s) {
+  let n = str_len(s);
+  let pos = loop(i = start, found = n; i < n && found == n; i + 1, if str_byte_at(s, i) == 10 then {
+i
+} else {
+n
+});
+  if pos >= start && pos <= n then {
+pos
+  } else {
+n
+  }
+}
+
+fn redact_sensitive_text(s: Str) -> Str with [pure]
+  ens str_len(s) != 0 || str_len(ret) == 0 {
+  let n = str_len(s);
+  if n == 0 then {
+str_slice(s, 0, 0)
+  } else {
+    let mut out = vec_new<u8>(n + 32);
+    let _done = loop(pos = 0; pos < n; let line_end_raw = find_next_nl(s, pos);
+let line_end = if line_end_raw >= pos && line_end_raw <= n then {
+line_end_raw
+} else {
+n
+};
+let line = str_slice(s, pos, line_end);
+let _step = if contains_sub(line, "PRIVATE KEY") then {
+push_str_to_vec(out, "[REDACTED_KEY_LINE]")
+} else {
+redact_line_into(out, line, contains_sub(line, "@"))
+};
+let _nl = if line_end < n then {
+vec_push(out, 10)
+} else {
+0
+};
+if line_end < n then {
+line_end + 1
+} else {
+n
+});
+    match str_from_utf8(vec_as_slice(out)) {
+      case Ok { val: clean } => clean,
+      case Err { err: _e } => "[REDACTED]",
+    }
+  }
+}

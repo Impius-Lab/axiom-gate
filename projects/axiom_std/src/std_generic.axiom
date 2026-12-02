@@ -1,0 +1,55 @@
+mod std_generic
+
+type Option<T> = None | Some { val: T }
+
+fn slice_head_opt<T>(xs: &[T]) -> Option<T> with [pure]
+  ens slice_len(xs) != 0 || ret == None {
+  if slice_len(xs) == 0 then {
+None
+  } else {
+Some { val: slice_get(xs, 0) }
+  }
+}
+
+fn option_unwrap_or<T>(opt: Option<T>, fallback: T) -> T with [pure]
+  ens opt != None || ret == fallback {
+  match opt {
+    case None => fallback,
+    case Some { val: v } => v,
+  }
+}
+
+type Pair<A, B> = {
+  fst: A,
+  snd: B,
+}
+
+fn pair_swap<A, B>(p: Pair<A, B>) -> Pair<B, A> with [pure]
+  ens ret.fst == p.snd
+  ens ret.snd == p.fst {
+  Pair { fst: p.snd, snd: p.fst }
+}
+
+type Result<T, E> = Ok { val: T } | Err { err: E }
+
+fn result_is_ok<T, E>(res: Result<T, E>) -> bool with [pure] {
+  match res {
+    case Ok { val: _v } => true,
+    case Err { err: _e } => false,
+  }
+}
+
+fn option_is_some<T>(opt: Option<T>) -> bool with [pure]
+  ens opt != None || ret == false {
+  match opt {
+    case None => false,
+    case Some { val: _v } => true,
+  }
+}
+
+fn result_unwrap_or<T, E>(res: Result<T, E>, fallback: T) -> T with [pure] {
+  match res {
+    case Ok { val: v } => v,
+    case Err { err: _e } => fallback,
+  }
+}

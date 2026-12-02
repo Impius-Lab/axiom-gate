@@ -1,0 +1,276 @@
+{
+  "@context": "https://axiom-lang.org/spec/v0.1/trust.jsonld",
+  "manifest_id": "axiom_gate_github_devops_guard_137a6f786ebcd3fa",
+  "module_hash": "blake3:137a6f786ebcd3fab4a65ba81009a7751ee027ba76c2d2ff3ce2d275d640e84c",
+  "trust_tier": 3,
+  "max_gas_limit": 50000000,
+  "allowed_capabilities": [
+    "clock",
+    "fs.read",
+    "net.http"
+  ],
+  "tcb_checker_version": "0.1.0",
+  "author_public_key": "ed25519:7d1f2eeda04dcad42460262c125586c242432c2050139e76e62034dafeb52f4d",
+  "formal_invariants": [
+    {
+      "function_name": "utf8_floor_boundary",
+      "precondition": "(le (var 0) (call \"str_len\" (var 1)))",
+      "postcondition": "(le (free_var \"ret\") (var 0)) && (le (free_var \"ret\") (call \"str_len\" (var 1)))",
+      "required_tier": 3,
+      "triple_hash": "blake3:4651b2b843de8f7cbcaba1fbe30df1bd6c1f91ed22bd9218e5d481fe891c0d44"
+    },
+    {
+      "function_name": "is_ascii_digit",
+      "precondition": "true",
+      "postcondition": "(eq (free_var \"ret\") (bin \"&&\" (bin \">=\" (var 0) (const_u64 48)) (le (var 0) (const_u64 57))))",
+      "required_tier": 3,
+      "triple_hash": "blake3:5e431b6b29e960841ff0977511e290f5734195946ebfd2d1e0411a99494c56b0"
+    },
+    {
+      "function_name": "scan_digits_end",
+      "precondition": "(le (var 0) (call \"str_len\" (var 1)))",
+      "postcondition": "(bin \">=\" (free_var \"ret\") (var 0)) && (le (free_var \"ret\") (call \"str_len\" (var 1)))",
+      "required_tier": 3,
+      "triple_hash": "blake3:470af29473023aee03945aff33247cd5ae96c96e54b94eaa53720b87b73e982f"
+    },
+    {
+      "function_name": "hex_nibble_upper",
+      "precondition": "true",
+      "postcondition": "true",
+      "required_tier": 3,
+      "triple_hash": "blake3:f293b037ab773d12435e371a42154c28f6cc2a6798e3ca016652bc0d5d8bc55f"
+    },
+    {
+      "function_name": "high_hex_nibble",
+      "precondition": "true",
+      "postcondition": "true",
+      "required_tier": 3,
+      "triple_hash": "blake3:27fe7761103e277640ef1ee408def2454789a48eefdfd6e8a290feb0bde81b28"
+    },
+    {
+      "function_name": "push_str_to_vec",
+      "precondition": "true",
+      "postcondition": "(bin \"||\" (bin \"!=\" (call \"str_len\" (var 0)) (const_u64 0)) (eq (free_var \"ret\") (call \"vec_len\" (var 1))))",
+      "required_tier": 3,
+      "triple_hash": "blake3:5e7dc6cf00f123b450811ac5f79f2428c5dd71ad06f72cc64ba5d644b1828daa"
+    },
+    {
+      "function_name": "slice_csv_rows",
+      "precondition": "true",
+      "postcondition": "(bin \"||\" (bin \"!=\" (var 0) (const_u64 0)) (eq (call \"str_len\" (free_var \"ret\")) (const_u64 0))) && (le (call \"str_len\" (free_var \"ret\")) (call \"str_len\" (var 1)))",
+      "required_tier": 3,
+      "triple_hash": "blake3:8818bb6f55f426e468d46987c61479808f7292eb0be35e7bc92ca446795eb3b1"
+    },
+    {
+      "function_name": "validate_quant_order_args",
+      "precondition": "true",
+      "postcondition": "(bin \"||\" (bin \"!=\" (var 6) (const_u64 0)) (eq (free_var \"ret\") (dialect \"core\" \"ctor_Result__inst__u64__u64\" (const_u64 1) (const_u64 0) (const_u64 2001)))) && (bin \"||\" (le (var 6) (var 5)) (eq (free_var \"ret\") (dialect \"core\" \"ctor_Result__inst__u64__u64\" (const_u64 1) (const_u64 0) (const_u64 2001)))) && (bin \"||\" (bin \"||\" (bin \"||\" (eq (var 6) (const_u64 0)) (bin \">\" (var 6) (var 5))) (le (var 4) (var 3))) (eq (free_var \"ret\") (dialect \"core\" \"ctor_Result__inst__u64__u64\" (const_u64 1) (const_u64 0) (const_u64 2002)))) && (bin \"||\" (bin \"||\" (bin \"||\" (bin \"||\" (eq (var 6) (const_u64 0)) (bin \">\" (var 6) (var 5))) (bin \">\" (var 4) (var 3))) (bin \"<\" (var 2) (var 1))) (eq (free_var \"ret\") (dialect \"core\" \"ctor_Result__inst__u64__u64\" (const_u64 1) (const_u64 0) (const_u64 2003)))) && (bin \"||\" (bin \"||\" (bin \"||\" (bin \"||\" (bin \"||\" (bin \"||\" (eq (var 6) (const_u64 0)) (bin \">\" (var 6) (var 5))) (bin \">\" (var 4) (var 3))) (bin \">=\" (var 2) (var 1))) (eq (var 7) (const_u64 1))) (eq (var 7) (const_u64 2))) (eq (free_var \"ret\") (dialect \"core\" \"ctor_Result__inst__u64__u64\" (const_u64 1) (const_u64 0) (const_u64 2004))))",
+      "required_tier": 3,
+      "triple_hash": "blake3:79e52e741587f697547a0cf33294a06318e099e99d4550dfd29f3e978c4a67d9"
+    },
+    {
+      "function_name": "is_email_byte",
+      "precondition": "true",
+      "postcondition": "true",
+      "required_tier": 3,
+      "triple_hash": "blake3:1791527e86c3c6c5fa26d5c68fda9486417c7d984b6f6be836c03e9884958877"
+    },
+    {
+      "function_name": "validate_refund_args",
+      "precondition": "true",
+      "postcondition": "(bin \"||\" (bin \"!=\" (var 2) (const_u64 0)) (eq (free_var \"ret\") (dialect \"core\" \"ctor_Result__inst__u64__u64\" (const_u64 1) (const_u64 0) (const_u64 1001)))) && (bin \"||\" (le (var 2) (var 1)) (eq (free_var \"ret\") (dialect \"core\" \"ctor_Result__inst__u64__u64\" (const_u64 1) (const_u64 0) (const_u64 1001)))) && (bin \"||\" (bin \"||\" (bin \"||\" (eq (var 2) (const_u64 0)) (bin \">\" (var 2) (var 1))) (bin \"!=\" (call \"str_len\" (var 3)) (const_u64 0))) (eq (free_var \"ret\") (dialect \"core\" \"ctor_Result__inst__u64__u64\" (const_u64 1) (const_u64 0) (const_u64 1002)))) && (bin \"||\" (bin \"||\" (bin \"||\" (bin \"||\" (eq (var 2) (const_u64 0)) (bin \">\" (var 2) (var 1))) (eq (call \"str_len\" (var 3)) (const_u64 0))) (bin \"!=\" (call \"str_len\" (var 0)) (const_u64 0))) (eq (free_var \"ret\") (dialect \"core\" \"ctor_Result__inst__u64__u64\" (const_u64 1) (const_u64 0) (const_u64 9))))",
+      "required_tier": 3,
+      "triple_hash": "blake3:05c59107030c0e7e5f220f86a319a31c6aa9b35c2e8d8d2991f6bc84a6737589"
+    },
+    {
+      "function_name": "truncate_str",
+      "precondition": "true",
+      "postcondition": "(le (call \"str_len\" (free_var \"ret\")) (var 0)) && (le (call \"str_len\" (free_var \"ret\")) (call \"str_len\" (var 1)))",
+      "required_tier": 3,
+      "triple_hash": "blake3:1c71ad99f3295b904e31bf1037d1e280c1768d69be85c48b832cbe69c4437ddd"
+    },
+    {
+      "function_name": "is_url_unreserved",
+      "precondition": "true",
+      "postcondition": "true",
+      "required_tier": 3,
+      "triple_hash": "blake3:8a78833272c8acf150a91ab1c9361131577016079d2a5b5a3ed4028f1d3ca9e8"
+    },
+    {
+      "function_name": "match_email_end",
+      "precondition": "(le (var 0) (call \"str_len\" (var 1)))",
+      "postcondition": "(le (free_var \"ret\") (call \"str_len\" (var 1)))",
+      "required_tier": 3,
+      "triple_hash": "blake3:d6708893f8fe15a0e89bd5305beeee4c68b68b823775c726017bedcf4e87ff4c"
+    },
+    {
+      "function_name": "validate_safe_read_args",
+      "precondition": "true",
+      "postcondition": "(bin \"||\" (bin \"!=\" (call \"str_len\" (var 1)) (const_u64 0)) (eq (free_var \"ret\") (dialect \"core\" \"ctor_Result__inst__u64__u64\" (const_u64 1) (const_u64 0) (const_u64 2)))) && (bin \"||\" (bin \"||\" (eq (call \"str_len\" (var 1)) (const_u64 0)) (bin \"!=\" (var 0) (const_u64 0))) (eq (free_var \"ret\") (dialect \"core\" \"ctor_Result__inst__u64__u64\" (const_u64 1) (const_u64 0) (const_u64 1002))))",
+      "required_tier": 3,
+      "triple_hash": "blake3:f33c310892ed5fdeacb08a3d02da64ee365c4d799d6950fd2fe5e82d42249218"
+    },
+    {
+      "function_name": "contains_sub",
+      "precondition": "true",
+      "postcondition": "(bin \"||\" (bin \"!=\" (call \"str_len\" (var 0)) (const_u64 0)) (eq (free_var \"ret\") (const_bool true))) && (bin \"||\" (le (call \"str_len\" (var 0)) (call \"str_len\" (var 1))) (eq (free_var \"ret\") (const_bool false)))",
+      "required_tier": 3,
+      "triple_hash": "blake3:1a595dd1716197781e574495b7ecea74c86c7662d854a3b9241332e649ac36d9"
+    },
+    {
+      "function_name": "contains_secret_marker",
+      "precondition": "true",
+      "postcondition": "(bin \"||\" (bin \"!=\" (call \"str_len\" (var 0)) (const_u64 0)) (eq (free_var \"ret\") (const_bool false)))",
+      "required_tier": 3,
+      "triple_hash": "blake3:8e50b192b86a1040432a6d38e647b19d9561d103b409e44b1381bc19cee5c14c"
+    },
+    {
+      "function_name": "validate_webhook_args",
+      "precondition": "true",
+      "postcondition": "(bin \"||\" (bin \"!=\" (call \"str_len\" (var 3)) (const_u64 0)) (eq (free_var \"ret\") (dialect \"core\" \"ctor_Result__inst__u64__u64\" (const_u64 1) (const_u64 0) (const_u64 9)))) && (bin \"||\" (bin \"||\" (eq (call \"str_len\" (var 3)) (const_u64 0)) (bin \"!=\" (call \"str_len\" (var 1)) (const_u64 0))) (eq (free_var \"ret\") (dialect \"core\" \"ctor_Result__inst__u64__u64\" (const_u64 1) (const_u64 0) (const_u64 1003)))) && (bin \"||\" (bin \"||\" (bin \"||\" (eq (call \"str_len\" (var 3)) (const_u64 0)) (eq (call \"str_len\" (var 1)) (const_u64 0))) (le (call \"str_len\" (var 1)) (var 0))) (eq (free_var \"ret\") (dialect \"core\" \"ctor_Result__inst__u64__u64\" (const_u64 1) (const_u64 0) (const_u64 1003))))",
+      "required_tier": 3,
+      "triple_hash": "blake3:979ece217d77ce3d4262666509be2800ff23f540831db962a27791520340712a"
+    },
+    {
+      "function_name": "validate_github_comment_args",
+      "precondition": "true",
+      "postcondition": "(bin \"||\" (bin \"!=\" (var 2) (const_u64 0)) (eq (free_var \"ret\") (dialect \"core\" \"ctor_Result__inst__u64__u64\" (const_u64 1) (const_u64 0) (const_u64 3001)))) && (bin \"||\" (bin \"||\" (eq (var 2) (const_u64 0)) (bin \"!=\" (call \"str_len\" (var 1)) (const_u64 0))) (eq (free_var \"ret\") (dialect \"core\" \"ctor_Result__inst__u64__u64\" (const_u64 1) (const_u64 0) (const_u64 3002)))) && (bin \"||\" (bin \"||\" (bin \"||\" (eq (var 2) (const_u64 0)) (eq (call \"str_len\" (var 1)) (const_u64 0))) (le (call \"str_len\" (var 1)) (var 0))) (eq (free_var \"ret\") (dialect \"core\" \"ctor_Result__inst__u64__u64\" (const_u64 1) (const_u64 0) (const_u64 3002))))",
+      "required_tier": 3,
+      "triple_hash": "blake3:5020536efb8e531bf19a4b1c28d2f219141b09ac1d9e6622ee5096b4d3ca9b34"
+    },
+    {
+      "function_name": "is_token_delim",
+      "precondition": "true",
+      "postcondition": "true",
+      "required_tier": 3,
+      "triple_hash": "blake3:a5d3ac4e00ccc0faaafafa0251a3e200e91b43a20a6f8fbe722bdca7ffbe4d0d"
+    },
+    {
+      "function_name": "scan_token_end",
+      "precondition": "(le (var 0) (call \"str_len\" (var 1)))",
+      "postcondition": "(bin \">=\" (free_var \"ret\") (var 0)) && (le (free_var \"ret\") (call \"str_len\" (var 1)))",
+      "required_tier": 3,
+      "triple_hash": "blake3:70a73ec0280e1b8873a16c9f44a68a50052b3465877ea1a615990b849596fbda"
+    },
+    {
+      "function_name": "validate_csv_read_args",
+      "precondition": "true",
+      "postcondition": "(bin \"||\" (bin \"!=\" (call \"str_len\" (var 2)) (const_u64 0)) (eq (free_var \"ret\") (dialect \"core\" \"ctor_Result__inst__u64__u64\" (const_u64 1) (const_u64 0) (const_u64 2)))) && (bin \"||\" (bin \"||\" (eq (call \"str_len\" (var 2)) (const_u64 0)) (bin \"!=\" (var 1) (const_u64 0))) (eq (free_var \"ret\") (dialect \"core\" \"ctor_Result__inst__u64__u64\" (const_u64 1) (const_u64 0) (const_u64 4001)))) && (bin \"||\" (bin \"||\" (bin \"||\" (eq (call \"str_len\" (var 2)) (const_u64 0)) (eq (var 1) (const_u64 0))) (bin \"!=\" (var 0) (const_u64 0))) (eq (free_var \"ret\") (dialect \"core\" \"ctor_Result__inst__u64__u64\" (const_u64 1) (const_u64 0) (const_u64 4002))))",
+      "required_tier": 3,
+      "triple_hash": "blake3:f1812105fc8e2252908e6bd17d9781246d959aeb3e1124e16df89ec691d42d7f"
+    },
+    {
+      "function_name": "skip_spaces_from",
+      "precondition": "(le (var 0) (call \"str_len\" (var 1)))",
+      "postcondition": "(bin \">=\" (free_var \"ret\") (var 0)) && (le (free_var \"ret\") (call \"str_len\" (var 1)))",
+      "required_tier": 3,
+      "triple_hash": "blake3:1691968fa1344f4f05ec1d0b7b8b44308fd97d37f52e6b420699319e81cf277b"
+    },
+    {
+      "function_name": "starts_with_at",
+      "precondition": "(le (var 1) (call \"str_len\" (var 2)))",
+      "postcondition": "(bin \"||\" (le (call \"str_len\" (var 0)) (sub (call \"str_len\" (var 2)) (var 1))) (eq (free_var \"ret\") (const_bool false)))",
+      "required_tier": 3,
+      "triple_hash": "blake3:2d29295a345804d73082dd2db33c8064063844ec88fde7666f69dd8824850977"
+    },
+    {
+      "function_name": "has_secret_prefix_at",
+      "precondition": "(le (var 0) (call \"str_len\" (var 1)))",
+      "postcondition": "true",
+      "required_tier": 3,
+      "triple_hash": "blake3:487c8e66f1dbc0bf72951311198d362c0bb404728243f4e967bc0368a878f77d"
+    },
+    {
+      "function_name": "redact_line_into",
+      "precondition": "true",
+      "postcondition": "true",
+      "required_tier": 3,
+      "triple_hash": "blake3:899fac2b1db61c6f938e20bde043f45067362ff637831b5b32d3fdd5479c35c1"
+    },
+    {
+      "function_name": "url_encode_component",
+      "precondition": "true",
+      "postcondition": "(bin \"||\" (bin \"!=\" (call \"str_len\" (var 0)) (const_u64 0)) (eq (call \"str_len\" (free_var \"ret\")) (const_u64 0)))",
+      "required_tier": 3,
+      "triple_hash": "blake3:4d5912ece7ebae92ea93f56f00beff3e1d400026c987c4787291fec5e4ebc450"
+    },
+    {
+      "function_name": "build_refund_payload",
+      "precondition": "true",
+      "postcondition": "true",
+      "required_tier": 3,
+      "triple_hash": "blake3:f0af8f39d3c1f7eae93770d20210efdaf8775505d4ca44c2db0f1d97aa1cbd75"
+    },
+    {
+      "function_name": "ends_with_str",
+      "precondition": "true",
+      "postcondition": "(bin \"||\" (le (call \"str_len\" (var 0)) (call \"str_len\" (var 1))) (eq (free_var \"ret\") (const_bool false)))",
+      "required_tier": 3,
+      "triple_hash": "blake3:f31bfab7be8fec3bb40466e7056ac5beccdc910d483fabfb31ed75b0885bb03a"
+    },
+    {
+      "function_name": "has_allowed_report_extension",
+      "precondition": "true",
+      "postcondition": "(bin \"||\" (bin \">=\" (call \"str_len\" (var 0)) (const_u64 3)) (eq (free_var \"ret\") (const_bool false)))",
+      "required_tier": 3,
+      "triple_hash": "blake3:e088d3d80dce8418b54ed2f230d9e98303954103507242155edfdad437fb7828"
+    },
+    {
+      "function_name": "validate_report_write_args",
+      "precondition": "true",
+      "postcondition": "(bin \"||\" (bin \"!=\" (call \"str_len\" (var 2)) (const_u64 0)) (eq (free_var \"ret\") (dialect \"core\" \"ctor_Result__inst__u64__u64\" (const_u64 1) (const_u64 0) (const_u64 2)))) && (bin \"||\" (bin \"||\" (eq (call \"str_len\" (var 2)) (const_u64 0)) (le (call \"str_len\" (var 1)) (var 0))) (eq (free_var \"ret\") (dialect \"core\" \"ctor_Result__inst__u64__u64\" (const_u64 1) (const_u64 0) (const_u64 1005))))",
+      "required_tier": 3,
+      "triple_hash": "blake3:40eda1895e5f3c361c41fa9c6375d5d002f8657fc7e2934c932b337ebb8f3cb6"
+    },
+    {
+      "function_name": "find_next_nl",
+      "precondition": "(le (var 0) (call \"str_len\" (var 1)))",
+      "postcondition": "(bin \">=\" (free_var \"ret\") (var 0)) && (le (free_var \"ret\") (call \"str_len\" (var 1)))",
+      "required_tier": 3,
+      "triple_hash": "blake3:9e387b9f3b81944cef170a6b6b1c83b13b70d1096c87b91ee428e19934ce4d03"
+    },
+    {
+      "function_name": "redact_sensitive_text",
+      "precondition": "true",
+      "postcondition": "(bin \"||\" (bin \"!=\" (call \"str_len\" (var 0)) (const_u64 0)) (eq (call \"str_len\" (free_var \"ret\")) (const_u64 0)))",
+      "required_tier": 3,
+      "triple_hash": "blake3:eaeb3ef18b72a005b310830fa0323401b0e86aaf5d8bab2d034ec90fada0ca24"
+    },
+    {
+      "function_name": "escape_json_str",
+      "precondition": "true",
+      "postcondition": "(bin \"||\" (bin \"!=\" (call \"str_len\" (var 0)) (const_u64 0)) (eq (call \"str_len\" (free_var \"ret\")) (const_u64 0)))",
+      "required_tier": 3,
+      "triple_hash": "blake3:8c526897b7edefbf5cd7bd60494312512d9a4b2e9cca9c4894f7e802c395f1b9"
+    },
+    {
+      "function_name": "build_webhook_payload",
+      "precondition": "true",
+      "postcondition": "true",
+      "required_tier": 3,
+      "triple_hash": "blake3:26fe5a9cac5913a4f3c77a3786b139bca7a0f582e6336af9c09e4a1084a27ee0"
+    },
+    {
+      "function_name": "build_github_comment_payload",
+      "precondition": "true",
+      "postcondition": "true",
+      "required_tier": 3,
+      "triple_hash": "blake3:1b9b02549c0d14bc180836b6c2f3a0fd3b5d4e846fa3234fc1b8e452259a104c"
+    },
+    {
+      "function_name": "post_guarded_issue_comment",
+      "precondition": "true",
+      "postcondition": "(bin \"||\" (bin \"!=\" (var 2) (const_u64 0)) (eq (free_var \"ret\") (dialect \"core\" \"ctor_Result__inst__u64__u64\" (const_u64 1) (const_u64 0) (const_u64 3001)))) && (bin \"||\" (bin \"||\" (eq (var 2) (const_u64 0)) (bin \"!=\" (call \"str_len\" (var 1)) (const_u64 0))) (eq (free_var \"ret\") (dialect \"core\" \"ctor_Result__inst__u64__u64\" (const_u64 1) (const_u64 0) (const_u64 3002)))) && (bin \"||\" (bin \"||\" (bin \"||\" (eq (var 2) (const_u64 0)) (eq (call \"str_len\" (var 1)) (const_u64 0))) (le (call \"str_len\" (var 1)) (var 0))) (eq (free_var \"ret\") (dialect \"core\" \"ctor_Result__inst__u64__u64\" (const_u64 1) (const_u64 0) (const_u64 3002))))",
+      "required_tier": 3,
+      "triple_hash": "blake3:cb1521de608bde9b1c08eb3f7559d057f478c8d0f45ab1d12e9977f6ff2d8c9e"
+    },
+    {
+      "function_name": "build_quant_order_payload",
+      "precondition": "true",
+      "postcondition": "true",
+      "required_tier": 3,
+      "triple_hash": "blake3:54398d9b05fb6bd7f136a0b2adddac2d8b5d4a6dc16492c08ca297eab0538459"
+    }
+  ],
+  "signature": "ed25519:9b10d0adac658c83a2725d31e2508051a8e0111ee611c8d746025e19babf666b1ebd7f89c2f8f1cc13456b03f96db98d9e628283db6ea052af150c94adf55500"
+}

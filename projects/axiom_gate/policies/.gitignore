@@ -1,0 +1,8 @@
+# Generated runtime artifacts (never commit live ledgers, caches, or licenses)
+audit_ledger.jsonl
+*.jsonl
+license.key
+*.wasm
+*.tmp
+.cache/
+cache/

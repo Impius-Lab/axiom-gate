@@ -1,0 +1,56 @@
+{
+  "schema_version": "axiom-gate/v1",
+  "tool_name": "csv_pii_reader",
+  "pack_tier": "pro_csv",
+  "description": "Read jailed CSV datasets with Z3-proven row/character caps and automatic email, card, and API key PII redaction",
+  "entry_function": "read_redacted_csv",
+  "module_path": "../tools/pro_csv/csv_pii_reader.axiom",
+  "trust_manifest_path": "csv_pii_reader.trust.jsonld",
+  "pcc_bundle_path": "csv_pii_reader.pcc.json",
+  "module_blake3": "blake3:2bb4047bc9d53ab7816370ae6c541bc9f2f210e867e9430387cd61e08798ee05",
+  "manifest_id": "axiom_gate_csv_pii_reader_2bb4047bc9d53ab7",
+  "execution_backend": "wasm",
+  "fuel_limit": 50000000,
+  "rate_limit_per_minute": 60,
+  "sandbox": {
+    "allow_dirs": [
+      "../data"
+    ],
+    "allow_hosts": [],
+    "allow_routes": [],
+    "block_private_ips": true,
+    "secret_bindings": []
+  },
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "csv_path": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "max_chars": {
+        "maximum": 8192,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "max_rows": {
+        "maximum": 100,
+        "minimum": 1,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "csv_path",
+      "max_rows",
+      "max_chars"
+    ],
+    "type": "object"
+  },
+  "arg_mapping": [
+    "csv_path",
+    "max_rows",
+    "max_chars"
+  ],
+  "signer_public_key": "ed25519:7d1f2eeda04dcad42460262c125586c242432c2050139e76e62034dafeb52f4d",
+  "signature": "ed25519:3751780123b58ef86469d9e0a7cd941688ae38a6e163cc3b545a4032c8168cbba19959101e18ea490d22a46d74265e0f385a92c3edddbc5e845d639a232f100d"
+}

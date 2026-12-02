@@ -1,0 +1,86 @@
+mod std_generics_q32_and_cuda_tests
+
+use axiom_std
+use std_generic
+
+fn test_generic_option_u64_and_bool() -> bool with [pure] {
+  let some_u = Some<u64> { val: 77 };
+  let none_u = None<u64>;
+  let some_b = Some<bool> { val: true };
+  let none_b = None<bool>;
+  option_is_some<u64>(some_u) && (!option_is_some<u64>(none_u)) && option_unwrap_or<u64>(some_u, 9) == 77 && option_unwrap_or<u64>(none_u, 9) == 9 && option_is_some<bool>(some_b) && (!option_is_some<bool>(none_b)) && option_unwrap_or<bool>(some_b, false) && (!option_unwrap_or<bool>(none_b, false))
+}
+
+fn test_generic_result_and_pair_swap() -> bool with [pure] {
+  let ok_r = Ok<u64, u64> { val: 123 };
+  let err_r = Err<u64, u64> { err: 404 };
+  let p0 = Pair<u64, bool> { fst: 42, snd: true };
+  let p1 = pair_swap<u64, bool>(p0);
+  let p2 = pair_swap<bool, u64>(p1);
+  result_is_ok<u64, u64>(ok_r) && (!result_is_ok<u64, u64>(err_r)) && result_unwrap_or<u64, u64>(ok_r, 7) == 123 && result_unwrap_or<u64, u64>(err_r, 7) == 7 && p1.fst && p1.snd == 42 && p2.fst == 42 && p2.snd
+}
+
+fn prop_generic_pair_swap_involution(a: u64, b: bool) -> bool with [pure] {
+  let p = Pair<u64, bool> { fst: a, snd: b };
+  let s1 = pair_swap<u64, bool>(p);
+  let s2 = pair_swap<bool, u64>(s1);
+  s1.fst == b && s1.snd == a && s2.fst == a && s2.snd == b
+}
+
+fn prop_q32_outward_mul_and_div_soundness(raw_a: u64, raw_b: u64, raw_den: u64) -> bool with [div] {
+  let a = raw_a & 4294967295;
+  let b = raw_b & 4294967295;
+  let den_low = raw_den & 2147483647;
+  let den = if den_low == 0 then {
+1
+} else {
+den_low
+};
+  let fl = q32_mul_floor(a, b);
+  let cl = q32_mul_ceil(a, b);
+  let prod = a * b;
+  let q_ceil = q32_div_ceil(a, den);
+  let q_floor = a / den;
+  fl <= cl && cl <= fl + 1 && fl * 4294967296 <= prod && (prod & 4294967295 == 0 && cl == fl || prod & 4294967295 != 0 && cl == fl + 1) && q_ceil >= q_floor && q_ceil <= q_floor + 1
+}
+
+fn test_q32_outward_bounds_and_adjacent_pins() -> bool with [div] {
+  let one_q32 = q32_from_u32(1);
+  let half_q32 = 2147483648;
+  let fl_exact = q32_mul_floor(half_q32, half_q32);
+  let cl_exact = q32_mul_ceil(half_q32, half_q32);
+  let fl_inexact = q32_mul_floor(3, 3);
+  let cl_inexact = q32_mul_ceil(3, 3);
+  let dv_exact = q32_div_ceil(12, 3);
+  let dv_inexact = q32_div_ceil(13, 3);
+  let iv_sum = q32_interval_add(Q32Interval { lo: 10, hi: 20 }, Q32Interval { lo: 5, hi: 15 });
+  let adj_lo = 4294967295;
+  let adj_hi = 4294967296;
+  let pin_hit = q32_pin_adjacent_bound(one_q32, adj_lo, adj_hi);
+  let pin_lo_miss = q32_pin_adjacent_bound(one_q32 - 1, adj_lo, adj_hi);
+  let pin_hi_miss = q32_pin_adjacent_bound(one_q32 + 1, adj_lo, adj_hi);
+  one_q32 == 4294967296 && fl_exact == 1073741824 && cl_exact == 1073741824 && fl_inexact == 0 && cl_inexact == 1 && dv_exact == 4 && dv_inexact == 5 && iv_sum.lo == 15 && iv_sum.hi == 35 && pin_hit && (!pin_lo_miss) && (!pin_hi_miss)
+}
+
+fn prop_q32_interval_add_and_adjacent_pin(raw_lo1: u64, raw_span1: u64, raw_lo2: u64, raw_span2: u64) -> bool with [pure] {
+  let lo1 = raw_lo1 & 1073741823;
+  let hi1 = lo1 + (raw_span1 & 1073741823);
+  let lo2 = raw_lo2 & 1073741823;
+  let hi2 = lo2 + (raw_span2 & 1073741823);
+  let sum_iv = q32_interval_add(Q32Interval { lo: lo1, hi: hi1 }, Q32Interval { lo: lo2, hi: hi2 });
+  let safe_hi = sum_iv.hi & 4294967295;
+  let k = safe_hi + 1;
+  let pin_k = q32_pin_adjacent_bound(k, safe_hi, k);
+  let pin_prev = q32_pin_adjacent_bound(safe_hi, safe_hi, k);
+  sum_iv.lo <= sum_iv.hi && sum_iv.lo == lo1 + lo2 && sum_iv.hi == hi1 + hi2 && safe_hi == sum_iv.hi && pin_k && (!pin_prev)
+}
+
+fn prop_generic_slice_head_opt_u64(xs: &[u64], fallback: u64) -> bool with [pure] {
+  let hd = slice_head_opt<u64>(xs);
+  let unwrapped = option_unwrap_or<u64>(hd, fallback);
+  if slice_len(xs) == 0 then {
+!option_is_some<u64>(hd) && unwrapped == fallback
+  } else {
+option_is_some<u64>(hd) && unwrapped == slice_get_u64(xs, 0)
+  }
+}

@@ -1,0 +1,128 @@
+// AXIOM v0.5.0 Formally Verified Systems Standard Library (16-Kernel Hole Specification)
+// Domains:
+//   1. RingBuffer / Circular Queue (4 kernels)
+//   2. Arena & Alignment Math (4 kernels)
+//   3. Bitset & Capability Masks (4 kernels)
+//   4. 1D/2D Interval & Collision Primitives (4 kernels)
+
+mod axiom_std
+
+fn ring_next_idx(idx: u64, mask: u64) -> u64 with [pure]
+  req idx < 1073741824
+  ens ret <= mask
+  ens ret == ((idx + 1) & mask) {
+  hole
+}
+
+fn ring_count(head: u64, tail: u64) -> u64 with [pure]
+  req head >= tail
+  ens ret <= head
+  ens ret == head - tail {
+  hole
+}
+
+fn ring_free_slots(used: u64, cap: u64) -> u64 with [pure]
+  req cap >= used
+  ens ret <= cap
+  ens ret == cap - used {
+  hole
+}
+
+fn ring_is_full(used: u64, cap: u64) -> u64 with [pure]
+  ens ret <= 1
+  ens used < cap || ret == 1
+  ens used >= cap || ret == 0 {
+  hole
+}
+
+fn align_up_pow2(addr: u64, align_mask: u64) -> u64 with [pure]
+  req addr <= 1073741824
+  req align_mask <= 4096
+  ens ret == (((addr + align_mask) | align_mask) ^ align_mask) {
+  hole
+}
+
+fn arena_can_alloc(offset: u64, size: u64, cap: u64) -> u64 with [pure]
+  req offset <= cap
+  req size <= 1073741824
+  ens ret <= 1
+  ens size > cap - offset || ret == 1
+  ens size <= cap - offset || ret == 0 {
+  hole
+}
+
+fn arena_bump_offset(offset: u64, size: u64, cap: u64) -> u64 with [pure]
+  req offset <= cap
+  req size <= cap - offset
+  ens ret >= offset
+  ens ret <= cap
+  ens ret == offset + size {
+  hole
+}
+
+fn slab_slot_index(offset: u64, base: u64, slot_mask: u64) -> u64 with [pure]
+  req offset >= base
+  ens ret <= slot_mask
+  ens ret == ((offset - base) & slot_mask) {
+  hole
+}
+
+fn bitset_set(bits: u64, mask: u64) -> u64 with [pure]
+  ens ret >= bits
+  ens ret >= mask
+  ens ret == (bits | mask) {
+  hole
+}
+
+fn bitset_intersect(a: u64, b: u64) -> u64 with [pure]
+  ens ret <= a
+  ens ret <= b
+  ens ret == (a & b) {
+  hole
+}
+
+fn bitset_toggle(bits: u64, mask: u64) -> u64 with [pure]
+  ens ret == (bits ^ mask) {
+  hole
+}
+
+fn mask_is_subset(observed: u64, allowed: u64) -> u64 with [pure]
+  ens ret <= 1
+  ens (observed & allowed) != observed || ret == 1
+  ens (observed & allowed) == observed || ret == 0 {
+  hole
+}
+
+fn clamp_u64(val: u64, lo: u64, hi: u64) -> u64 with [pure]
+  req lo <= hi
+  req val <= hi
+  ens ret >= lo
+  ens ret <= hi
+  ens val > lo || ret == lo
+  ens val <= lo || ret == val {
+  hole
+}
+
+fn point_in_interval(x: u64, lo: u64, hi: u64) -> u64 with [pure]
+  req lo <= hi
+  ens ret <= 1
+  ens x < lo || x > hi || ret == 1
+  ens (x >= lo && x <= hi) || ret == 0 {
+  hole
+}
+
+fn interval_overlaps(min_a: u64, max_a: u64, min_b: u64, max_b: u64) -> u64 with [pure]
+  req min_a <= max_a
+  req min_b <= max_b
+  ens ret <= 1
+  ens max_a < min_b || max_b < min_a || ret == 1
+  ens (min_a <= max_b && min_b <= max_a) || ret == 0 {
+  hole
+}
+
+fn interval_span(lo: u64, hi: u64) -> u64 with [pure]
+  req hi >= lo
+  ens ret <= hi
+  ens ret == hi - lo {
+  hole
+}

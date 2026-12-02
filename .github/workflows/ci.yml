@@ -1,0 +1,191 @@
+name: AXIOM Gate CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  rust-core-and-tcb:
+    name: Rust Core, Frozen TCB & Standalone Gate CLI
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Z3 SMT solver (authoring & signing tests)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y z3
+          z3 --version
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (-D warnings) on Gate crates (keeping frozen axiom-tcb untouched)
+        run: |
+          cargo clippy --no-deps -p axiom-ffi -p axiom-gate -p axiom-gate-cli --all-targets -- -D warnings
+
+      - name: Verify Frozen TCB (< 2,000 LoC & zero deps)
+        run: cargo test --release -p axiom-tcb -- --test-threads=1
+
+      - name: Test WASI sandbox, TLS 1.3 zero-secret broker & SSRF guards
+        run: cargo test -p axiom-ffi --test v70_wasi_sandbox_policy_tests
+
+      - name: Test AXIOM Gate 6-lock engine, MCP server & Studio API
+        run: cargo test -p axiom-gate
+
+      - name: Test Standalone AXIOM Gate CLI
+        run: cargo test -p axiom-gate-cli
+
+      - name: Build release axiom-gate binary
+        run: cargo build --release -p axiom-gate-cli
+
+      - name: Check standalone axiom-gate version & live 10-vector Attack Arena
+        run: |
+          ./target/release/axiom-gate --version
+          ./target/release/axiom-gate arena --json
+
+      - name: Run Transitive Escape-Hatch & Public Hygiene Auditor
+        run: python3 projects/axiom_gate/scripts/export_public_repo.py --verify-only
+
+      - name: Upload release axiom-gate binary for offline runtime & SDK jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: axiom-gate-release-bin
+          path: target/release/axiom-gate
+          retention-days: 1
+
+  zero-z3-offline-runtime:
+    name: Zero-Z3 Offline Runtime Proof
+    runs-on: ubuntu-latest
+    needs: rust-core-and-tcb
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download release axiom-gate binary
+        uses: actions/download-artifact@v4
+        with:
+          name: axiom-gate-release-bin
+          path: target/release
+
+      - name: Mark axiom-gate binary executable
+        run: chmod +x target/release/axiom-gate
+
+      - name: Assert Z3 is NOT installed on runner
+        run: |
+          ! command -v z3
+
+      - name: Prove verify, pack verify-license, and run work 100% offline with zero Z3
+        run: |
+          ./target/release/axiom-gate --version
+          ./target/release/axiom-gate verify \
+            --policy projects/axiom_gate/policies/secret_safe_reader.gate.policy.json \
+            --json
+          ./target/release/axiom-gate pack verify-license \
+            --token "GATE-PRO-V1.eyJleHBpcmVzX2F0X21zIjpudWxsLCJob2xkZXJfZW1haWxfaGFzaCI6ImJsYWtlMzpjZjg2MTVlNmMxZjhlYjJhMTM1NjNjMWQ5ZTBiMGM5Y2RkMDNhNDlmZmUwMDQzMmFjY2MxOTk1OGFhMjRhNmY2IiwiaXNzdWVkX2F0X21zIjoxNzY3MjI1NjAwMDAwLCJsaWNlbnNlX2lkIjoibGljX2dvbGRlbl92MV8wMDAxIiwidGllciI6InByb19hbGwiLCJ2ZXJzaW9uIjoxLCJ3aG9wX21lbWJlcnNoaXBfaWQiOiJtZW1fd2hvcF9nb2xkZW5fMDAwMSJ9.0c-tcIyCdDihTAdytoWGPqrUTyQIZz4hiVAGpGI06BQLud1qOPWX3s8nj3-qsZUrdmTranyAU1LkopPAoeuHAA" \
+            --pubkey "ed25519:2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12" \
+            --json
+          ./target/release/axiom-gate run \
+            --policy projects/axiom_gate/policies/secret_safe_reader.gate.policy.json \
+            --args '{"path":"orders_sample.txt","max_chars":512}' \
+            --json
+
+  sdks:
+    name: Python & TypeScript SDKs
+    runs-on: ubuntu-latest
+    needs: rust-core-and-tcb
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download release axiom-gate binary
+        uses: actions/download-artifact@v4
+        with:
+          name: axiom-gate-release-bin
+          path: target/release
+
+      - name: Mark axiom-gate binary executable
+        run: chmod +x target/release/axiom-gate
+
+      - name: Install Z3 SMT solver (for Arena signing scenarios in SDK tests)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y z3
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run Python SDK tests
+        env:
+          AXIOM_GATE_BIN: ${{ github.workspace }}/target/release/axiom-gate
+        run: |
+          python3 -m pip install --upgrade pip pytest
+          python3 -m pip install -e projects/axiom_gate/sdks/python
+          pytest projects/axiom_gate/sdks/python/tests -q
+
+      - name: Run TypeScript SDK typecheck, build & tests
+        working-directory: projects/axiom_gate/sdks/typescript
+        env:
+          AXIOM_GATE_BIN: ${{ github.workspace }}/target/release/axiom-gate
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+          npm test
+
+  web-studio-and-site:
+    name: Web UI (${{ matrix.app }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app:
+          - projects/axiom_gate/web/studio
+          - projects/axiom_gate/web/site
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ${{ matrix.app }}/package-lock.json
+
+      - name: Install dependencies
+        working-directory: ${{ matrix.app }}
+        run: npm ci
+
+      - name: TypeScript typecheck
+        working-directory: ${{ matrix.app }}
+        run: npm run typecheck
+
+      - name: Vitest unit & crypto tests
+        working-directory: ${{ matrix.app }}
+        run: npm test
+
+      - name: Vite production build
+        working-directory: ${{ matrix.app }}
+        run: npm run build

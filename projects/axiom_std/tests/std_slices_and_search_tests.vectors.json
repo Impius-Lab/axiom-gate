@@ -1,0 +1,81 @@
+{
+  "prop_slice_binary_search_hit_when_sorted": [
+    [[], 0],
+    [[42], 0],
+    [[10, 20, 35, 50, 80], 2],
+    [[5, 5, 5, 19, 19, 100], 3]
+  ],
+  "prop_slice_binary_search_miss_above_max": [
+    [[]],
+    [[7]],
+    [[10, 20, 30, 40]]
+  ],
+  "prop_slice_is_sorted_short_and_monotonic": [
+    [[]],
+    [[99]],
+    [[2, 5, 5, 19]],
+    [[2, 9, 5, 19]]
+  ],
+  "prop_slice_min_u64_lower_bound": [
+    [[], 0],
+    [[42, 7, 19, 88], 2],
+    [[100, 100, 1], 0]
+  ],
+  "prop_slice_max_i64_upper_bound": [
+    [[], 0],
+    [[-50, -3, -19], 1],
+    [[-100, 0, 77, -5], 2]
+  ],
+  "prop_slice_sum_u64_empty_and_singleton": [
+    [[]],
+    [[37]],
+    [[10, 20, 35, 50]]
+  ],
+  "prop_slice_count_eq_bounded_by_len": [
+    [[], 5],
+    [[5, 1, 5, 9, 5], 5],
+    [[1, 2, 3, 4], 9]
+  ],
+  "prop_slice_prefix_sum_matches_total": [
+    [[], []],
+    [[9], [0]],
+    [[3, 1, 4, 1, 5], [0, 0, 0, 0, 0]]
+  ],
+  "prop_slice_prefix_sum_step_difference": [
+    [[], [], 0],
+    [[10, 25, 40, 5], [0, 0, 0, 0], 2]
+  ],
+  "prop_slice_reverse_involution_u64": [
+    [[], []],
+    [[77], [0]],
+    [[10, 20, 30, 40], [0, 0, 0, 0]],
+    [[1, 2, 3, 4, 5], [0, 0, 0, 0, 0]]
+  ],
+  "prop_slice_reverse_mirror_and_sum": [
+    [[], []],
+    [[11, 22, 33], [0, 0, 0]],
+    [[4, 8, 15, 16, 23, 42], [0, 0, 0, 0, 0, 0]]
+  ],
+  "prop_slice_dot_f64_commutative": [
+    [[], []],
+    [[1.5, -2.0, 4.0], [3.0, 0.5, 2.25]]
+  ],
+  "prop_slice_dot_self_nonnegative": [
+    [[]],
+    [[-3.0, 4.0]],
+    [[0.5, -1.5, 2.5]]
+  ],
+  "prop_slice_axpy_zero_alpha_identity": [
+    [[], [], []],
+    [[9.0, -4.0], [1.25, -3.5], [0.0, 0.0]]
+  ],
+  "prop_slice_axpy_elementwise_check": [
+    [[], [], 2.5, []],
+    [[2.0, -3.0, 4.0], [1.0, 5.0, -2.0], 3.0, [0.0, 0.0, 0.0]]
+  ],
+  "prop_fnv1a_hash_u8_empty_and_step": [
+    [[]],
+    [[97]],
+    [[97, 120, 105, 111, 109, 45, 118, 53, 46, 49]]
+  ]
+}

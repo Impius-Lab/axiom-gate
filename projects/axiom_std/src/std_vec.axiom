@@ -1,0 +1,79 @@
+mod std_vec
+
+fn vec_dedup_sorted_u64(v: Vec<u64>) -> Vec<u64> with [pure]
+  ens vec_len(v) != 0 || vec_len(ret) == 0 {
+  let n = vec_len(v);
+  let mut out = vec_new<u64>(n);
+  if n == 0 then {
+out
+  } else {
+    let first = vec_get(v, 0);
+    let _p0 = vec_push(out, first);
+    let _done = loop(i = 1, prev = first; i < n; i + 1, let cur = vec_get(v, i);
+if cur != prev then {
+  let _p = vec_push(out, cur);
+  cur
+} else {
+prev
+});
+    out
+  }
+}
+
+fn vec_reverse_in_place_u64(v: mut Vec<u64>) -> u64 with [div]
+  ens ret == vec_len(v) {
+  let n = vec_len(v);
+  if n <= 1 then {
+n
+  } else {
+    let half = n / 2;
+    let _done = loop(i = 0; i < half; let j = n - 1 - i;
+let left_v = vec_get(v, i);
+let right_v = vec_get(v, j);
+let _w1 = vec_set(v, i, right_v);
+let _w2 = vec_set(v, j, left_v);
+i + 1);
+    n
+  }
+}
+
+fn vec_sum_u64(v: Vec<u64>) -> u64 with [pure]
+  ens vec_len(v) != 0 || ret == 0 {
+  let n = vec_len(v);
+  if n == 0 then {
+0
+  } else {
+loop(i = 0, acc = 0; i < n; i + 1, acc + vec_get(v, i))
+  }
+}
+
+fn vec_filter_ge_u64(v: Vec<u64>, threshold: u64) -> Vec<u64> with [pure]
+  ens vec_len(v) != 0 || vec_len(ret) == 0 {
+  let n = vec_len(v);
+  let mut out = vec_new<u64>(n);
+  if n == 0 then {
+out
+  } else {
+    let _done = loop(i = 0; i < n; let x = vec_get(v, i);
+let _step = if x >= threshold then {
+vec_push(out, x)
+} else {
+0
+};
+i + 1);
+    out
+  }
+}
+
+fn vec_append_u64(dst: mut Vec<u64>, src: Vec<u64>) -> u64 with [pure]
+  ens vec_len(src) != 0 || ret == vec_len(dst) {
+  let m = vec_len(src);
+  let _cap = vec_reserve(dst, m);
+  if m == 0 then {
+vec_len(dst)
+  } else {
+    let _done = loop(i = 0; i < m; let _p = vec_push(dst, vec_get(src, i));
+i + 1);
+    vec_len(dst)
+  }
+}

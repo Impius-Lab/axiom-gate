@@ -1,0 +1,682 @@
+mod axiom_std
+
+fn q32_from_u32(x: u64) -> u64 with [pure]
+  req x <= 4294967295
+  ens ret == x * 4294967296 {
+  x * 4294967296
+}
+
+fn arena_can_alloc(offset: u64, size: u64, cap: u64) -> u64 with [pure]
+  req offset <= cap
+  req size <= 1073741824
+  ens ret <= 1
+  ens size > cap - offset || ret == 1
+  ens size <= cap - offset || ret == 0 {
+  if size <= cap - offset then {
+1
+  } else {
+0
+  }
+}
+
+type OptionI64 = NoneI64 | SomeI64 { val: i64 }
+
+fn arena_bump_offset(offset: u64, size: u64, cap: u64) -> u64 with [pure]
+  req offset <= cap
+  req size <= cap - offset
+  ens ret >= offset
+  ens ret <= cap
+  ens ret == offset + size {
+  offset + size
+}
+
+fn lerp_f64(a: f64, b: f64, t: f64) -> f64 with [pure]
+  req a >= (-1000000.0)
+  req a <= 1000000.0
+  req b >= (-1000000.0)
+  req b <= 1000000.0
+  req t >= 0.0
+  req t <= 1.0
+  ens t != 0.0 || ret == a
+  ens t != 1.0 || ret == b {
+  if t <= 0.0 then {
+a
+  } else {
+if t >= 1.0 then {
+b
+    } else {
+a + (b - a) * t
+    }
+  }
+}
+
+fn fnv1a_hash_u8(bytes: &[u8]) -> u64 with [pure]
+  ens slice_len(bytes) != 0 || ret == 14695981039346656037 {
+  if slice_len(bytes) == 0 then {
+14695981039346656037
+  } else {
+loop(i = 0, h = 14695981039346656037; i < slice_len(bytes); i + 1, (h ^ slice_get_u8(bytes, i)) * 1099511628211)
+  }
+}
+
+fn slice_reverse_inplace_u64(buf: &mut [u64]) -> u64 with [div, mem]
+  ens ret == slice_len(buf) {
+  let n = slice_len(buf);
+  let half = n / 2;
+  let _done = loop(i = 0; i < half; let j = n - 1 - i;
+let left_v = slice_get_u64(buf, i);
+let right_v = slice_get_u64(buf, j);
+let _w1 = slice_set_u64(buf, i, right_v);
+let _w2 = slice_set_u64(buf, j, left_v);
+i + 1);
+  n
+}
+
+fn bitset_set(bits: u64, mask: u64) -> u64 with [pure]
+  ens ret >= bits
+  ens ret >= mask
+  ens ret == bits | mask {
+  bits | mask
+}
+
+fn ring_is_full(used: u64, cap: u64) -> u64 with [pure]
+  ens ret <= 1
+  ens used < cap || ret == 1
+  ens used >= cap || ret == 0 {
+  if used >= cap then {
+1
+  } else {
+0
+  }
+}
+
+type OptionU64 = None | Some { val: u64 }
+
+fn slice_binary_search_u64(xs: &[u64], needle: u64) -> OptionU64 with [div]
+  ens slice_len(xs) != 0 || ret == None {
+  let n = slice_len(xs);
+  let found_plus_one = loop(lo = 0, hi = n, hit = 0; lo < hi && hi <= slice_len(xs) && hit == 0; let mid = lo + (hi - lo) / 2;
+let mv = slice_get_u64(xs, mid);
+if mv < needle then {
+mid + 1
+} else {
+lo
+}, let mid = lo + (hi - lo) / 2;
+let mv = slice_get_u64(xs, mid);
+if mv > needle then {
+mid
+} else {
+hi
+}, let mid = lo + (hi - lo) / 2;
+let mv = slice_get_u64(xs, mid);
+if mv == needle then {
+mid + 1
+} else {
+0
+});
+  if found_plus_one == 0 then {
+None
+  } else {
+Some { val: found_plus_one - 1 }
+  }
+}
+
+fn slice_min_u64(xs: &[u64]) -> OptionU64 with [pure]
+  ens slice_len(xs) != 0 || ret == None {
+  let n = slice_len(xs);
+  if n == 0 then {
+None
+  } else {
+    let first = slice_get_u64(xs, 0);
+    let m = loop(i = 1, cur = first; i < n; i + 1, let v = slice_get_u64(xs, i);
+if v < cur then {
+v
+} else {
+cur
+});
+    Some { val: m }
+  }
+}
+
+type SpanU64 = {
+  start: u64,
+  len: u64,
+}
+
+fn rotl64(x: u64, k: u64) -> u64 with [div]
+  ens k & 63 != 0 || ret == x
+  ens x != 0 || ret == 0 {
+  let s = k & 63;
+  let s0 = if s & 32 != 0 then {
+x * 4294967296 | x / 4294967296
+} else {
+x
+};
+  let s1 = if s & 16 != 0 then {
+s0 * 65536 | s0 / 281474976710656
+} else {
+s0
+};
+  let s2 = if s & 8 != 0 then {
+s1 * 256 | s1 / 72057594037927936
+} else {
+s1
+};
+  let s3 = if s & 4 != 0 then {
+s2 * 16 | s2 / 1152921504606846976
+} else {
+s2
+};
+  let s4 = if s & 2 != 0 then {
+s3 * 4 | s3 / 4611686018427387904
+} else {
+s3
+};
+  if s & 1 != 0 then {
+s4 * 2 | s4 / 9223372036854775808
+  } else {
+s4
+  }
+}
+
+fn align_up_pow2(addr: u64, align_mask: u64) -> u64 with [pure]
+  req addr <= 1073741824
+  req align_mask <= 4096
+  ens ret == (addr + align_mask | align_mask) ^ align_mask {
+  (addr + align_mask | align_mask) ^ align_mask
+}
+
+fn rotr64(x: u64, k: u64) -> u64 with [div]
+  ens k & 63 != 0 || ret == x
+  ens x != 0 || ret == 0 {
+  let s = k & 63;
+  let s0 = if s & 32 != 0 then {
+x / 4294967296 | x * 4294967296
+} else {
+x
+};
+  let s1 = if s & 16 != 0 then {
+s0 / 65536 | s0 * 281474976710656
+} else {
+s0
+};
+  let s2 = if s & 8 != 0 then {
+s1 / 256 | s1 * 72057594037927936
+} else {
+s1
+};
+  let s3 = if s & 4 != 0 then {
+s2 / 16 | s2 * 1152921504606846976
+} else {
+s2
+};
+  let s4 = if s & 2 != 0 then {
+s3 / 4 | s3 * 4611686018427387904
+} else {
+s3
+};
+  if s & 1 != 0 then {
+s4 / 2 | s4 * 9223372036854775808
+  } else {
+s4
+  }
+}
+
+fn slab_slot_index(offset: u64, base: u64, slot_mask: u64) -> u64 with [pure]
+  req offset >= base
+  ens ret <= slot_mask
+  ens ret == offset - base & slot_mask {
+  offset - base & slot_mask
+}
+
+fn slice_is_sorted_u64(xs: &[u64]) -> bool with [pure]
+  ens slice_len(xs) > 1 || ret == true {
+  let n = slice_len(xs);
+  if n <= 1 then {
+true
+  } else {
+    let lim = n - 1;
+    loop(i = 0, ok = true; i < lim && ok; i + 1, slice_get_u64(xs, i) <= slice_get_u64(xs, i + 1))
+  }
+}
+
+fn abs_diff_u64(a: u64, b: u64) -> u64 with [pure]
+  ens a < b || ret == a - b
+  ens a >= b || ret == b - a {
+  if a >= b then {
+a - b
+  } else {
+b - a
+  }
+}
+
+fn max_u64(a: u64, b: u64) -> u64 with [pure]
+  ens ret >= a
+  ens ret >= b
+  ens ret == a || ret == b {
+  if a >= b then {
+a
+  } else {
+b
+  }
+}
+
+fn ring_free_slots(used: u64, cap: u64) -> u64 with [pure]
+  req cap >= used
+  ens ret <= cap
+  ens ret == cap - used {
+  cap - used
+}
+
+fn slice_count_eq_u64(xs: &[u64], needle: u64) -> u64 with [pure]
+  ens slice_len(xs) != 0 || ret == 0 {
+  if slice_len(xs) == 0 then {
+0
+  } else {
+loop(i = 0, cnt = 0; i < slice_len(xs); i + 1, if slice_get_u64(xs, i) == needle then {
+cnt + 1
+} else {
+cnt
+})
+  }
+}
+
+fn slice_axpy_f64(a: &[f64], b: &[f64], alpha: f64, out: &mut [f64]) -> u64 with [mem]
+  req slice_len(a) == slice_len(out)
+  req slice_len(b) == slice_len(out)
+  req -1000.0 <= alpha
+  req alpha <= 1000.0
+  ens ret == slice_len(out) {
+  loop(i = 0; i < slice_len(out); let va = min_f64(max_f64(slice_get_f64(a, i), -1000000.0), 1000000.0);
+let vb = min_f64(max_f64(slice_get_f64(b, i), -1000000.0), 1000000.0);
+let _w = slice_set_f64(out, i, alpha * va + vb);
+i + 1)
+}
+
+fn slice_dot_f64(a: &[f64], b: &[f64]) -> f64 with [pure]
+  req slice_len(a) == slice_len(b)
+  req slice_len(a) <= 65536
+  ens slice_len(a) != 0 || ret == 0.0 {
+  let n = slice_len(a);
+  if n == 0 then {
+0.0
+  } else {
+loop(i = 0, acc = 0.0; i < n; i + 1, let va = min_f64(max_f64(slice_get_f64(a, i), -1000000.0), 1000000.0);
+let vb = min_f64(max_f64(slice_get_f64(b, i), -1000000.0), 1000000.0);
+min_f64(max_f64(acc + va * vb, -1000000000000.0), 1000000000000.0))
+  }
+}
+
+fn pow_mod_u64(base: u64, exp: u64, modulus: u64) -> u64 with [div]
+  req modulus >= 1
+  req modulus <= 4294967295
+  ens ret < modulus {
+  let r = loop(step = 0, b = base % modulus, e = exp, acc = 1 % modulus; step < 64 && e > 0; step + 1, b * b % modulus, e / 2, if e & 1 == 1 then {
+acc * b % modulus
+} else {
+acc
+});
+  r % modulus
+}
+
+fn bitset_intersect(a: u64, b: u64) -> u64 with [pure]
+  ens ret <= a
+  ens ret <= b
+  ens ret == a & b {
+  a & b
+}
+
+fn mask_is_subset(observed: u64, allowed: u64) -> u64 with [pure]
+  ens ret <= 1
+  ens observed & allowed != observed || ret == 1
+  ens observed & allowed == observed || ret == 0 {
+  if observed & allowed == observed then {
+1
+  } else {
+0
+  }
+}
+
+fn q32_div_ceil(num_q32: u64, den: u64) -> u64 with [div]
+  req den > 0
+  req den <= 4294967295
+  req num_q32 <= 9223372036854775807
+  ens ret == (num_q32 + (den - 1)) / den {
+  (num_q32 + (den - 1)) / den
+}
+
+fn slice_prefix_sum_u64(src: &[u64], out: &mut [u64]) -> u64 with [mem]
+  req slice_len(src) == slice_len(out)
+  ens slice_len(src) != 0 || ret == 0 {
+  if slice_len(src) == 0 then {
+0
+  } else {
+loop(i = 0, acc = 0; i < slice_len(src); i + 1, let next_acc = acc + slice_get_u64(src, i);
+let _w = slice_set_u64(out, i, next_acc);
+next_acc)
+  }
+}
+
+fn splitmix64_next(state: u64) -> u64 with [div]
+  ens state != 7046029254386353131 || ret == 0 {
+  let z0 = state + 11400714819323198485;
+  let z1 = (z0 ^ z0 / 1073741824) * 13787848793156543929;
+  let z2 = (z1 ^ z1 / 134217728) * 10723151780598845931;
+  z2 ^ z2 / 2147483648
+}
+
+fn clamp_u64(val: u64, lo: u64, hi: u64) -> u64 with [pure]
+  req lo <= hi
+  req val <= hi
+  ens ret >= lo
+  ens ret <= hi
+  ens val > lo || ret == lo
+  ens val <= lo || ret == val {
+  if val <= lo then {
+lo
+  } else {
+val
+  }
+}
+
+fn sipmix_u64(v0: u64, v1: u64) -> u64 with [div]
+  ens v0 != 0 || v1 != 0 || ret == 0 {
+  let a0 = v0 + v1;
+  let b0 = (v1 * 8192 | v1 / 2251799813685248) ^ a0;
+  let a1 = a0 * 4294967296 | a0 / 4294967296;
+  let b1 = (b0 * 131072 | b0 / 140737488355328) ^ a1;
+  a1 + b1
+}
+
+fn slice_sum_u64(xs: &[u64]) -> u64 with [pure]
+  ens slice_len(xs) != 0 || ret == 0 {
+  if slice_len(xs) == 0 then {
+0
+  } else {
+loop(i = 0, acc = 0; i < slice_len(xs); i + 1, acc + slice_get_u64(xs, i))
+  }
+}
+
+fn isqrt_u64(n: u64) -> u64 with [div]
+  ens ret <= 4294967295
+  ens n != 0 || ret == 0 {
+  if n == 0 then {
+0
+  } else {
+    let cap = if n < 4294967295 then {
+n
+} else {
+4294967295
+};
+    let root = loop(step = 0, hi = cap, lo = 0; step < 33 && lo < hi; step + 1, let mid = lo + (hi - lo + 1) / 2;
+if mid <= 4294967295 && mid * mid <= n then {
+hi
+} else {
+mid - 1
+}, let mid = lo + (hi - lo + 1) / 2;
+if mid <= 4294967295 && mid * mid <= n then {
+mid
+} else {
+lo
+});
+    if root <= 4294967295 then {
+root
+    } else {
+4294967295
+    }
+  }
+}
+
+type OptionF64 = NoneF64 | SomeF64 { val: f64 }
+
+fn bitset_toggle(bits: u64, mask: u64) -> u64 with [pure]
+  ens ret == bits ^ mask {
+  bits ^ mask
+}
+
+fn interval_overlaps(min_a: u64, max_a: u64, min_b: u64, max_b: u64) -> u64 with [pure]
+  req min_a <= max_a
+  req min_b <= max_b
+  ens ret <= 1
+  ens max_a < min_b || max_b < min_a || ret == 1
+  ens min_a <= max_b && min_b <= max_a || ret == 0 {
+  if min_a <= max_b && min_b <= max_a then {
+1
+  } else {
+0
+  }
+}
+
+fn q32_mul_floor(a: u64, b: u64) -> u64 with [div]
+  req a <= 4294967295
+  req b <= 4294967295
+  ens ret == a * b / 4294967296 {
+  a * b / 4294967296
+}
+
+fn smoothstep_f64(edge0: f64, edge1: f64, x: f64) -> f64 with [div]
+  req edge0 >= (-1000000.0)
+  req edge0 <= 1000000.0
+  req edge1 >= (-1000000.0)
+  req edge1 <= 1000000.0
+  req edge1 - edge0 >= 0.000001
+  req x >= (-1000000.0)
+  req x <= 1000000.0
+  ens ret >= 0.0
+  ens ret <= 1.0 {
+  let raw = (x - edge0) / (edge1 - edge0);
+  let t = min_f64(max_f64(raw, 0.0), 1.0);
+  min_f64(max_f64(t * t * (3.0 - 2.0 * t), 0.0), 1.0)
+}
+
+fn interval_span(lo: u64, hi: u64) -> u64 with [pure]
+  req hi >= lo
+  ens ret <= hi
+  ens ret == hi - lo {
+  hi - lo
+}
+
+fn point_in_interval(x: u64, lo: u64, hi: u64) -> u64 with [pure]
+  req lo <= hi
+  ens ret <= 1
+  ens x < lo || x > hi || ret == 1
+  ens x >= lo && x <= hi || ret == 0 {
+  if x >= lo && x <= hi then {
+1
+  } else {
+0
+  }
+}
+
+fn ring_next_idx(idx: u64, mask: u64) -> u64 with [pure]
+  req idx < 1073741824
+  ens ret <= mask
+  ens ret == idx + 1 & mask {
+  idx + 1 & mask
+}
+
+fn min_u64(a: u64, b: u64) -> u64 with [pure]
+  ens ret <= a
+  ens ret <= b
+  ens ret == a || ret == b {
+  if a <= b then {
+a
+  } else {
+b
+  }
+}
+
+type Q32Interval = {
+  lo: u64,
+  hi: u64,
+}
+
+fn q32_interval_add(a: Q32Interval, b: Q32Interval) -> Q32Interval with [pure]
+  req a.lo <= a.hi
+  req b.lo <= b.hi
+  req a.hi <= 9223372036854775807
+  req b.hi <= 9223372036854775807
+  ens ret.lo <= ret.hi
+  ens ret.lo == a.lo + b.lo
+  ens ret.hi == a.hi + b.hi {
+  Q32Interval { lo: a.lo + b.lo, hi: a.hi + b.hi }
+}
+
+fn q32_pin_adjacent_bound(val: u64, k_minus_1: u64, k: u64) -> bool with [pure]
+  req k_minus_1 < k
+  ens ret == (val > k_minus_1 && val <= k) {
+  val > k_minus_1 && val <= k
+}
+
+fn zigzag_encode_i64(n: i64) -> u64 with [pure]
+  ens n != 0 || ret == 0 {
+  if n < 0 then {
+(-1 - n) * 2 + 1
+  } else {
+n * 2
+  }
+}
+
+fn clamp_i64(val: i64, lo: i64, hi: i64) -> i64 with [pure]
+  req lo <= hi
+  ens ret >= lo
+  ens ret <= hi {
+  if val < lo then {
+lo
+  } else {
+if val > hi then {
+hi
+    } else {
+val
+    }
+  }
+}
+
+fn gcd_u64(a: u64, b: u64) -> u64 with [div]
+  ens a != 0 || b != 0 || ret == 0 {
+  if b == 0 then {
+a
+  } else {
+loop(step = 0, rem = b, g = a; step < 128 && rem != 0; step + 1, if rem == 0 then {
+0
+} else {
+g % rem
+}, rem)
+  }
+}
+
+fn crc32_step_u32(crc: u32, byte: u32) -> u32 with [div]
+  ens crc != 0 || byte & 255 != 0 || ret == 0 {
+  let c0 = crc ^ byte & 255;
+  let c1 = if c0 & 1 != 0 then {
+c0 / 2 ^ 3988292384
+} else {
+c0 / 2
+};
+  let c2 = if c1 & 1 != 0 then {
+c1 / 2 ^ 3988292384
+} else {
+c1 / 2
+};
+  let c3 = if c2 & 1 != 0 then {
+c2 / 2 ^ 3988292384
+} else {
+c2 / 2
+};
+  let c4 = if c3 & 1 != 0 then {
+c3 / 2 ^ 3988292384
+} else {
+c3 / 2
+};
+  let c5 = if c4 & 1 != 0 then {
+c4 / 2 ^ 3988292384
+} else {
+c4 / 2
+};
+  let c6 = if c5 & 1 != 0 then {
+c5 / 2 ^ 3988292384
+} else {
+c5 / 2
+};
+  let c7 = if c6 & 1 != 0 then {
+c6 / 2 ^ 3988292384
+} else {
+c6 / 2
+};
+  if c7 & 1 != 0 then {
+c7 / 2 ^ 3988292384
+  } else {
+c7 / 2
+  }
+}
+
+fn slice_max_i64(xs: &[i64]) -> OptionI64 with [pure]
+  ens slice_len(xs) != 0 || ret == NoneI64 {
+  let n = slice_len(xs);
+  if n == 0 then {
+NoneI64
+  } else {
+    let first = slice_get_i64(xs, 0);
+    let m = loop(i = 1, cur = first; i < n; i + 1, let v = slice_get_i64(xs, i);
+if v > cur then {
+v
+} else {
+cur
+});
+    SomeI64 { val: m }
+  }
+}
+
+fn ring_count(head: u64, tail: u64) -> u64 with [pure]
+  req head >= tail
+  ens ret <= head
+  ens ret == head - tail {
+  head - tail
+}
+
+type ResultU64 = OkU64 { val: u64 } | ErrU64 { code: u64 }
+
+fn checked_div_result_u64(num: u64, den: u64) -> ResultU64 with [div]
+  ens den != 0 || ret == ErrU64 { code: 1 } {
+  if den == 0 then {
+ErrU64 { code: 1 }
+  } else {
+OkU64 { val: num / den }
+  }
+}
+
+fn zigzag_decode_u64(z: u64) -> i64 with [div]
+  ens z != 0 || ret == 0 {
+  z / 2 ^ 0 - (z & 1)
+}
+
+fn option_unwrap_or_u64(opt: OptionU64, fallback: u64) -> u64 with [pure]
+  ens opt != None || ret == fallback {
+  match opt {
+    case None => fallback,
+    case Some { val: v } => v,
+  }
+}
+
+type Ordering = Less | Equal | Greater
+
+fn cmp_u64(a: u64, b: u64) -> Ordering with [pure]
+  ens a != b || ret == Equal {
+  if a < b then {
+Less
+  } else {
+if a == b then {
+Equal
+    } else {
+Greater
+    }
+  }
+}
+
+fn q32_mul_ceil(a: u64, b: u64) -> u64 with [div]
+  req a <= 4294967295
+  req b <= 4294967295
+  ens ret >= a * b / 4294967296
+  ens ret == (a * b + 4294967295) / 4294967296 {
+  (a * b + 4294967295) / 4294967296
+}

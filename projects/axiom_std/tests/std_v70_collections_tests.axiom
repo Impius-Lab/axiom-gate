@@ -1,0 +1,241 @@
+mod std_v70_collections_tests
+
+use std_str
+use std_vec
+use std_generic
+
+fn test_vec_dedup_sorted_edge_cases() -> bool with [pure] {
+  let empty = vec_new<u64>(0);
+  let d_empty = vec_dedup_sorted_u64(empty);
+  let mut sorted = vec_new<u64>(5);
+  let _s0 = vec_push(sorted, 1);
+  let _s1 = vec_push(sorted, 2);
+  let _s2 = vec_push(sorted, 2);
+  let _s3 = vec_push(sorted, 5);
+  let _s4 = vec_push(sorted, 9);
+  let d = vec_dedup_sorted_u64(sorted);
+  let dedup_ok = if vec_len(d) == 4 then {
+vec_get(d, 0) == 1 && vec_get(d, 1) == 2 && vec_get(d, 2) == 5 && vec_get(d, 3) == 9
+} else {
+false
+};
+  vec_len(d_empty) == 0 && dedup_ok
+}
+
+fn prop_vec_dedup_sorted_idempotent(base: u64, d1: u64, d2: u64, d3: u64) -> bool with [pure] {
+  let x0 = base & 1023;
+  let x1 = x0 + (d1 & 3);
+  let x2 = x1 + (d2 & 3);
+  let x3 = x2 + (d3 & 3);
+  let mut sorted = vec_new<u64>(4);
+  let _p0 = vec_push(sorted, x0);
+  let _p1 = vec_push(sorted, x1);
+  let _p2 = vec_push(sorted, x2);
+  let _p3 = vec_push(sorted, x3);
+  let d = vec_dedup_sorted_u64(sorted);
+  let d_again = vec_dedup_sorted_u64(d);
+  let nd = vec_len(d);
+  let strict_inc = if nd <= 1 then {
+true
+} else {
+loop(i = 0, ok = true; i < nd - 1 && ok; i + 1, vec_get(d, i) < vec_get(d, i + 1))
+};
+  let idem = vec_len(d_again) == nd && vec_sum_u64(d_again) == vec_sum_u64(d);
+  nd >= 1 && nd <= 4 && strict_inc && idem
+}
+
+fn test_vec_sum_and_filter_ge_edge_cases() -> bool with [pure] {
+  let empty = vec_new<u64>(0);
+  let sum_empty = vec_sum_u64(empty);
+  let filt_empty = vec_filter_ge_u64(empty, 10);
+  let mut v = vec_new<u64>(5);
+  let _p0 = vec_push(v, 5);
+  let _p1 = vec_push(v, 20);
+  let _p2 = vec_push(v, 10);
+  let _p3 = vec_push(v, 35);
+  let _p4 = vec_push(v, 10);
+  let total = vec_sum_u64(v);
+  let kept = vec_filter_ge_u64(v, 10);
+  let kept_none = vec_filter_ge_u64(v, 100);
+  let kept_ok = if vec_len(kept) == 4 then {
+vec_get(kept, 0) == 20 && vec_get(kept, 1) == 10 && vec_get(kept, 2) == 35 && vec_get(kept, 3) == 10
+} else {
+false
+};
+  sum_empty == 0 && vec_len(filt_empty) == 0 && total == 80 && kept_ok && vec_len(kept_none) == 0
+}
+
+fn prop_vec_filter_ge_and_append_conservation(a: Vec<u64>, b: Vec<u64>, threshold: u64) -> bool with [pure] {
+  let na = vec_len(a);
+  let nb = vec_len(b);
+  let filt = vec_filter_ge_u64(a, threshold);
+  let nf = vec_len(filt);
+  let all_ge = loop(i = 0, ok = true; i < nf && ok; i + 1, vec_get(filt, i) >= threshold);
+  let mut joined = vec_new<u64>(na + nb);
+  let l1 = vec_append_u64(joined, a);
+  let l2 = vec_append_u64(joined, b);
+  let sum_ok = vec_sum_u64(joined) == vec_sum_u64(a) + vec_sum_u64(b);
+  nf <= na && all_ge && l1 == na && l2 == na + nb && vec_len(joined) == na + nb && sum_ok
+}
+
+fn test_vec_reverse_in_place_fbip_zero_alloc() -> bool with [div] {
+  let mut empty = vec_new<u64>(0);
+  let n_empty = vec_reverse_in_place_u64(empty);
+  let mut single = vec_new<u64>(2);
+  let _ps = vec_push(single, 77);
+  let cap_s0 = vec_cap(single);
+  let n_single = vec_reverse_in_place_u64(single);
+  let single_ok = if n_single == 1 && vec_len(single) == 1 then {
+vec_cap(single) == cap_s0 && vec_get(single, 0) == 77
+} else {
+false
+};
+  let mut odd = vec_new<u64>(5);
+  let _o0 = vec_push(odd, 10);
+  let _o1 = vec_push(odd, 20);
+  let _o2 = vec_push(odd, 30);
+  let _o3 = vec_push(odd, 40);
+  let _o4 = vec_push(odd, 50);
+  let cap_before = vec_cap(odd);
+  let n1 = vec_reverse_in_place_u64(odd);
+  let cap_after1 = vec_cap(odd);
+  let rev_ok = if n1 == 5 && vec_len(odd) == 5 then {
+cap_after1 == cap_before && vec_get(odd, 0) == 50 && vec_get(odd, 1) == 40 && vec_get(odd, 2) == 30 && vec_get(odd, 3) == 20 && vec_get(odd, 4) == 10
+} else {
+false
+};
+  let n2 = vec_reverse_in_place_u64(odd);
+  let cap_after2 = vec_cap(odd);
+  let inv_ok = if n2 == 5 && vec_len(odd) == 5 then {
+cap_after2 == cap_before && vec_get(odd, 0) == 10 && vec_get(odd, 4) == 50
+} else {
+false
+};
+  n_empty == 0 && single_ok && rev_ok && inv_ok
+}
+
+fn test_vec_append_u64_edge_cases() -> bool with [pure] {
+  let mut dst = vec_new<u64>(2);
+  let _a0 = vec_push(dst, 100);
+  let _a1 = vec_push(dst, 200);
+  let mut src = vec_new<u64>(3);
+  let _b0 = vec_push(src, 1);
+  let _b1 = vec_push(src, 5);
+  let _b2 = vec_push(src, 9);
+  let new_len = vec_append_u64(dst, src);
+  let app_ok = if new_len == 5 && vec_len(dst) == 5 then {
+vec_get(dst, 0) == 100 && vec_get(dst, 2) == 1 && vec_get(dst, 4) == 9
+} else {
+false
+};
+  let empty = vec_new<u64>(0);
+  let same_len = vec_append_u64(dst, empty);
+  app_ok && same_len == 5
+}
+
+fn prop_str_json_u64_and_kv_roundtrip(val: u64) -> bool with [pure] {
+  let doc = str_concat(str_concat("{\"latency_ms\":", str_from_u64(val)), ",\"status\":200}");
+  let extracted_ok = match str_extract_json_u64_field(doc, "latency_ms") {
+  case None => false,
+  case Some { val: parsed } => parsed == val,
+};
+  let kv = str_build_kv_line("latency_ms", val);
+  let kv_ok = str_starts_with(kv, "latency_ms=") && str_byte_at(kv, str_len(kv) - 1) == 10;
+  extracted_ok && kv_ok
+}
+
+fn prop_vec_reverse_in_place_fbip_invariants(v: mut Vec<u64>) -> bool with [div] {
+  let n0 = vec_len(v);
+  let cap0 = vec_cap(v);
+  let sum0 = vec_sum_u64(v);
+  let first0 = if n0 > 0 then {
+vec_get(v, 0)
+} else {
+0
+};
+  let last0 = if n0 > 0 then {
+vec_get(v, n0 - 1)
+} else {
+0
+};
+  let n1 = vec_reverse_in_place_u64(v);
+  let cap1 = vec_cap(v);
+  let sum1 = vec_sum_u64(v);
+  let mirror_ok = if n0 == 0 then {
+n1 == 0
+} else {
+vec_get(v, 0) == last0 && vec_get(v, n0 - 1) == first0
+};
+  let n2 = vec_reverse_in_place_u64(v);
+  let cap2 = vec_cap(v);
+  let inv_ok = if n0 == 0 then {
+n2 == 0
+} else {
+vec_get(v, 0) == first0 && vec_get(v, n0 - 1) == last0
+};
+  n1 == n0 && n2 == n0 && cap1 == cap0 && cap2 == cap0 && sum1 == sum0 && mirror_ok && inv_ok
+}
+
+fn prop_str_trim_idempotent_and_count_bound(s: Str) -> bool with [pure] {
+  let t1 = str_trim_ascii(s);
+  let t2 = str_trim_ascii(t1);
+  let spaces = str_count_char(s, 32);
+  str_len(t1) <= str_len(s) && str_eq(t1, t2) && spaces <= str_len(s)
+}
+
+fn prop_str_validate_path_segment_rejects_traversal(seg: Str) -> bool with [pure] {
+  let esc1 = str_concat("../", seg);
+  let esc2 = str_concat(seg, "/child");
+  !str_validate_path_segment(esc1) && (!str_validate_path_segment(esc2)) && str_validate_path_segment("ok_segment-1.log")
+}
+
+fn test_str_trim_count_kv_and_path_segment() -> bool with [pure] {
+  let t0 = str_trim_ascii("");
+  let t1 = str_trim_ascii("   \t\r\n  ");
+  let t2 = str_trim_ascii("  axiom_v70 \r\n");
+  let trim_ok = str_len(t0) == 0 && str_len(t1) == 0 && str_eq(t2, "axiom_v70");
+  let c0 = str_count_char("", 97);
+  let c1 = str_count_char("abracadabra", 97);
+  let c2 = str_count_char("line1\nline2\nline3", 10);
+  let count_ok = c0 == 0 && c1 == 5 && c2 == 2;
+  let kv = str_build_kv_line("total_events", 42);
+  let kv_ok = str_eq(kv, "total_events=42\n");
+  let seg_ok = str_validate_path_segment("events_2026-01.jsonl") && str_validate_path_segment("summary.kv");
+  let seg_bad = !str_validate_path_segment("") && (!str_validate_path_segment(".")) && (!str_validate_path_segment("..")) && (!str_validate_path_segment("a..b")) && (!str_validate_path_segment("sub/file.txt")) && (!str_validate_path_segment("c:secret")) && (!str_validate_path_segment("bad name"));
+  trim_ok && count_ok && kv_ok && seg_ok && seg_bad
+}
+
+fn test_str_extract_json_u64_field_vectors() -> bool with [pure] {
+  let j1 = "{\"status\":200,\"latency_ms\":47}";
+  let j2 = "{ \"latency_ms\" : 1280 , \"status\" : 503 }";
+  let j3 = "{\"latency_ms\":\"not_a_number\",\"status\":200}";
+  let l1 = match str_extract_json_u64_field(j1, "latency_ms") {
+  case None => 0,
+  case Some { val: v } => v,
+};
+  let s1 = match str_extract_json_u64_field(j1, "status") {
+  case None => 0,
+  case Some { val: v } => v,
+};
+  let l2 = match str_extract_json_u64_field(j2, "latency_ms") {
+  case None => 0,
+  case Some { val: v } => v,
+};
+  let s2 = match str_extract_json_u64_field(j2, "status") {
+  case None => 0,
+  case Some { val: v } => v,
+};
+  let miss_ok = match str_extract_json_u64_field(j1, "missing") {
+  case None => true,
+  case Some { val: _v } => false,
+};
+  let bad_ok = match str_extract_json_u64_field(j3, "latency_ms") {
+  case None => true,
+  case Some { val: _v } => false,
+};
+  let empty_ok = match str_extract_json_u64_field("", "latency_ms") {
+  case None => true,
+  case Some { val: _v } => false,
+};
+  l1 == 47 && s1 == 200 && l2 == 1280 && s2 == 503 && miss_ok && bad_ok && empty_ok
+}

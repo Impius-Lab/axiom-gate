@@ -1,0 +1,72 @@
+{
+  "schema_version": "axiom-gate/v1",
+  "tool_name": "capped_refund_guard",
+  "pack_tier": "core",
+  "description": "Issue bounded customer refunds with host-pinned Z3 financial ceiling, Stripe form-encoded route allowlist, and jailed audit journal",
+  "entry_function": "process_refund",
+  "module_path": "../tools/core/capped_refund_guard.axiom",
+  "trust_manifest_path": "capped_refund_guard.trust.jsonld",
+  "pcc_bundle_path": "capped_refund_guard.pcc.json",
+  "module_blake3": "blake3:2b8d24f2a1f1e64894ece9dba36ffbe4e6b0e6fb8262823a52444761e91ef35e",
+  "manifest_id": "axiom_gate_capped_refund_guard_2b8d24f2a1f1e648",
+  "execution_backend": "wasm",
+  "fuel_limit": 50000000,
+  "rate_limit_per_minute": 60,
+  "sandbox": {
+    "allow_dirs": [
+      "../data/output"
+    ],
+    "allow_hosts": [],
+    "allow_routes": [
+      {
+        "scheme": "https",
+        "method": "POST",
+        "host_port": "api.stripe.com:443",
+        "path_prefix": "/v1/refunds",
+        "content_type": "application/x-www-form-urlencoded"
+      }
+    ],
+    "block_private_ips": true,
+    "secret_bindings": [
+      {
+        "scheme": "https",
+        "host_port": "api.stripe.com:443",
+        "path_prefix": "/v1/refunds",
+        "header_name": "Authorization",
+        "env_var": "STRIPE_API_KEY",
+        "value_prefix": "Bearer "
+      }
+    ]
+  },
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "amount_cents": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "order_id": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "order_id",
+      "amount_cents"
+    ],
+    "type": "object"
+  },
+  "arg_mapping": [
+    "order_id",
+    "amount_cents",
+    "max_refund_cents",
+    "billing_url",
+    "journal_path"
+  ],
+  "pinned_args": {
+    "billing_url": "https://api.stripe.com/v1/refunds",
+    "journal_path": "refund_journal.jsonl",
+    "max_refund_cents": 50000
+  },
+  "signer_public_key": "ed25519:7d1f2eeda04dcad42460262c125586c242432c2050139e76e62034dafeb52f4d",
+  "signature": "ed25519:d766cab35a8b719f60807270dea94fd23c6a85ee3e313d71ed580f09c8d35c2fa07520f3b67842784f347bf303269c2fedbe41278fa16fb0ffdcf1daf85ef40d"
+}

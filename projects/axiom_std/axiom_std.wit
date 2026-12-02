@@ -1,0 +1,93 @@
+package axiom:std@5.0.0;
+
+/// AXIOM v5.0 Verified Standard Library (`52` items: `6` core sum/record types + `46` verified kernels).
+interface axiom-std {
+  enum ordering {
+    less,
+    equal,
+    greater,
+  }
+
+  variant option-u64 {
+    none,
+    some(u64),
+  }
+
+  variant option-i64 {
+    none-i64,
+    some-i64(s64),
+  }
+
+  variant option-f64 {
+    none-f64,
+    some-f64(f64),
+  }
+
+  variant result-u64 {
+    ok-u64(u64),
+    err-u64(u64),
+  }
+
+  record span-u64 {
+    start: u64,
+    len: u64,
+  }
+
+  // Legacy v0.5.0 RingBuffer, Arena, Bitset & Interval Primitives (16)
+  ring-next-idx: func(idx: u64, mask: u64) -> u64;
+  ring-count: func(head: u64, tail: u64) -> u64;
+  ring-free-slots: func(used: u64, cap: u64) -> u64;
+  ring-is-full: func(used: u64, cap: u64) -> u64;
+  align-up-pow2: func(addr: u64, align-mask: u64) -> u64;
+  arena-can-alloc: func(offset: u64, size: u64, cap: u64) -> u64;
+  arena-bump-offset: func(offset: u64, size: u64, cap: u64) -> u64;
+  slab-slot-index: func(offset: u64, base: u64, slot-mask: u64) -> u64;
+  bitset-set: func(bits: u64, mask: u64) -> u64;
+  bitset-intersect: func(a: u64, b: u64) -> u64;
+  bitset-toggle: func(bits: u64, mask: u64) -> u64;
+  mask-is-subset: func(observed: u64, allowed: u64) -> u64;
+  clamp-u64: func(val: u64, lo: u64, hi: u64) -> u64;
+  point-in-interval: func(x: u64, lo: u64, hi: u64) -> u64;
+  interval-overlaps: func(min-a: u64, max-a: u64, min-b: u64, max-b: u64) -> u64;
+  interval-span: func(lo: u64, hi: u64) -> u64;
+
+  // v5.0 Math, Bitwise & Algebraic Data Type Primitives (16)
+  gcd-u64: func(a: u64, b: u64) -> u64;
+  isqrt-u64: func(n: u64) -> u64;
+  pow-mod-u64: func(base: u64, exp: u64, modulus: u64) -> u64;
+  abs-diff-u64: func(a: u64, b: u64) -> u64;
+  clamp-i64: func(val: s64, lo: s64, hi: s64) -> s64;
+  min-u64: func(a: u64, b: u64) -> u64;
+  max-u64: func(a: u64, b: u64) -> u64;
+  lerp-f64: func(a: f64, b: f64, t: f64) -> f64;
+  smoothstep-f64: func(edge0: f64, edge1: f64, x: f64) -> f64;
+  rotl64: func(x: u64, k: u64) -> u64;
+  rotr64: func(x: u64, k: u64) -> u64;
+  zigzag-encode-i64: func(n: s64) -> u64;
+  zigzag-decode-u64: func(z: u64) -> s64;
+  option-unwrap-or-u64: func(opt: option-u64, fallback: u64) -> u64;
+  checked-div-result-u64: func(num: u64, den: u64) -> result-u64;
+  cmp-u64: func(a: u64, b: u64) -> ordering;
+
+  // v5.0 Multi-Slice Algorithms (10)
+  slice-sum-u64: func(xs: list<u64>) -> u64;
+  slice-min-u64: func(xs: list<u64>) -> option-u64;
+  slice-max-i64: func(xs: list<s64>) -> option-i64;
+  slice-count-eq-u64: func(xs: list<u64>, needle: u64) -> u64;
+  slice-is-sorted-u64: func(xs: list<u64>) -> bool;
+  slice-binary-search-u64: func(xs: list<u64>, needle: u64) -> option-u64;
+  slice-dot-f64: func(a: list<f64>, b: list<f64>) -> f64;
+  slice-axpy-f64: func(a: list<f64>, b: list<f64>, alpha: f64, out: list<f64>) -> u64;
+  slice-prefix-sum-u64: func(src: list<u64>, out: list<u64>) -> u64;
+  slice-reverse-inplace-u64: func(buf: list<u64>) -> u64;
+
+  // v5.0 Hashing & PRNG Primitives (4)
+  fnv1a-hash-u8: func(bytes: list<u8>) -> u64;
+  splitmix64-next: func(state: u64) -> u64;
+  sipmix-u64: func(v0: u64, v1: u64) -> u64;
+  crc32-step-u32: func(crc: u32, byte-val: u32) -> u32;
+}
+
+world std-world {
+  export axiom-std;
+}

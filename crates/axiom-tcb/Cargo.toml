@@ -1,0 +1,19 @@
+[package]
+name = "axiom-tcb"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal <2,000 LoC Trusted Computing Base Proof Certificate Checker for AXIOM"
+license = "MIT OR Apache-2.0"
+authors = ["AXIOM Research Collective"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+ed25519-dalek = { version = "2.1", default-features = false, features = ["std", "serde"] }
+serde = { version = "1.0", default-features = false, features = ["std", "derive", "alloc", "rc"] }
+serde_json = { version = "1.0", default-features = false, features = ["std", "alloc"] }
+blake3 = { version = "1.5", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+hex = "0.4"

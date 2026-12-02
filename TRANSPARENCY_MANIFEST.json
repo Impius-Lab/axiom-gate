@@ -1,0 +1,397 @@
+{
+  "core_crates": [
+    "axiom-tcb",
+    "axiom-core",
+    "axiom-codec",
+    "axiom-verify",
+    "axiom-perceus",
+    "axiom-runtime",
+    "axiom-ffi",
+    "axiom-dialects",
+    "axiom-mlir",
+    "axiom-gate",
+    "axiom-gate-cli"
+  ],
+  "modules": {
+    "allowlisted_webhook_sender": {
+      "blake3": "blake3:f39f1f241da253e4b1340231c5ebe77da9615c9cb152ca90c4f302412d1eefd6",
+      "bytes": 1346,
+      "observed_caps": [
+        "clock",
+        "io",
+        "net.http"
+      ],
+      "path": "projects/axiom_gate/tools/core/allowlisted_webhook_sender.axiom",
+      "sha256": "0b24c0fc0e105740d3f80104c4213e7a792591854cb7daddf7673cbdc53f214e",
+      "uses": [
+        "std_str",
+        "gate_common",
+        "std_generic"
+      ]
+    },
+    "capped_refund_guard": {
+      "blake3": "blake3:fd358f93b822aff15a9a5b08f7d4d9436f38e10a358734dd303a8641a48a427e",
+      "bytes": 1426,
+      "observed_caps": [
+        "clock",
+        "fs.read",
+        "fs.write",
+        "net.http"
+      ],
+      "path": "projects/axiom_gate/tools/core/capped_refund_guard.axiom",
+      "sha256": "432ff8543d09f3dbbd4dda8cc795ccbc7eb3a958a9e6fa1cc0d3647a14cd5386",
+      "uses": [
+        "std_str",
+        "std_io",
+        "gate_common",
+        "std_generic"
+      ]
+    },
+    "csv_pii_reader": {
+      "blake3": "blake3:4d09af44f3aa030f4e113f38fa7dac186348d35703c96b892e9f5811343bde4b",
+      "bytes": 1287,
+      "observed_caps": [
+        "clock",
+        "fs.read"
+      ],
+      "path": "projects/axiom_gate/tools/pro_csv/csv_pii_reader.axiom",
+      "sha256": "f6414989bac9b1f06832e58d5737c67cfe880d8d88540571821b24a76d3746f6",
+      "uses": [
+        "std_str",
+        "gate_common",
+        "std_generic"
+      ]
+    },
+    "gate_common": {
+      "blake3": "blake3:6359579a0ac664ce6a6de83f205110ac9d0eb600fb461cf2c9688c71ee9b9f6d",
+      "bytes": 19648,
+      "observed_caps": [],
+      "path": "projects/axiom_gate/src/gate_common.axiom",
+      "sha256": "e77b0bd798179b7c06ff293dad986d243d07420ea586c26b9fef426e8c13e631",
+      "uses": [
+        "std_str",
+        "std_generic"
+      ]
+    },
+    "github_devops_guard": {
+      "blake3": "blake3:98e8d16140f39e29af05de4e5faf70d354ddb14e3c308cf3adee3de22e8cd08c",
+      "bytes": 2200,
+      "observed_caps": [
+        "clock",
+        "fs.read",
+        "net.http"
+      ],
+      "path": "projects/axiom_gate/tools/pro_github/github_devops_guard.axiom",
+      "sha256": "1a948b646c085fba9d0178ec2009473a7b7e5ce7810eadda30a600672416aff9",
+      "uses": [
+        "std_str",
+        "gate_common",
+        "std_generic"
+      ]
+    },
+    "jailed_report_writer": {
+      "blake3": "blake3:d1da99e8ed00fc4be22a7909197ad47b9cc3929d6d8106cbabb52a7574f2f68a",
+      "bytes": 798,
+      "observed_caps": [
+        "clock",
+        "fs.write"
+      ],
+      "path": "projects/axiom_gate/tools/core/jailed_report_writer.axiom",
+      "sha256": "27f47e7bad9b1c0534013c9801c014c5e04e7199584ea46bb8e81b5bdf8f2030",
+      "uses": [
+        "std_str",
+        "gate_common",
+        "std_generic"
+      ]
+    },
+    "quant_order_guard": {
+      "blake3": "blake3:32ce14eae09ad55b32cba3ea5c023a1c91845a1effd319f8ec2bb4c804579f57",
+      "bytes": 2536,
+      "observed_caps": [
+        "clock",
+        "fs.read",
+        "fs.write",
+        "net.http"
+      ],
+      "path": "projects/axiom_gate/tools/pro_quant/quant_order_guard.axiom",
+      "sha256": "3cbcf3adf9bf506f658b1ff733d26c9b94a75b344020bf012a67fb42b34ec650",
+      "uses": [
+        "std_str",
+        "std_io",
+        "gate_common",
+        "std_generic"
+      ]
+    },
+    "secret_safe_reader": {
+      "blake3": "blake3:6645b5490fbea0a659b5e06aab1393cc446d85e659f42bbfcc8ed11656c396c8",
+      "bytes": 774,
+      "observed_caps": [
+        "clock",
+        "fs.read"
+      ],
+      "path": "projects/axiom_gate/tools/core/secret_safe_reader.axiom",
+      "sha256": "bdd5c55e9f0bf1ce491c96b9158f498955db1277c6d4fe6d069b97b61aa03e29",
+      "uses": [
+        "std_str",
+        "gate_common",
+        "std_generic"
+      ]
+    },
+    "std_generic": {
+      "blake3": "blake3:c6d47a4e24f216627c615725f85ec2710a1f0d097bb230cdaa87c9357b796e01",
+      "bytes": 1157,
+      "observed_caps": [],
+      "path": "projects/axiom_std/src/std_generic.axiom",
+      "sha256": "529cdf38769bf2f4cd0139be56b5aa1ce2da569d545c2130c7deb19e9b855aef",
+      "uses": []
+    },
+    "std_io": {
+      "blake3": "blake3:3ddcb8eb47e98e1fc125600056fa1eef45bbd0e489b50e796756cb8f1f48cd8d",
+      "bytes": 1820,
+      "observed_caps": [
+        "fs.read",
+        "fs.write",
+        "net.http"
+      ],
+      "path": "projects/axiom_std/src/std_io.axiom",
+      "sha256": "4788122945f46a81640ad1f87d89c1f1d74911a00b29bc895036cd95771afe9c",
+      "uses": [
+        "std_str",
+        "std_generic"
+      ]
+    },
+    "std_str": {
+      "blake3": "blake3:e0e7217551d1da303812f4a674475d156040b852ee947521e4360c0a9badea3b",
+      "bytes": 3556,
+      "observed_caps": [],
+      "path": "projects/axiom_std/src/std_str.axiom",
+      "sha256": "c11a3bed8f89dee049bd25979cfa474b5c2a82df7912b952ca9a4eb43bc702d1",
+      "uses": [
+        "std_generic"
+      ]
+    }
+  },
+  "reachable_modules_count": 11,
+  "schema_version": "axiom-gate-transparency/v1",
+  "tools": {
+    "allowlisted_webhook_sender": {
+      "allowed_caps": [
+        "clock",
+        "io",
+        "net.http"
+      ],
+      "blake3": "blake3:f39f1f241da253e4b1340231c5ebe77da9615c9cb152ca90c4f302412d1eefd6",
+      "compliant": true,
+      "forbidden_caps": [
+        "fs.read",
+        "fs.write"
+      ],
+      "import_cycles": [],
+      "observed_caps": [
+        "clock",
+        "io",
+        "net.http"
+      ],
+      "pack_tier": "core",
+      "rel_path": "projects/axiom_gate/tools/core/allowlisted_webhook_sender.axiom",
+      "sha256": "0b24c0fc0e105740d3f80104c4213e7a792591854cb7daddf7673cbdc53f214e",
+      "transitive_modules": [
+        "std_generic",
+        "std_str",
+        "gate_common",
+        "allowlisted_webhook_sender"
+      ],
+      "typed_holes_count": 0,
+      "unresolved_imports": [],
+      "unsafe_count": 0
+    },
+    "capped_refund_guard": {
+      "allowed_caps": [
+        "clock",
+        "fs.read",
+        "fs.write",
+        "net.http"
+      ],
+      "blake3": "blake3:fd358f93b822aff15a9a5b08f7d4d9436f38e10a358734dd303a8641a48a427e",
+      "compliant": true,
+      "forbidden_caps": [
+        "io"
+      ],
+      "import_cycles": [],
+      "observed_caps": [
+        "clock",
+        "fs.read",
+        "fs.write",
+        "net.http"
+      ],
+      "pack_tier": "core",
+      "rel_path": "projects/axiom_gate/tools/core/capped_refund_guard.axiom",
+      "sha256": "432ff8543d09f3dbbd4dda8cc795ccbc7eb3a958a9e6fa1cc0d3647a14cd5386",
+      "transitive_modules": [
+        "std_generic",
+        "std_str",
+        "std_io",
+        "gate_common",
+        "capped_refund_guard"
+      ],
+      "typed_holes_count": 0,
+      "unresolved_imports": [],
+      "unsafe_count": 0
+    },
+    "csv_pii_reader": {
+      "allowed_caps": [
+        "clock",
+        "fs.read"
+      ],
+      "blake3": "blake3:4d09af44f3aa030f4e113f38fa7dac186348d35703c96b892e9f5811343bde4b",
+      "compliant": true,
+      "forbidden_caps": [
+        "fs.write",
+        "io",
+        "net.http"
+      ],
+      "import_cycles": [],
+      "observed_caps": [
+        "clock",
+        "fs.read"
+      ],
+      "pack_tier": "pro_csv",
+      "rel_path": "projects/axiom_gate/tools/pro_csv/csv_pii_reader.axiom",
+      "sha256": "f6414989bac9b1f06832e58d5737c67cfe880d8d88540571821b24a76d3746f6",
+      "transitive_modules": [
+        "std_generic",
+        "std_str",
+        "gate_common",
+        "csv_pii_reader"
+      ],
+      "typed_holes_count": 0,
+      "unresolved_imports": [],
+      "unsafe_count": 0
+    },
+    "github_devops_guard": {
+      "allowed_caps": [
+        "clock",
+        "fs.read",
+        "net.http"
+      ],
+      "blake3": "blake3:98e8d16140f39e29af05de4e5faf70d354ddb14e3c308cf3adee3de22e8cd08c",
+      "compliant": true,
+      "forbidden_caps": [
+        "fs.write",
+        "io"
+      ],
+      "import_cycles": [],
+      "observed_caps": [
+        "clock",
+        "fs.read",
+        "net.http"
+      ],
+      "pack_tier": "pro_github",
+      "rel_path": "projects/axiom_gate/tools/pro_github/github_devops_guard.axiom",
+      "sha256": "1a948b646c085fba9d0178ec2009473a7b7e5ce7810eadda30a600672416aff9",
+      "transitive_modules": [
+        "std_generic",
+        "std_str",
+        "gate_common",
+        "github_devops_guard"
+      ],
+      "typed_holes_count": 0,
+      "unresolved_imports": [],
+      "unsafe_count": 0
+    },
+    "jailed_report_writer": {
+      "allowed_caps": [
+        "clock",
+        "fs.write"
+      ],
+      "blake3": "blake3:d1da99e8ed00fc4be22a7909197ad47b9cc3929d6d8106cbabb52a7574f2f68a",
+      "compliant": true,
+      "forbidden_caps": [
+        "fs.read",
+        "io",
+        "net.http"
+      ],
+      "import_cycles": [],
+      "observed_caps": [
+        "clock",
+        "fs.write"
+      ],
+      "pack_tier": "core",
+      "rel_path": "projects/axiom_gate/tools/core/jailed_report_writer.axiom",
+      "sha256": "27f47e7bad9b1c0534013c9801c014c5e04e7199584ea46bb8e81b5bdf8f2030",
+      "transitive_modules": [
+        "std_generic",
+        "std_str",
+        "gate_common",
+        "jailed_report_writer"
+      ],
+      "typed_holes_count": 0,
+      "unresolved_imports": [],
+      "unsafe_count": 0
+    },
+    "quant_order_guard": {
+      "allowed_caps": [
+        "clock",
+        "fs.read",
+        "fs.write",
+        "net.http"
+      ],
+      "blake3": "blake3:32ce14eae09ad55b32cba3ea5c023a1c91845a1effd319f8ec2bb4c804579f57",
+      "compliant": true,
+      "forbidden_caps": [
+        "io"
+      ],
+      "import_cycles": [],
+      "observed_caps": [
+        "clock",
+        "fs.read",
+        "fs.write",
+        "net.http"
+      ],
+      "pack_tier": "pro_quant",
+      "rel_path": "projects/axiom_gate/tools/pro_quant/quant_order_guard.axiom",
+      "sha256": "3cbcf3adf9bf506f658b1ff733d26c9b94a75b344020bf012a67fb42b34ec650",
+      "transitive_modules": [
+        "std_generic",
+        "std_str",
+        "std_io",
+        "gate_common",
+        "quant_order_guard"
+      ],
+      "typed_holes_count": 0,
+      "unresolved_imports": [],
+      "unsafe_count": 0
+    },
+    "secret_safe_reader": {
+      "allowed_caps": [
+        "clock",
+        "fs.read"
+      ],
+      "blake3": "blake3:6645b5490fbea0a659b5e06aab1393cc446d85e659f42bbfcc8ed11656c396c8",
+      "compliant": true,
+      "forbidden_caps": [
+        "fs.write",
+        "io",
+        "net.http"
+      ],
+      "import_cycles": [],
+      "observed_caps": [
+        "clock",
+        "fs.read"
+      ],
+      "pack_tier": "core",
+      "rel_path": "projects/axiom_gate/tools/core/secret_safe_reader.axiom",
+      "sha256": "bdd5c55e9f0bf1ce491c96b9158f498955db1277c6d4fe6d069b97b61aa03e29",
+      "transitive_modules": [
+        "std_generic",
+        "std_str",
+        "gate_common",
+        "secret_safe_reader"
+      ],
+      "typed_holes_count": 0,
+      "unresolved_imports": [],
+      "unsafe_count": 0
+    }
+  },
+  "tools_audited": 7
+}

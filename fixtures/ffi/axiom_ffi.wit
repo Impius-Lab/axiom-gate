@@ -1,0 +1,39 @@
+// fixtures/ffi/axiom_ffi.wit
+// Normative WIT boundary definition for AXIOM v0.2-M5a
+package axiom:ffi@0.1.0;
+
+interface math-oracle {
+  record matrix-shape {
+    rows: u32,
+    cols: u32,
+  }
+
+  // 64-bit integer addition oracle
+  add-u64: func(a: u64, b: u64) -> u64;
+
+  // Vector dot product: sum_i (a[i] * b[i])
+  vector-dot-product: func(a: list<f64>, b: list<f64>) -> result<f64, string>;
+
+  // Safe sandboxed C-BLAS double-precision matrix multiplication
+  // C = alpha * (op(A) * op(B)) + beta * C
+  dgemm-sandboxed: func(
+    trans-a: bool,
+    trans-b: bool,
+    m: u32,
+    n: u32,
+    k: u32,
+    alpha: f64,
+    a: list<f64>,
+    b: list<f64>,
+    beta: f64,
+    c: list<f64>
+  ) -> result<list<f64>, string>;
+
+  // In-place string reversal
+  string-reverse: func(s: string) -> string;
+}
+
+world axiom-runtime {
+  import math-oracle;
+  export run-pipeline: func() -> result<_, string>;
+}

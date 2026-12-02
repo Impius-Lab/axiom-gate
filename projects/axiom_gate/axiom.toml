@@ -1,0 +1,14 @@
+[package]
+name = "axiom_gate"
+version = "1.0.0"
+authors = ["AI Agent <agent@axiom-lang.org>"]
+schema = "https://axiom-lang.org/spec/v0.1/trust.jsonld"
+
+[capabilities]
+allowed = ["pure", "div", "fs.read", "fs.write", "net.http", "io", "clock"]
+effects = ["pure", "div", "fs.read", "fs.write", "net.http", "io", "clock"]
+
+[build]
+target = "wasm32-wasi"
+entry = "src/gate_common.axiom"
+out = "bin/axiom_gate.wasm"

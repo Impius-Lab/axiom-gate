@@ -1,0 +1,13 @@
+target/
+node_modules/
+dist/
+dist-test/
+.wrangler/
+.pytest_cache/
+__pycache__/
+*.pyc
+*.pyo
+*.key.json
+.env
+.env.local
+.env.*.local

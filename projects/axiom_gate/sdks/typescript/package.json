@@ -1,0 +1,53 @@
+{
+  "name": "@impius-lab/axiom-gate",
+  "version": "0.1.0",
+  "description": "Zero-dependency TypeScript / Node.js SDK, CLI launcher & LLM adapters for AXIOM Gate (Proof-Carrying AI Agent Tool Firewall)",
+  "type": "module",
+  "license": "MIT",
+  "author": "Houssem Aguentil <2aghous94@gmail.com> (Impius-Lab)",
+  "homepage": "https://axiom-gate.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Impius-Lab/axiom-gate.git",
+    "directory": "projects/axiom_gate/sdks/typescript"
+  },
+  "engines": {
+    "node": ">=18.18.0"
+  },
+  "bin": {
+    "axiom-gate": "./bin/axiom-gate.mjs"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "bin",
+    "README.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "build": "tsc",
+    "test": "tsc -p tsconfig.test.json && node --test dist-test/test/client.test.js"
+  },
+  "keywords": [
+    "ai-agents",
+    "mcp",
+    "security",
+    "firewall",
+    "wasm",
+    "proof-carrying-code",
+    "axiom-gate",
+    "vercel-ai",
+    "openai"
+  ],
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}

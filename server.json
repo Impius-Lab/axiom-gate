@@ -1,0 +1,46 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "name": "io.github.impius-lab/axiom-gate",
+  "description": "Proof-carrying AI agent tool firewall and MCP server with 6 fail-closed cryptographic locks, frozen <2,000 LoC TCB, Wasm32-WASI sandbox, and zero-secret TLS 1.3 host credential broker.",
+  "repository": {
+    "url": "https://github.com/Impius-Lab/axiom-gate",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@impius-lab/axiom-gate",
+      "version": "0.1.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp-serve"
+        },
+        {
+          "type": "named",
+          "name": "--transport",
+          "value": "stdio"
+        },
+        {
+          "type": "named",
+          "name": "--policy-dir",
+          "description": "Directory containing signed *.gate.policy.json tool policy bundles",
+          "isRequired": true,
+          "format": "filepath"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "AXIOM_GATE_LICENSE",
+          "description": "Optional offline Ed25519 GATE-PRO-V1 license token for commercial Pro Packs (Core 4 tools require no license)",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,1767 @@
+#![forbid(unsafe_code)]
+
+//! Shared-Memory Tiled NVIDIA CUDA `sm_86` Tensor Forward + Backward PTX 8.0 Library (`v2.5.0`).
+//!
+//! Emits hardware-executable NVIDIA PTX ISA 8.0 (`.version 8.0`, `.target sm_86`, `.address_size 64`)
+//! across both `.f32` and `.f64` for all 10 core neural tensor forward & backward operations:
+//! - `tensor_matmul_tiled_{f32,f64}`, `tensor_matmul_bwd_da_{f32,f64}`, `tensor_matmul_bwd_db_{f32,f64}`:
+//!   `16x16` `.shared`-memory tiled GEMM (`tile_A[256]`, `tile_B[256]`, `bar.sync 0;`, `fma.rn.{f32,f64}`)
+//!   with coalesced transposed tile loads and strict bounds predicates for arbitrary non-multiple-of-16 shapes.
+//! - `tensor_rmsnorm_fwd_{f32,f64}`, `tensor_rmsnorm_bwd_dx_{f32,f64}`, `tensor_rmsnorm_bwd_dw_{f32,f64}`:
+//!   `.shared .align 8 .f64 smem_red[256]` tree-reduced `RMSNorm` accumulating in `.f64` (`sqrt.rn.f64`,
+//!   `div.rn.f64`) with `[-1e150, 1e150]` input clamping so `±1e18` spikes never overflow to `Inf`/`NaN`.
+//! - `tensor_softmax_fwd_{f32,f64}`, `tensor_softmax_bwd_{f32,f64}`:
+//!   Max-subtracted `.shared` tree-reduced `Softmax` backed by full 53-bit IEEE-754 `.f64` `exp(z)`
+//!   (Cody-Waite range reduction + degree-11 Horner Taylor `fma.rn.f64` + `2^k` exponent bit scaling).
+//! - `tensor_swiglu_fwd_{f32,f64}`, `tensor_swiglu_bwd_{f32,f64}`:
+//!   Branch-guarded overflow-free `SwiGLU` (`exp(-|g|)`) using full 53-bit `.f64` `exp`.
+
+use std::fmt::Write;
+
+/// Canonical list of all 20 `.visible .entry` tensor kernels (`10` ops × `{f32, f64}`).
+pub const TENSOR_PTX_ENTRY_NAMES: [&str; 20] = [
+    "tensor_matmul_tiled_f32",
+    "tensor_matmul_tiled_f64",
+    "tensor_matmul_bwd_da_f32",
+    "tensor_matmul_bwd_da_f64",
+    "tensor_matmul_bwd_db_f32",
+    "tensor_matmul_bwd_db_f64",
+    "tensor_rmsnorm_fwd_f32",
+    "tensor_rmsnorm_fwd_f64",
+    "tensor_rmsnorm_bwd_dx_f32",
+    "tensor_rmsnorm_bwd_dx_f64",
+    "tensor_rmsnorm_bwd_dw_f32",
+    "tensor_rmsnorm_bwd_dw_f64",
+    "tensor_softmax_fwd_f32",
+    "tensor_softmax_fwd_f64",
+    "tensor_softmax_bwd_f32",
+    "tensor_softmax_bwd_f64",
+    "tensor_swiglu_fwd_f32",
+    "tensor_swiglu_fwd_f64",
+    "tensor_swiglu_bwd_f32",
+    "tensor_swiglu_bwd_f64",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TensorDtype {
+    F32,
+    F64,
+}
+
+impl TensorDtype {
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F64 => "f64",
+        }
+    }
+
+    fn ptx_ty(self) -> &'static str {
+        match self {
+            Self::F32 => ".f32",
+            Self::F64 => ".f64",
+        }
+    }
+
+    fn ld_st_ty(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F64 => "f64",
+        }
+    }
+
+    fn elem_bytes(self) -> u32 {
+        match self {
+            Self::F32 => 4,
+            Self::F64 => 8,
+        }
+    }
+
+    fn byte_shift(self) -> u32 {
+        match self {
+            Self::F32 => 2,
+            Self::F64 => 3,
+        }
+    }
+
+    fn zero_lit(self) -> &'static str {
+        match self {
+            Self::F32 => "0f00000000",
+            Self::F64 => "0d0000000000000000",
+        }
+    }
+
+    fn reg_pfx(self) -> &'static str {
+        match self {
+            Self::F32 => "%f",
+            Self::F64 => "%fd",
+        }
+    }
+}
+
+// IEEE-754 binary64 hex constants for Cody-Waite + degree-11 Horner Taylor `exp(z)`
+const HEX_F64_ZERO: &str = "0d0000000000000000"; // 0.0
+const HEX_F64_ONE: &str = "0d3FF0000000000000"; // 1.0
+const HEX_F64_NEG_INF: &str = "0dFFF0000000000000"; // -inf
+const HEX_F64_CLAMP_NEG_1E150: &str = "0dDFE5AC7230489E80"; // -1e150
+const HEX_F64_CLAMP_POS_1E150: &str = "0d5FE5AC7230489E80"; // +1e150
+const HEX_F64_CLAMP_NEG_1E300: &str = "0dFFE7E43C8800759C"; // -1e300
+const HEX_F64_CLAMP_POS_1E300: &str = "0d7FE7E43C8800759C"; // +1e300
+const HEX_F64_MIN_RMS: &str = "0d0010000000000000"; // 2^-1022 (DBL_MIN)
+
+const HEX_F64_EXP_MIN_CLAMP: &str = "0dC086200000000000"; // -708.0
+const HEX_F64_EXP_MAX_CLAMP: &str = "0d4086280000000000"; // +709.0
+const HEX_F64_EXP_UFLOW_CUT: &str = "0dC086232BDD7ABCD2"; // -708.3964185322641
+const HEX_F64_LOG2E: &str = "0d3FF71547652B82FE"; // 1.4426950408889634
+const HEX_F64_LN2_HI: &str = "0d3FE62E42FEE00000"; // 0.6931471803691238 (21 zero LSBs)
+const HEX_F64_LN2_LO: &str = "0d3DEA39EF35793C76"; // 1.9082149292705877e-10
+
+const HORNER_EXP_INV_FACT_HEX: [&str; 11] = [
+    "0d3E5AE64567F544E4", // 1 / 11! = 1 / 39916800
+    "0d3E927E4FB7789F5C", // 1 / 10! = 1 / 3628800
+    "0d3EC71DE3A556C734", // 1 / 9!  = 1 / 362880
+    "0d3EFA01A01A01A01A", // 1 / 8!  = 1 / 40320
+    "0d3F2A01A01A01A01A", // 1 / 7!  = 1 / 5040
+    "0d3F56C16C16C16C17", // 1 / 6!  = 1 / 720
+    "0d3F81111111111111", // 1 / 5!  = 1 / 120
+    "0d3FA5555555555555", // 1 / 4!  = 1 / 24
+    "0d3FC5555555555555", // 1 / 3!  = 1 / 6
+    "0d3FE0000000000000", // 1 / 2!  = 0.5
+    "0d3FF0000000000000", // 1 / 1!  = 1.0
+];
+
+fn emit_tensor_ptx_header(ptx: &mut String) {
+    writeln!(ptx, "// Generated by AXIOM CUDA Tensor SIMT Backend v2.5.0").unwrap();
+    writeln!(ptx, ".version 8.0").unwrap();
+    writeln!(ptx, ".target sm_86").unwrap();
+    writeln!(ptx, ".address_size 64\n").unwrap();
+}
+
+/// Emits an inline 53-bit IEEE-754 `.f64` `exp(z)` macro block reading `src_reg` (`%fd...`)
+/// and writing the result to `dst_reg` (`%fd...`).
+///
+/// Uses an isolated PTX `{ ... }` lexical scope for temporary registers so it can be inlined
+/// multiple times inside any kernel with zero register-name collisions and zero `.func` call overhead.
+fn emit_inline_exp_f64(ptx: &mut String, dst_reg: &str, src_reg: &str, tag: &str) {
+    writeln!(ptx, "    {{").unwrap();
+    writeln!(ptx, "        .reg .pred %p_uf_{tag};").unwrap();
+    writeln!(ptx, "        .reg .b64  %rd_k_{tag}, %rd_eb_{tag};").unwrap();
+    writeln!(
+        ptx,
+        "        .reg .f64  %fd_lo_{tag}, %fd_hi_{tag}, %fd_ufc_{tag}, %fd_z1_{tag}, %fd_zc_{tag};"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "        .reg .f64  %fd_l2e_{tag}, %fd_zl_{tag}, %fd_kf_{tag}, %fd_nk_{tag};"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "        .reg .f64  %fd_lnh_{tag}, %fd_lnl_{tag}, %fd_r1_{tag}, %fd_r_{tag};"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "        .reg .f64  %fd_p_{tag}, %fd_c_{tag}, %fd_pw2_{tag}, %fd_er_{tag}, %fd_z0_{tag};"
+    )
+    .unwrap();
+
+    // 1. Clamp z into [-708.0, 709.0] so k = rint(z * LOG2E) stays inside [-1021, 1023]
+    writeln!(ptx, "        mov.f64 %fd_lo_{tag}, {HEX_F64_EXP_MIN_CLAMP};").unwrap();
+    writeln!(ptx, "        mov.f64 %fd_hi_{tag}, {HEX_F64_EXP_MAX_CLAMP};").unwrap();
+    writeln!(ptx, "        max.f64 %fd_z1_{tag}, {src_reg}, %fd_lo_{tag};").unwrap();
+    writeln!(ptx, "        min.f64 %fd_zc_{tag}, %fd_z1_{tag}, %fd_hi_{tag};").unwrap();
+
+    // 2. Integer k = rint(zc * LOG2E) via cvt.rni.f64.f64 + cvt.rzi.s64.f64
+    writeln!(ptx, "        mov.f64 %fd_l2e_{tag}, {HEX_F64_LOG2E};").unwrap();
+    writeln!(ptx, "        mul.rn.f64 %fd_zl_{tag}, %fd_zc_{tag}, %fd_l2e_{tag};").unwrap();
+    writeln!(ptx, "        cvt.rni.f64.f64 %fd_kf_{tag}, %fd_zl_{tag};").unwrap();
+    writeln!(ptx, "        cvt.rzi.s64.f64 %rd_k_{tag}, %fd_kf_{tag};").unwrap();
+
+    // 3. Cody-Waite range reduction: r = (zc - k * LN2_HI) - k * LN2_LO (|r| <= 0.3466)
+    writeln!(ptx, "        neg.f64 %fd_nk_{tag}, %fd_kf_{tag};").unwrap();
+    writeln!(ptx, "        mov.f64 %fd_lnh_{tag}, {HEX_F64_LN2_HI};").unwrap();
+    writeln!(ptx, "        mov.f64 %fd_lnl_{tag}, {HEX_F64_LN2_LO};").unwrap();
+    writeln!(
+        ptx,
+        "        fma.rn.f64 %fd_r1_{tag}, %fd_nk_{tag}, %fd_lnh_{tag}, %fd_zc_{tag};"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "        fma.rn.f64 %fd_r_{tag}, %fd_nk_{tag}, %fd_lnl_{tag}, %fd_r1_{tag};"
+    )
+    .unwrap();
+
+    // 4. Degree-11 Horner Taylor polynomial p = 1 + r*(1 + r*(1/2 + ... + r/11!))
+    writeln!(ptx, "        mov.f64 %fd_p_{tag}, {};", HORNER_EXP_INV_FACT_HEX[0]).unwrap();
+    for coeff_hex in &HORNER_EXP_INV_FACT_HEX[1..] {
+        writeln!(ptx, "        mov.f64 %fd_c_{tag}, {coeff_hex};").unwrap();
+        writeln!(
+            ptx,
+            "        fma.rn.f64 %fd_p_{tag}, %fd_p_{tag}, %fd_r_{tag}, %fd_c_{tag};"
+        )
+        .unwrap();
+    }
+    writeln!(ptx, "        mov.f64 %fd_c_{tag}, {HEX_F64_ONE};").unwrap();
+    writeln!(
+        ptx,
+        "        fma.rn.f64 %fd_p_{tag}, %fd_p_{tag}, %fd_r_{tag}, %fd_c_{tag};"
+    )
+    .unwrap();
+
+    // 5. Scale by 2^k via IEEE-754 biased exponent construct ((k + 1023) << 52)
+    writeln!(ptx, "        add.s64 %rd_eb_{tag}, %rd_k_{tag}, 1023;").unwrap();
+    writeln!(ptx, "        shl.b64 %rd_eb_{tag}, %rd_eb_{tag}, 52;").unwrap();
+    writeln!(ptx, "        mov.b64 %fd_pw2_{tag}, %rd_eb_{tag};").unwrap();
+    writeln!(
+        ptx,
+        "        mul.rn.f64 %fd_er_{tag}, %fd_p_{tag}, %fd_pw2_{tag};"
+    )
+    .unwrap();
+
+    // 6. Clean zero underflow when z < -708.3964185322641 (so exp(-1e18) == exact 0.0)
+    writeln!(ptx, "        mov.f64 %fd_ufc_{tag}, {HEX_F64_EXP_UFLOW_CUT};").unwrap();
+    writeln!(ptx, "        mov.f64 %fd_z0_{tag}, {HEX_F64_ZERO};").unwrap();
+    writeln!(
+        ptx,
+        "        setp.lt.f64 %p_uf_{tag}, {src_reg}, %fd_ufc_{tag};"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "        selp.f64 {dst_reg}, %fd_z0_{tag}, %fd_er_{tag}, %p_uf_{tag};"
+    )
+    .unwrap();
+    writeln!(ptx, "    }}").unwrap();
+}
+
+/// Emits unrolled 256-thread `.shared .f64` tree reduction (`stride = 128, 64, 32, 16, 8, 4, 2, 1`)
+/// over `smem_red` using `reduce_op` (`"add.rn.f64"` or `"max.f64"`).
+///
+/// Assumes `smem_red[tid]` has already been written and `bar.sync 0;` executed before entry.
+/// Ends with `bar.sync 0;` so `smem_red[0]` is immediately readable by all threads in the CTA.
+fn emit_smem_tree_reduce_f64(
+    ptx: &mut String,
+    smem_tid_ptr_reg: &str,
+    tid_reg: &str,
+    ntid_reg: &str,
+    reduce_op: &str,
+    tag: &str,
+) {
+    for stride in [128u32, 64, 32, 16, 8, 4, 2, 1] {
+        let byte_off = stride * 8;
+        let step_lbl = format!("L_red_skip_{tag}_{stride}");
+        writeln!(ptx, "    {{").unwrap();
+        writeln!(ptx, "        .reg .pred %p_lo, %p_hi, %p_act;").unwrap();
+        writeln!(ptx, "        .reg .b32  %r_peer;").unwrap();
+        writeln!(ptx, "        .reg .f64  %fd_lhs, %fd_rhs;").unwrap();
+        writeln!(ptx, "        setp.lt.u32 %p_lo, {tid_reg}, {stride};").unwrap();
+        writeln!(ptx, "        add.u32 %r_peer, {tid_reg}, {stride};").unwrap();
+        writeln!(ptx, "        setp.lt.u32 %p_hi, %r_peer, {ntid_reg};").unwrap();
+        writeln!(ptx, "        and.pred %p_act, %p_lo, %p_hi;").unwrap();
+        writeln!(ptx, "        @!%p_act bra {step_lbl};").unwrap();
+        writeln!(ptx, "        ld.shared.f64 %fd_lhs, [{smem_tid_ptr_reg}];").unwrap();
+        writeln!(
+            ptx,
+            "        ld.shared.f64 %fd_rhs, [{smem_tid_ptr_reg}+{byte_off}];"
+        )
+        .unwrap();
+        writeln!(ptx, "        {reduce_op} %fd_lhs, %fd_lhs, %fd_rhs;").unwrap();
+        writeln!(ptx, "        st.shared.f64 [{smem_tid_ptr_reg}], %fd_lhs;").unwrap();
+        writeln!(ptx, "{step_lbl}:").unwrap();
+        writeln!(ptx, "    }}").unwrap();
+        writeln!(ptx, "    bar.sync 0;").unwrap();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatmulVariant {
+    /// `C[M, N] = A[M, K] @ B[K, N]`
+    Fwd,
+    /// `dA[M, K] = dC[M, N] @ B[K, N]^T`
+    BwdDa,
+    /// `dB[K, N] = A[M, K]^T @ dC[M, N]`
+    BwdDb,
+}
+
+fn emit_matmul_kernel(ptx: &mut String, variant: MatmulVariant, dtype: TensorDtype) {
+    let sfx = dtype.suffix();
+    let ptx_ty = dtype.ptx_ty();
+    let ls_ty = dtype.ld_st_ty();
+    let elem_bytes = dtype.elem_bytes();
+    let shift = dtype.byte_shift();
+    let zero_lit = dtype.zero_lit();
+    let fp = dtype.reg_pfx();
+
+    let (entry_name, p_lhs, p_rhs, p_out) = match variant {
+        MatmulVariant::Fwd => (
+            format!("tensor_matmul_tiled_{sfx}"),
+            "ptr_A",
+            "ptr_B",
+            "ptr_C",
+        ),
+        MatmulVariant::BwdDa => (
+            format!("tensor_matmul_bwd_da_{sfx}"),
+            "ptr_dC",
+            "ptr_B",
+            "ptr_dA",
+        ),
+        MatmulVariant::BwdDb => (
+            format!("tensor_matmul_bwd_db_{sfx}"),
+            "ptr_A",
+            "ptr_dC",
+            "ptr_dB",
+        ),
+    };
+
+    writeln!(
+        ptx,
+        "// @axiom.entry_sig {entry_name} params=[u32,u32,u32,u64,u64,u64] ret=unit"
+    )
+    .unwrap();
+    writeln!(ptx, ".visible .entry {entry_name}(").unwrap();
+    writeln!(ptx, "    .param .u32 param_M,").unwrap();
+    writeln!(ptx, "    .param .u32 param_N,").unwrap();
+    writeln!(ptx, "    .param .u32 param_K,").unwrap();
+    writeln!(ptx, "    .param .u64 {p_lhs},").unwrap();
+    writeln!(ptx, "    .param .u64 {p_rhs},").unwrap();
+    writeln!(ptx, "    .param .u64 {p_out}").unwrap();
+    writeln!(ptx, ")").unwrap();
+    writeln!(ptx, "{{").unwrap();
+    writeln!(ptx, "    .shared .align 16 {ptx_ty} tile_A[256];").unwrap();
+    writeln!(ptx, "    .shared .align 16 {ptx_ty} tile_B[256];").unwrap();
+    writeln!(
+        ptx,
+        "    .reg .pred %p_loop, %p_r_ok, %p_c_ok, %p_ok;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b32  %r_M, %r_N, %r_K, %r_out_rows, %r_out_cols, %r_red_len;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b32  %r_lhs_rows, %r_lhs_cols, %r_rhs_rows, %r_rhs_cols;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b32  %r_tx, %r_ty, %r_bx, %r_by, %r_row, %r_col;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b32  %r_tbase, %r_ar, %r_ac, %r_br, %r_bc;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b32  %r_s_rowmajor, %r_s_trans, %r_ta_rbase;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b64  %rd_raw_l, %rd_raw_r, %rd_raw_o, %rd_L, %rd_R, %rd_O;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b64  %rd_sa_base, %rd_sb_base, %rd_sa_st, %rd_sb_st, %rd_ta_row, %rd_tb_col;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b64  %rd_off, %rd_c64, %rd_idx, %rd_addr;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg {ptx_ty}  {fp}_acc, {fp}_a, {fp}_b;"
+    )
+    .unwrap();
+
+    writeln!(ptx, "    ld.param.u32 %r_M, [param_M];").unwrap();
+    writeln!(ptx, "    ld.param.u32 %r_N, [param_N];").unwrap();
+    writeln!(ptx, "    ld.param.u32 %r_K, [param_K];").unwrap();
+    writeln!(ptx, "    ld.param.u64 %rd_raw_l, [{p_lhs}];").unwrap();
+    writeln!(ptx, "    ld.param.u64 %rd_raw_r, [{p_rhs}];").unwrap();
+    writeln!(ptx, "    ld.param.u64 %rd_raw_o, [{p_out}];").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_L, %rd_raw_l;").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_R, %rd_raw_r;").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_O, %rd_raw_o;").unwrap();
+
+    match variant {
+        MatmulVariant::Fwd => {
+            // C[M, N] = A[M, K] @ B[K, N]
+            writeln!(ptx, "    mov.u32 %r_out_rows, %r_M;").unwrap();
+            writeln!(ptx, "    mov.u32 %r_out_cols, %r_N;").unwrap();
+            writeln!(ptx, "    mov.u32 %r_red_len, %r_K;").unwrap();
+            writeln!(ptx, "    mov.u32 %r_lhs_rows, %r_M;").unwrap();
+            writeln!(ptx, "    mov.u32 %r_lhs_cols, %r_K;").unwrap();
+            writeln!(ptx, "    mov.u32 %r_rhs_rows, %r_K;").unwrap();
+            writeln!(ptx, "    mov.u32 %r_rhs_cols, %r_N;").unwrap();
+        }
+        MatmulVariant::BwdDa => {
+            // dA[M, K] = dC[M, N] @ B[K, N]^T
+            writeln!(ptx, "    mov.u32 %r_out_rows, %r_M;").unwrap();
+            writeln!(ptx, "    mov.u32 %r_out_cols, %r_K;").unwrap();
+            writeln!(ptx, "    mov.u32 %r_red_len, %r_N;").unwrap();
+            writeln!(ptx, "    mov.u32 %r_lhs_rows, %r_M;").unwrap();
+            writeln!(ptx, "    mov.u32 %r_lhs_cols, %r_N;").unwrap();
+            writeln!(ptx, "    mov.u32 %r_rhs_rows, %r_K;").unwrap();
+            writeln!(ptx, "    mov.u32 %r_rhs_cols, %r_N;").unwrap();
+        }
+        MatmulVariant::BwdDb => {
+            // dB[K, N] = A[M, K]^T @ dC[M, N]
+            writeln!(ptx, "    mov.u32 %r_out_rows, %r_K;").unwrap();
+            writeln!(ptx, "    mov.u32 %r_out_cols, %r_N;").unwrap();
+            writeln!(ptx, "    mov.u32 %r_red_len, %r_M;").unwrap();
+            writeln!(ptx, "    mov.u32 %r_lhs_rows, %r_M;").unwrap();
+            writeln!(ptx, "    mov.u32 %r_lhs_cols, %r_K;").unwrap();
+            writeln!(ptx, "    mov.u32 %r_rhs_rows, %r_M;").unwrap();
+            writeln!(ptx, "    mov.u32 %r_rhs_cols, %r_N;").unwrap();
+        }
+    }
+
+    writeln!(ptx, "    mov.u32 %r_tx, %tid.x;").unwrap();
+    writeln!(ptx, "    mov.u32 %r_ty, %tid.y;").unwrap();
+    writeln!(ptx, "    mov.u32 %r_bx, %ctaid.x;").unwrap();
+    writeln!(ptx, "    mov.u32 %r_by, %ctaid.y;").unwrap();
+    writeln!(ptx, "    mad.lo.u32 %r_row, %r_by, 16, %r_ty;").unwrap();
+    writeln!(ptx, "    mad.lo.u32 %r_col, %r_bx, 16, %r_tx;").unwrap();
+
+    // Precompute shared-memory pointers for store & inner-loop read
+    writeln!(ptx, "    mov.u64 %rd_sa_base, tile_A;").unwrap();
+    writeln!(ptx, "    mov.u64 %rd_sb_base, tile_B;").unwrap();
+    writeln!(ptx, "    mad.lo.u32 %r_s_rowmajor, %r_ty, 16, %r_tx;").unwrap();
+    writeln!(ptx, "    mad.lo.u32 %r_s_trans, %r_tx, 16, %r_ty;").unwrap();
+
+    match variant {
+        MatmulVariant::Fwd => {
+            // Both tile_A and tile_B stored at [ty * 16 + tx]
+            writeln!(
+                ptx,
+                "    mul.wide.u32 %rd_off, %r_s_rowmajor, {elem_bytes};"
+            )
+            .unwrap();
+            writeln!(ptx, "    add.u64 %rd_sa_st, %rd_sa_base, %rd_off;").unwrap();
+            writeln!(ptx, "    add.u64 %rd_sb_st, %rd_sb_base, %rd_off;").unwrap();
+        }
+        MatmulVariant::BwdDa => {
+            // tile_A at [ty * 16 + tx], tile_B transposed at [tx * 16 + ty]
+            writeln!(
+                ptx,
+                "    mul.wide.u32 %rd_off, %r_s_rowmajor, {elem_bytes};"
+            )
+            .unwrap();
+            writeln!(ptx, "    add.u64 %rd_sa_st, %rd_sa_base, %rd_off;").unwrap();
+            writeln!(
+                ptx,
+                "    mul.wide.u32 %rd_off, %r_s_trans, {elem_bytes};"
+            )
+            .unwrap();
+            writeln!(ptx, "    add.u64 %rd_sb_st, %rd_sb_base, %rd_off;").unwrap();
+        }
+        MatmulVariant::BwdDb => {
+            // tile_A transposed at [tx * 16 + ty], tile_B at [ty * 16 + tx]
+            writeln!(
+                ptx,
+                "    mul.wide.u32 %rd_off, %r_s_trans, {elem_bytes};"
+            )
+            .unwrap();
+            writeln!(ptx, "    add.u64 %rd_sa_st, %rd_sa_base, %rd_off;").unwrap();
+            writeln!(
+                ptx,
+                "    mul.wide.u32 %rd_off, %r_s_rowmajor, {elem_bytes};"
+            )
+            .unwrap();
+            writeln!(ptx, "    add.u64 %rd_sb_st, %rd_sb_base, %rd_off;").unwrap();
+        }
+    }
+
+    // Consumer pointers: tile_A[ty * 16 + u], tile_B[u * 16 + tx]
+    writeln!(ptx, "    shl.b32 %r_ta_rbase, %r_ty, 4;").unwrap();
+    writeln!(
+        ptx,
+        "    mul.wide.u32 %rd_off, %r_ta_rbase, {elem_bytes};"
+    )
+    .unwrap();
+    writeln!(ptx, "    add.u64 %rd_ta_row, %rd_sa_base, %rd_off;").unwrap();
+    writeln!(ptx, "    mul.wide.u32 %rd_off, %r_tx, {elem_bytes};").unwrap();
+    writeln!(ptx, "    add.u64 %rd_tb_col, %rd_sb_base, %rd_off;").unwrap();
+
+    writeln!(ptx, "    mov{ptx_ty} {fp}_acc, {zero_lit};").unwrap();
+    writeln!(ptx, "    mov.u32 %r_tbase, 0;").unwrap();
+
+    writeln!(ptx, "L_tile_loop_{entry_name}:").unwrap();
+    writeln!(ptx, "    setp.lt.u32 %p_loop, %r_tbase, %r_red_len;").unwrap();
+    writeln!(ptx, "    @!%p_loop bra L_tile_done_{entry_name};").unwrap();
+
+    // Compute global coordinates (ar, ac) for LHS load and (br, bc) for RHS load
+    match variant {
+        MatmulVariant::Fwd => {
+            writeln!(ptx, "    mov.u32 %r_ar, %r_row;").unwrap();
+            writeln!(ptx, "    add.u32 %r_ac, %r_tbase, %r_tx;").unwrap();
+            writeln!(ptx, "    add.u32 %r_br, %r_tbase, %r_ty;").unwrap();
+            writeln!(ptx, "    mov.u32 %r_bc, %r_col;").unwrap();
+        }
+        MatmulVariant::BwdDa => {
+            writeln!(ptx, "    mov.u32 %r_ar, %r_row;").unwrap();
+            writeln!(ptx, "    add.u32 %r_ac, %r_tbase, %r_tx;").unwrap();
+            writeln!(ptx, "    mad.lo.u32 %r_br, %r_bx, 16, %r_ty;").unwrap();
+            writeln!(ptx, "    add.u32 %r_bc, %r_tbase, %r_tx;").unwrap();
+        }
+        MatmulVariant::BwdDb => {
+            writeln!(ptx, "    add.u32 %r_ar, %r_tbase, %r_ty;").unwrap();
+            writeln!(ptx, "    mad.lo.u32 %r_ac, %r_by, 16, %r_tx;").unwrap();
+            writeln!(ptx, "    add.u32 %r_br, %r_tbase, %r_ty;").unwrap();
+            writeln!(ptx, "    mov.u32 %r_bc, %r_col;").unwrap();
+        }
+    }
+
+    // Predicated zero-padded load into tile_A
+    writeln!(ptx, "    mov{ptx_ty} {fp}_a, {zero_lit};").unwrap();
+    writeln!(ptx, "    setp.lt.u32 %p_r_ok, %r_ar, %r_lhs_rows;").unwrap();
+    writeln!(ptx, "    setp.lt.u32 %p_c_ok, %r_ac, %r_lhs_cols;").unwrap();
+    writeln!(ptx, "    and.pred %p_ok, %p_r_ok, %p_c_ok;").unwrap();
+    writeln!(ptx, "    @!%p_ok bra L_skip_ld_a_{entry_name};").unwrap();
+    writeln!(ptx, "    mul.wide.u32 %rd_off, %r_ar, %r_lhs_cols;").unwrap();
+    writeln!(ptx, "    cvt.u64.u32 %rd_c64, %r_ac;").unwrap();
+    writeln!(ptx, "    add.u64 %rd_idx, %rd_off, %rd_c64;").unwrap();
+    writeln!(ptx, "    shl.b64 %rd_idx, %rd_idx, {shift};").unwrap();
+    writeln!(ptx, "    add.u64 %rd_addr, %rd_L, %rd_idx;").unwrap();
+    writeln!(ptx, "    ld.global.{ls_ty} {fp}_a, [%rd_addr];").unwrap();
+    writeln!(ptx, "L_skip_ld_a_{entry_name}:").unwrap();
+    writeln!(ptx, "    st.shared.{ls_ty} [%rd_sa_st], {fp}_a;").unwrap();
+
+    // Predicated zero-padded load into tile_B
+    writeln!(ptx, "    mov{ptx_ty} {fp}_b, {zero_lit};").unwrap();
+    writeln!(ptx, "    setp.lt.u32 %p_r_ok, %r_br, %r_rhs_rows;").unwrap();
+    writeln!(ptx, "    setp.lt.u32 %p_c_ok, %r_bc, %r_rhs_cols;").unwrap();
+    writeln!(ptx, "    and.pred %p_ok, %p_r_ok, %p_c_ok;").unwrap();
+    writeln!(ptx, "    @!%p_ok bra L_skip_ld_b_{entry_name};").unwrap();
+    writeln!(ptx, "    mul.wide.u32 %rd_off, %r_br, %r_rhs_cols;").unwrap();
+    writeln!(ptx, "    cvt.u64.u32 %rd_c64, %r_bc;").unwrap();
+    writeln!(ptx, "    add.u64 %rd_idx, %rd_off, %rd_c64;").unwrap();
+    writeln!(ptx, "    shl.b64 %rd_idx, %rd_idx, {shift};").unwrap();
+    writeln!(ptx, "    add.u64 %rd_addr, %rd_R, %rd_idx;").unwrap();
+    writeln!(ptx, "    ld.global.{ls_ty} {fp}_b, [%rd_addr];").unwrap();
+    writeln!(ptx, "L_skip_ld_b_{entry_name}:").unwrap();
+    writeln!(ptx, "    st.shared.{ls_ty} [%rd_sb_st], {fp}_b;").unwrap();
+
+    writeln!(ptx, "    bar.sync 0;").unwrap();
+
+    // Unrolled 16-step inner tile FMA
+    for u in 0..16u32 {
+        let off_a = u * elem_bytes;
+        let off_b = (u * 16) * elem_bytes;
+        writeln!(ptx, "    ld.shared.{ls_ty} {fp}_a, [%rd_ta_row+{off_a}];").unwrap();
+        writeln!(ptx, "    ld.shared.{ls_ty} {fp}_b, [%rd_tb_col+{off_b}];").unwrap();
+        writeln!(
+            ptx,
+            "    fma.rn.{ls_ty} {fp}_acc, {fp}_a, {fp}_b, {fp}_acc;"
+        )
+        .unwrap();
+    }
+
+    writeln!(ptx, "    bar.sync 0;").unwrap();
+    writeln!(ptx, "    add.u32 %r_tbase, %r_tbase, 16;").unwrap();
+    writeln!(ptx, "    bra L_tile_loop_{entry_name};").unwrap();
+
+    writeln!(ptx, "L_tile_done_{entry_name}:").unwrap();
+    writeln!(ptx, "    setp.lt.u32 %p_r_ok, %r_row, %r_out_rows;").unwrap();
+    writeln!(ptx, "    setp.lt.u32 %p_c_ok, %r_col, %r_out_cols;").unwrap();
+    writeln!(ptx, "    and.pred %p_ok, %p_r_ok, %p_c_ok;").unwrap();
+    writeln!(ptx, "    @!%p_ok bra L_exit_{entry_name};").unwrap();
+    writeln!(ptx, "    mul.wide.u32 %rd_off, %r_row, %r_out_cols;").unwrap();
+    writeln!(ptx, "    cvt.u64.u32 %rd_c64, %r_col;").unwrap();
+    writeln!(ptx, "    add.u64 %rd_idx, %rd_off, %rd_c64;").unwrap();
+    writeln!(ptx, "    shl.b64 %rd_idx, %rd_idx, {shift};").unwrap();
+    writeln!(ptx, "    add.u64 %rd_addr, %rd_O, %rd_idx;").unwrap();
+    writeln!(ptx, "    st.global.{ls_ty} [%rd_addr], {fp}_acc;").unwrap();
+    writeln!(ptx, "L_exit_{entry_name}:").unwrap();
+    writeln!(ptx, "    ret;").unwrap();
+    writeln!(ptx, "}}\n").unwrap();
+}
+
+fn emit_rmsnorm_fwd_kernel(ptx: &mut String, dtype: TensorDtype) {
+    let sfx = dtype.suffix();
+    let ptx_ty = dtype.ptx_ty();
+    let ls_ty = dtype.ld_st_ty();
+    let shift = dtype.byte_shift();
+    let entry_name = format!("tensor_rmsnorm_fwd_{sfx}");
+
+    writeln!(
+        ptx,
+        "// @axiom.entry_sig {entry_name} params=[u32,u32,{sfx},u64,u64,u64,u64] ret=unit"
+    )
+    .unwrap();
+    writeln!(ptx, ".visible .entry {entry_name}(").unwrap();
+    writeln!(ptx, "    .param .u32 param_R,").unwrap();
+    writeln!(ptx, "    .param .u32 param_D,").unwrap();
+    writeln!(ptx, "    .param {ptx_ty} param_eps,").unwrap();
+    writeln!(ptx, "    .param .u64 ptr_X,").unwrap();
+    writeln!(ptx, "    .param .u64 ptr_W,").unwrap();
+    writeln!(ptx, "    .param .u64 ptr_Y,").unwrap();
+    writeln!(ptx, "    .param .u64 ptr_inv_rms").unwrap();
+    writeln!(ptx, ")").unwrap();
+    writeln!(ptx, "{{").unwrap();
+    writeln!(ptx, "    .shared .align 8 .f64 smem_red[256];").unwrap();
+    writeln!(
+        ptx,
+        "    .reg .pred %p_oob, %p_dz, %p_j, %p_t0;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b32  %r_R, %r_D, %r_row, %r_tid, %r_ntid, %r_j;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b64  %rd_pX, %rd_pW, %rd_pY, %rd_pIR, %rd_X, %rd_W, %rd_Y, %rd_IR;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b64  %rd_row_base, %rd_X_row, %rd_Y_row, %rd_j_off, %rd_addr;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b64  %rd_smem_base, %rd_smem_tid, %rd_ir_off;"
+    )
+    .unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    .reg .f32  %f_eps, %f_x, %f_w, %f_y, %f_ir;").unwrap();
+    }
+    writeln!(
+        ptx,
+        "    .reg .f64  %fd_eps, %fd_acc, %fd_x, %fd_xc, %fd_w, %fd_y, %fd_cmin, %fd_cmax;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .f64  %fd_sum_sq, %fd_D, %fd_mean_sq, %fd_rms, %fd_min_rms, %fd_one, %fd_ir, %fd_z0;"
+    )
+    .unwrap();
+
+    writeln!(ptx, "    ld.param.u32 %r_R, [param_R];").unwrap();
+    writeln!(ptx, "    ld.param.u32 %r_D, [param_D];").unwrap();
+    writeln!(ptx, "    mov.u32 %r_row, %ctaid.x;").unwrap();
+    writeln!(ptx, "    setp.ge.u32 %p_oob, %r_row, %r_R;").unwrap();
+    writeln!(ptx, "    setp.eq.u32 %p_dz, %r_D, 0;").unwrap();
+    writeln!(ptx, "    or.pred %p_oob, %p_oob, %p_dz;").unwrap();
+    writeln!(ptx, "    @%p_oob bra L_exit_{entry_name};").unwrap();
+
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    ld.param.f32 %f_eps, [param_eps];").unwrap();
+        writeln!(ptx, "    cvt.f64.f32 %fd_eps, %f_eps;").unwrap();
+    } else {
+        writeln!(ptx, "    ld.param.f64 %fd_eps, [param_eps];").unwrap();
+    }
+    writeln!(ptx, "    mov.f64 %fd_z0, {HEX_F64_ZERO};").unwrap();
+    writeln!(ptx, "    max.f64 %fd_eps, %fd_eps, %fd_z0;").unwrap();
+
+    writeln!(ptx, "    ld.param.u64 %rd_pX, [ptr_X];").unwrap();
+    writeln!(ptx, "    ld.param.u64 %rd_pW, [ptr_W];").unwrap();
+    writeln!(ptx, "    ld.param.u64 %rd_pY, [ptr_Y];").unwrap();
+    writeln!(ptx, "    ld.param.u64 %rd_pIR, [ptr_inv_rms];").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_X, %rd_pX;").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_W, %rd_pW;").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_Y, %rd_pY;").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_IR, %rd_pIR;").unwrap();
+
+    writeln!(ptx, "    mov.u32 %r_tid, %tid.x;").unwrap();
+    writeln!(ptx, "    mov.u32 %r_ntid, %ntid.x;").unwrap();
+    writeln!(ptx, "    mul.wide.u32 %rd_row_base, %r_row, %r_D;").unwrap();
+    writeln!(ptx, "    shl.b64 %rd_row_base, %rd_row_base, {shift};").unwrap();
+    writeln!(ptx, "    add.u64 %rd_X_row, %rd_X, %rd_row_base;").unwrap();
+    writeln!(ptx, "    add.u64 %rd_Y_row, %rd_Y, %rd_row_base;").unwrap();
+
+    // Pass 1: Accumulate row sum-of-squares in .f64 (clamping |x| <= 1e150 before x^2)
+    writeln!(ptx, "    mov.f64 %fd_acc, {HEX_F64_ZERO};").unwrap();
+    writeln!(ptx, "    mov.f64 %fd_cmin, {HEX_F64_CLAMP_NEG_1E150};").unwrap();
+    writeln!(ptx, "    mov.f64 %fd_cmax, {HEX_F64_CLAMP_POS_1E150};").unwrap();
+    writeln!(ptx, "    mov.u32 %r_j, %r_tid;").unwrap();
+    writeln!(ptx, "L_sq_loop_{entry_name}:").unwrap();
+    writeln!(ptx, "    setp.lt.u32 %p_j, %r_j, %r_D;").unwrap();
+    writeln!(ptx, "    @!%p_j bra L_sq_done_{entry_name};").unwrap();
+    writeln!(ptx, "    cvt.u64.u32 %rd_j_off, %r_j;").unwrap();
+    writeln!(ptx, "    shl.b64 %rd_j_off, %rd_j_off, {shift};").unwrap();
+    writeln!(ptx, "    add.u64 %rd_addr, %rd_X_row, %rd_j_off;").unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    ld.global.f32 %f_x, [%rd_addr];").unwrap();
+        writeln!(ptx, "    cvt.f64.f32 %fd_x, %f_x;").unwrap();
+    } else {
+        writeln!(ptx, "    ld.global.f64 %fd_x, [%rd_addr];").unwrap();
+    }
+    writeln!(ptx, "    max.f64 %fd_xc, %fd_x, %fd_cmin;").unwrap();
+    writeln!(ptx, "    min.f64 %fd_xc, %fd_xc, %fd_cmax;").unwrap();
+    writeln!(
+        ptx,
+        "    fma.rn.f64 %fd_acc, %fd_xc, %fd_xc, %fd_acc;"
+    )
+    .unwrap();
+    writeln!(ptx, "    add.u32 %r_j, %r_j, %r_ntid;").unwrap();
+    writeln!(ptx, "    bra L_sq_loop_{entry_name};").unwrap();
+    writeln!(ptx, "L_sq_done_{entry_name}:").unwrap();
+
+    // Tree reduction in smem_red[256]
+    writeln!(ptx, "    mov.u64 %rd_smem_base, smem_red;").unwrap();
+    writeln!(ptx, "    mul.wide.u32 %rd_smem_tid, %r_tid, 8;").unwrap();
+    writeln!(
+        ptx,
+        "    add.u64 %rd_smem_tid, %rd_smem_base, %rd_smem_tid;"
+    )
+    .unwrap();
+    writeln!(ptx, "    st.shared.f64 [%rd_smem_tid], %fd_acc;").unwrap();
+    writeln!(ptx, "    bar.sync 0;").unwrap();
+
+    emit_smem_tree_reduce_f64(
+        ptx,
+        "%rd_smem_tid",
+        "%r_tid",
+        "%r_ntid",
+        "add.rn.f64",
+        &entry_name,
+    );
+
+    writeln!(ptx, "    ld.shared.f64 %fd_sum_sq, [%rd_smem_base];").unwrap();
+    writeln!(ptx, "    cvt.rn.f64.u32 %fd_D, %r_D;").unwrap();
+    writeln!(ptx, "    div.rn.f64 %fd_mean_sq, %fd_sum_sq, %fd_D;").unwrap();
+    writeln!(ptx, "    add.rn.f64 %fd_mean_sq, %fd_mean_sq, %fd_eps;").unwrap();
+    writeln!(ptx, "    sqrt.rn.f64 %fd_rms, %fd_mean_sq;").unwrap();
+    writeln!(ptx, "    mov.f64 %fd_min_rms, {HEX_F64_MIN_RMS};").unwrap();
+    writeln!(ptx, "    max.f64 %fd_rms, %fd_rms, %fd_min_rms;").unwrap();
+    writeln!(ptx, "    mov.f64 %fd_one, {HEX_F64_ONE};").unwrap();
+    writeln!(ptx, "    div.rn.f64 %fd_ir, %fd_one, %fd_rms;").unwrap();
+
+    // Thread 0 writes inv_rms[r]
+    writeln!(ptx, "    setp.eq.u32 %p_t0, %r_tid, 0;").unwrap();
+    writeln!(ptx, "    @!%p_t0 bra L_after_ir_{entry_name};").unwrap();
+    writeln!(ptx, "    cvt.u64.u32 %rd_ir_off, %r_row;").unwrap();
+    writeln!(ptx, "    shl.b64 %rd_ir_off, %rd_ir_off, {shift};").unwrap();
+    writeln!(ptx, "    add.u64 %rd_addr, %rd_IR, %rd_ir_off;").unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    cvt.rn.f32.f64 %f_ir, %fd_ir;").unwrap();
+        writeln!(ptx, "    st.global.f32 [%rd_addr], %f_ir;").unwrap();
+    } else {
+        writeln!(ptx, "    st.global.f64 [%rd_addr], %fd_ir;").unwrap();
+    }
+    writeln!(ptx, "L_after_ir_{entry_name}:").unwrap();
+
+    // Pass 2: Write Y[r, j] = (X[r, j] * inv_rms) * W[j]
+    writeln!(ptx, "    mov.u32 %r_j, %r_tid;").unwrap();
+    writeln!(ptx, "L_out_loop_{entry_name}:").unwrap();
+    writeln!(ptx, "    setp.lt.u32 %p_j, %r_j, %r_D;").unwrap();
+    writeln!(ptx, "    @!%p_j bra L_exit_{entry_name};").unwrap();
+    writeln!(ptx, "    cvt.u64.u32 %rd_j_off, %r_j;").unwrap();
+    writeln!(ptx, "    shl.b64 %rd_j_off, %rd_j_off, {shift};").unwrap();
+    writeln!(ptx, "    add.u64 %rd_addr, %rd_X_row, %rd_j_off;").unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    ld.global.f32 %f_x, [%rd_addr];").unwrap();
+        writeln!(ptx, "    cvt.f64.f32 %fd_x, %f_x;").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_W, %rd_j_off;").unwrap();
+        writeln!(ptx, "    ld.global.f32 %f_w, [%rd_addr];").unwrap();
+        writeln!(ptx, "    cvt.f64.f32 %fd_w, %f_w;").unwrap();
+    } else {
+        writeln!(ptx, "    ld.global.f64 %fd_x, [%rd_addr];").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_W, %rd_j_off;").unwrap();
+        writeln!(ptx, "    ld.global.f64 %fd_w, [%rd_addr];").unwrap();
+    }
+    writeln!(ptx, "    max.f64 %fd_xc, %fd_x, %fd_cmin;").unwrap();
+    writeln!(ptx, "    min.f64 %fd_xc, %fd_xc, %fd_cmax;").unwrap();
+    writeln!(ptx, "    mul.rn.f64 %fd_y, %fd_xc, %fd_ir;").unwrap();
+    writeln!(ptx, "    mul.rn.f64 %fd_y, %fd_y, %fd_w;").unwrap();
+    writeln!(ptx, "    add.u64 %rd_addr, %rd_Y_row, %rd_j_off;").unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    cvt.rn.f32.f64 %f_y, %fd_y;").unwrap();
+        writeln!(ptx, "    st.global.{ls_ty} [%rd_addr], %f_y;").unwrap();
+    } else {
+        writeln!(ptx, "    st.global.{ls_ty} [%rd_addr], %fd_y;").unwrap();
+    }
+    writeln!(ptx, "    add.u32 %r_j, %r_j, %r_ntid;").unwrap();
+    writeln!(ptx, "    bra L_out_loop_{entry_name};").unwrap();
+
+    writeln!(ptx, "L_exit_{entry_name}:").unwrap();
+    writeln!(ptx, "    ret;").unwrap();
+    writeln!(ptx, "}}\n").unwrap();
+}
+
+fn emit_rmsnorm_bwd_dx_kernel(ptx: &mut String, dtype: TensorDtype) {
+    let sfx = dtype.suffix();
+    let ls_ty = dtype.ld_st_ty();
+    let shift = dtype.byte_shift();
+    let entry_name = format!("tensor_rmsnorm_bwd_dx_{sfx}");
+
+    writeln!(
+        ptx,
+        "// @axiom.entry_sig {entry_name} params=[u32,u32,u64,u64,u64,u64,u64] ret=unit"
+    )
+    .unwrap();
+    writeln!(ptx, ".visible .entry {entry_name}(").unwrap();
+    writeln!(ptx, "    .param .u32 param_R,").unwrap();
+    writeln!(ptx, "    .param .u32 param_D,").unwrap();
+    writeln!(ptx, "    .param .u64 ptr_dY,").unwrap();
+    writeln!(ptx, "    .param .u64 ptr_X,").unwrap();
+    writeln!(ptx, "    .param .u64 ptr_W,").unwrap();
+    writeln!(ptx, "    .param .u64 ptr_inv_rms,").unwrap();
+    writeln!(ptx, "    .param .u64 ptr_dX").unwrap();
+    writeln!(ptx, ")").unwrap();
+    writeln!(ptx, "{{").unwrap();
+    writeln!(ptx, "    .shared .align 8 .f64 smem_red[256];").unwrap();
+    writeln!(ptx, "    .reg .pred %p_oob, %p_dz, %p_j;").unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b32  %r_R, %r_D, %r_row, %r_tid, %r_ntid, %r_j;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b64  %rd_pdY, %rd_pX, %rd_pW, %rd_pIR, %rd_pdX;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b64  %rd_dY, %rd_X, %rd_W, %rd_IR, %rd_dX;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b64  %rd_row_base, %rd_dY_row, %rd_X_row, %rd_dX_row, %rd_j_off, %rd_addr;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b64  %rd_smem_base, %rd_smem_tid;"
+    )
+    .unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    .reg .f32  %f_dy, %f_x, %f_w, %f_ir, %f_dx;").unwrap();
+    }
+    writeln!(
+        ptx,
+        "    .reg .f64  %fd_dy, %fd_x, %fd_xc, %fd_w, %fd_ir, %fd_xhat, %fd_dyw;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .f64  %fd_acc, %fd_D, %fd_chat, %fd_nchat, %fd_dx, %fd_cmin, %fd_cmax;"
+    )
+    .unwrap();
+
+    writeln!(ptx, "    ld.param.u32 %r_R, [param_R];").unwrap();
+    writeln!(ptx, "    ld.param.u32 %r_D, [param_D];").unwrap();
+    writeln!(ptx, "    mov.u32 %r_row, %ctaid.x;").unwrap();
+    writeln!(ptx, "    setp.ge.u32 %p_oob, %r_row, %r_R;").unwrap();
+    writeln!(ptx, "    setp.eq.u32 %p_dz, %r_D, 0;").unwrap();
+    writeln!(ptx, "    or.pred %p_oob, %p_oob, %p_dz;").unwrap();
+    writeln!(ptx, "    @%p_oob bra L_exit_{entry_name};").unwrap();
+
+    writeln!(ptx, "    ld.param.u64 %rd_pdY, [ptr_dY];").unwrap();
+    writeln!(ptx, "    ld.param.u64 %rd_pX, [ptr_X];").unwrap();
+    writeln!(ptx, "    ld.param.u64 %rd_pW, [ptr_W];").unwrap();
+    writeln!(ptx, "    ld.param.u64 %rd_pIR, [ptr_inv_rms];").unwrap();
+    writeln!(ptx, "    ld.param.u64 %rd_pdX, [ptr_dX];").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_dY, %rd_pdY;").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_X, %rd_pX;").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_W, %rd_pW;").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_IR, %rd_pIR;").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_dX, %rd_pdX;").unwrap();
+
+    // Load inv_rms[r]
+    writeln!(ptx, "    cvt.u64.u32 %rd_addr, %r_row;").unwrap();
+    writeln!(ptx, "    shl.b64 %rd_addr, %rd_addr, {shift};").unwrap();
+    writeln!(ptx, "    add.u64 %rd_addr, %rd_IR, %rd_addr;").unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    ld.global.f32 %f_ir, [%rd_addr];").unwrap();
+        writeln!(ptx, "    cvt.f64.f32 %fd_ir, %f_ir;").unwrap();
+    } else {
+        writeln!(ptx, "    ld.global.f64 %fd_ir, [%rd_addr];").unwrap();
+    }
+
+    writeln!(ptx, "    mov.u32 %r_tid, %tid.x;").unwrap();
+    writeln!(ptx, "    mov.u32 %r_ntid, %ntid.x;").unwrap();
+    writeln!(ptx, "    mul.wide.u32 %rd_row_base, %r_row, %r_D;").unwrap();
+    writeln!(ptx, "    shl.b64 %rd_row_base, %rd_row_base, {shift};").unwrap();
+    writeln!(ptx, "    add.u64 %rd_dY_row, %rd_dY, %rd_row_base;").unwrap();
+    writeln!(ptx, "    add.u64 %rd_X_row, %rd_X, %rd_row_base;").unwrap();
+    writeln!(ptx, "    add.u64 %rd_dX_row, %rd_dX, %rd_row_base;").unwrap();
+
+    // Pass 1: Reduce sum_j((dY[r,j] * W[j]) * (X[r,j] * inv_rms[r])) in .f64
+    // Note: x_hat = X * inv_rms is O(1) bounded even on ±1e18 spikes, and
+    // x_hat * mean(dY * W * x_hat) == X * (mean(dY * W * X) * inv_rms^2).
+    writeln!(ptx, "    mov.f64 %fd_acc, {HEX_F64_ZERO};").unwrap();
+    writeln!(ptx, "    mov.f64 %fd_cmin, {HEX_F64_CLAMP_NEG_1E150};").unwrap();
+    writeln!(ptx, "    mov.f64 %fd_cmax, {HEX_F64_CLAMP_POS_1E150};").unwrap();
+    writeln!(ptx, "    mov.u32 %r_j, %r_tid;").unwrap();
+    writeln!(ptx, "L_red_loop_{entry_name}:").unwrap();
+    writeln!(ptx, "    setp.lt.u32 %p_j, %r_j, %r_D;").unwrap();
+    writeln!(ptx, "    @!%p_j bra L_red_done_{entry_name};").unwrap();
+    writeln!(ptx, "    cvt.u64.u32 %rd_j_off, %r_j;").unwrap();
+    writeln!(ptx, "    shl.b64 %rd_j_off, %rd_j_off, {shift};").unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_dY_row, %rd_j_off;").unwrap();
+        writeln!(ptx, "    ld.global.f32 %f_dy, [%rd_addr];").unwrap();
+        writeln!(ptx, "    cvt.f64.f32 %fd_dy, %f_dy;").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_X_row, %rd_j_off;").unwrap();
+        writeln!(ptx, "    ld.global.f32 %f_x, [%rd_addr];").unwrap();
+        writeln!(ptx, "    cvt.f64.f32 %fd_x, %f_x;").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_W, %rd_j_off;").unwrap();
+        writeln!(ptx, "    ld.global.f32 %f_w, [%rd_addr];").unwrap();
+        writeln!(ptx, "    cvt.f64.f32 %fd_w, %f_w;").unwrap();
+    } else {
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_dY_row, %rd_j_off;").unwrap();
+        writeln!(ptx, "    ld.global.f64 %fd_dy, [%rd_addr];").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_X_row, %rd_j_off;").unwrap();
+        writeln!(ptx, "    ld.global.f64 %fd_x, [%rd_addr];").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_W, %rd_j_off;").unwrap();
+        writeln!(ptx, "    ld.global.f64 %fd_w, [%rd_addr];").unwrap();
+    }
+    writeln!(ptx, "    max.f64 %fd_xc, %fd_x, %fd_cmin;").unwrap();
+    writeln!(ptx, "    min.f64 %fd_xc, %fd_xc, %fd_cmax;").unwrap();
+    writeln!(ptx, "    mul.rn.f64 %fd_xhat, %fd_xc, %fd_ir;").unwrap();
+    writeln!(ptx, "    mul.rn.f64 %fd_dyw, %fd_dy, %fd_w;").unwrap();
+    writeln!(
+        ptx,
+        "    fma.rn.f64 %fd_acc, %fd_dyw, %fd_xhat, %fd_acc;"
+    )
+    .unwrap();
+    writeln!(ptx, "    add.u32 %r_j, %r_j, %r_ntid;").unwrap();
+    writeln!(ptx, "    bra L_red_loop_{entry_name};").unwrap();
+    writeln!(ptx, "L_red_done_{entry_name}:").unwrap();
+
+    writeln!(ptx, "    mov.u64 %rd_smem_base, smem_red;").unwrap();
+    writeln!(ptx, "    mul.wide.u32 %rd_smem_tid, %r_tid, 8;").unwrap();
+    writeln!(
+        ptx,
+        "    add.u64 %rd_smem_tid, %rd_smem_base, %rd_smem_tid;"
+    )
+    .unwrap();
+    writeln!(ptx, "    st.shared.f64 [%rd_smem_tid], %fd_acc;").unwrap();
+    writeln!(ptx, "    bar.sync 0;").unwrap();
+
+    emit_smem_tree_reduce_f64(
+        ptx,
+        "%rd_smem_tid",
+        "%r_tid",
+        "%r_ntid",
+        "add.rn.f64",
+        &entry_name,
+    );
+
+    writeln!(ptx, "    ld.shared.f64 %fd_chat, [%rd_smem_base];").unwrap();
+    writeln!(ptx, "    cvt.rn.f64.u32 %fd_D, %r_D;").unwrap();
+    writeln!(ptx, "    div.rn.f64 %fd_chat, %fd_chat, %fd_D;").unwrap();
+    writeln!(ptx, "    neg.f64 %fd_nchat, %fd_chat;").unwrap();
+
+    // Pass 2: dX[r, j] = inv_rms[r] * (dY[r, j] * W[j] - x_hat * chat)
+    writeln!(ptx, "    mov.u32 %r_j, %r_tid;").unwrap();
+    writeln!(ptx, "L_out_loop_{entry_name}:").unwrap();
+    writeln!(ptx, "    setp.lt.u32 %p_j, %r_j, %r_D;").unwrap();
+    writeln!(ptx, "    @!%p_j bra L_exit_{entry_name};").unwrap();
+    writeln!(ptx, "    cvt.u64.u32 %rd_j_off, %r_j;").unwrap();
+    writeln!(ptx, "    shl.b64 %rd_j_off, %rd_j_off, {shift};").unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_dY_row, %rd_j_off;").unwrap();
+        writeln!(ptx, "    ld.global.f32 %f_dy, [%rd_addr];").unwrap();
+        writeln!(ptx, "    cvt.f64.f32 %fd_dy, %f_dy;").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_X_row, %rd_j_off;").unwrap();
+        writeln!(ptx, "    ld.global.f32 %f_x, [%rd_addr];").unwrap();
+        writeln!(ptx, "    cvt.f64.f32 %fd_x, %f_x;").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_W, %rd_j_off;").unwrap();
+        writeln!(ptx, "    ld.global.f32 %f_w, [%rd_addr];").unwrap();
+        writeln!(ptx, "    cvt.f64.f32 %fd_w, %f_w;").unwrap();
+    } else {
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_dY_row, %rd_j_off;").unwrap();
+        writeln!(ptx, "    ld.global.f64 %fd_dy, [%rd_addr];").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_X_row, %rd_j_off;").unwrap();
+        writeln!(ptx, "    ld.global.f64 %fd_x, [%rd_addr];").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_W, %rd_j_off;").unwrap();
+        writeln!(ptx, "    ld.global.f64 %fd_w, [%rd_addr];").unwrap();
+    }
+    writeln!(ptx, "    max.f64 %fd_xc, %fd_x, %fd_cmin;").unwrap();
+    writeln!(ptx, "    min.f64 %fd_xc, %fd_xc, %fd_cmax;").unwrap();
+    writeln!(ptx, "    mul.rn.f64 %fd_xhat, %fd_xc, %fd_ir;").unwrap();
+    writeln!(ptx, "    mul.rn.f64 %fd_dyw, %fd_dy, %fd_w;").unwrap();
+    writeln!(
+        ptx,
+        "    fma.rn.f64 %fd_dx, %fd_xhat, %fd_nchat, %fd_dyw;"
+    )
+    .unwrap();
+    writeln!(ptx, "    mul.rn.f64 %fd_dx, %fd_ir, %fd_dx;").unwrap();
+    writeln!(ptx, "    add.u64 %rd_addr, %rd_dX_row, %rd_j_off;").unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    cvt.rn.f32.f64 %f_dx, %fd_dx;").unwrap();
+        writeln!(ptx, "    st.global.{ls_ty} [%rd_addr], %f_dx;").unwrap();
+    } else {
+        writeln!(ptx, "    st.global.{ls_ty} [%rd_addr], %fd_dx;").unwrap();
+    }
+    writeln!(ptx, "    add.u32 %r_j, %r_j, %r_ntid;").unwrap();
+    writeln!(ptx, "    bra L_out_loop_{entry_name};").unwrap();
+
+    writeln!(ptx, "L_exit_{entry_name}:").unwrap();
+    writeln!(ptx, "    ret;").unwrap();
+    writeln!(ptx, "}}\n").unwrap();
+}
+
+fn emit_rmsnorm_bwd_dw_kernel(ptx: &mut String, dtype: TensorDtype) {
+    let sfx = dtype.suffix();
+    let ls_ty = dtype.ld_st_ty();
+    let shift = dtype.byte_shift();
+    let entry_name = format!("tensor_rmsnorm_bwd_dw_{sfx}");
+
+    writeln!(
+        ptx,
+        "// @axiom.entry_sig {entry_name} params=[u32,u32,u64,u64,u64,u64] ret=unit"
+    )
+    .unwrap();
+    writeln!(ptx, ".visible .entry {entry_name}(").unwrap();
+    writeln!(ptx, "    .param .u32 param_R,").unwrap();
+    writeln!(ptx, "    .param .u32 param_D,").unwrap();
+    writeln!(ptx, "    .param .u64 ptr_dY,").unwrap();
+    writeln!(ptx, "    .param .u64 ptr_X,").unwrap();
+    writeln!(ptx, "    .param .u64 ptr_inv_rms,").unwrap();
+    writeln!(ptx, "    .param .u64 ptr_dW").unwrap();
+    writeln!(ptx, ")").unwrap();
+    writeln!(ptx, "{{").unwrap();
+    writeln!(ptx, "    .reg .pred %p_oob, %p_r;").unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b32  %r_R, %r_D, %r_tid, %r_ntid, %r_bx, %r_col, %r_r;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b64  %rd_pdY, %rd_pX, %rd_pIR, %rd_pdW, %rd_dY, %rd_X, %rd_IR, %rd_dW;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b64  %rd_col64, %rd_off, %rd_idx, %rd_addr;"
+    )
+    .unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    .reg .f32  %f_dy, %f_x, %f_ir, %f_dw;").unwrap();
+    }
+    writeln!(
+        ptx,
+        "    .reg .f64  %fd_acc, %fd_dy, %fd_x, %fd_xc, %fd_ir, %fd_xhat, %fd_cmin, %fd_cmax;"
+    )
+    .unwrap();
+
+    writeln!(ptx, "    ld.param.u32 %r_R, [param_R];").unwrap();
+    writeln!(ptx, "    ld.param.u32 %r_D, [param_D];").unwrap();
+    writeln!(ptx, "    mov.u32 %r_tid, %tid.x;").unwrap();
+    writeln!(ptx, "    mov.u32 %r_ntid, %ntid.x;").unwrap();
+    writeln!(ptx, "    mov.u32 %r_bx, %ctaid.x;").unwrap();
+    writeln!(ptx, "    mad.lo.u32 %r_col, %r_bx, %r_ntid, %r_tid;").unwrap();
+    writeln!(ptx, "    setp.ge.u32 %p_oob, %r_col, %r_D;").unwrap();
+    writeln!(ptx, "    @%p_oob bra L_exit_{entry_name};").unwrap();
+
+    writeln!(ptx, "    ld.param.u64 %rd_pdY, [ptr_dY];").unwrap();
+    writeln!(ptx, "    ld.param.u64 %rd_pX, [ptr_X];").unwrap();
+    writeln!(ptx, "    ld.param.u64 %rd_pIR, [ptr_inv_rms];").unwrap();
+    writeln!(ptx, "    ld.param.u64 %rd_pdW, [ptr_dW];").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_dY, %rd_pdY;").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_X, %rd_pX;").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_IR, %rd_pIR;").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_dW, %rd_pdW;").unwrap();
+
+    writeln!(ptx, "    cvt.u64.u32 %rd_col64, %r_col;").unwrap();
+    writeln!(ptx, "    mov.f64 %fd_acc, {HEX_F64_ZERO};").unwrap();
+    writeln!(ptx, "    mov.f64 %fd_cmin, {HEX_F64_CLAMP_NEG_1E150};").unwrap();
+    writeln!(ptx, "    mov.f64 %fd_cmax, {HEX_F64_CLAMP_POS_1E150};").unwrap();
+    writeln!(ptx, "    mov.u32 %r_r, 0;").unwrap();
+
+    writeln!(ptx, "L_row_loop_{entry_name}:").unwrap();
+    writeln!(ptx, "    setp.lt.u32 %p_r, %r_r, %r_R;").unwrap();
+    writeln!(ptx, "    @!%p_r bra L_row_done_{entry_name};").unwrap();
+    writeln!(ptx, "    mul.wide.u32 %rd_off, %r_r, %r_D;").unwrap();
+    writeln!(ptx, "    add.u64 %rd_idx, %rd_off, %rd_col64;").unwrap();
+    writeln!(ptx, "    shl.b64 %rd_idx, %rd_idx, {shift};").unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_dY, %rd_idx;").unwrap();
+        writeln!(ptx, "    ld.global.f32 %f_dy, [%rd_addr];").unwrap();
+        writeln!(ptx, "    cvt.f64.f32 %fd_dy, %f_dy;").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_X, %rd_idx;").unwrap();
+        writeln!(ptx, "    ld.global.f32 %f_x, [%rd_addr];").unwrap();
+        writeln!(ptx, "    cvt.f64.f32 %fd_x, %f_x;").unwrap();
+        writeln!(ptx, "    cvt.u64.u32 %rd_off, %r_r;").unwrap();
+        writeln!(ptx, "    shl.b64 %rd_off, %rd_off, {shift};").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_IR, %rd_off;").unwrap();
+        writeln!(ptx, "    ld.global.f32 %f_ir, [%rd_addr];").unwrap();
+        writeln!(ptx, "    cvt.f64.f32 %fd_ir, %f_ir;").unwrap();
+    } else {
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_dY, %rd_idx;").unwrap();
+        writeln!(ptx, "    ld.global.f64 %fd_dy, [%rd_addr];").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_X, %rd_idx;").unwrap();
+        writeln!(ptx, "    ld.global.f64 %fd_x, [%rd_addr];").unwrap();
+        writeln!(ptx, "    cvt.u64.u32 %rd_off, %r_r;").unwrap();
+        writeln!(ptx, "    shl.b64 %rd_off, %rd_off, {shift};").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_IR, %rd_off;").unwrap();
+        writeln!(ptx, "    ld.global.f64 %fd_ir, [%rd_addr];").unwrap();
+    }
+    writeln!(ptx, "    max.f64 %fd_xc, %fd_x, %fd_cmin;").unwrap();
+    writeln!(ptx, "    min.f64 %fd_xc, %fd_xc, %fd_cmax;").unwrap();
+    writeln!(ptx, "    mul.rn.f64 %fd_xhat, %fd_xc, %fd_ir;").unwrap();
+    writeln!(
+        ptx,
+        "    fma.rn.f64 %fd_acc, %fd_dy, %fd_xhat, %fd_acc;"
+    )
+    .unwrap();
+    writeln!(ptx, "    add.u32 %r_r, %r_r, 1;").unwrap();
+    writeln!(ptx, "    bra L_row_loop_{entry_name};").unwrap();
+
+    writeln!(ptx, "L_row_done_{entry_name}:").unwrap();
+    writeln!(ptx, "    shl.b64 %rd_off, %rd_col64, {shift};").unwrap();
+    writeln!(ptx, "    add.u64 %rd_addr, %rd_dW, %rd_off;").unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    cvt.rn.f32.f64 %f_dw, %fd_acc;").unwrap();
+        writeln!(ptx, "    st.global.{ls_ty} [%rd_addr], %f_dw;").unwrap();
+    } else {
+        writeln!(ptx, "    st.global.{ls_ty} [%rd_addr], %fd_acc;").unwrap();
+    }
+
+    writeln!(ptx, "L_exit_{entry_name}:").unwrap();
+    writeln!(ptx, "    ret;").unwrap();
+    writeln!(ptx, "}}\n").unwrap();
+}
+
+fn emit_softmax_fwd_kernel(ptx: &mut String, dtype: TensorDtype) {
+    let sfx = dtype.suffix();
+    let ls_ty = dtype.ld_st_ty();
+    let shift = dtype.byte_shift();
+    let entry_name = format!("tensor_softmax_fwd_{sfx}");
+
+    writeln!(
+        ptx,
+        "// @axiom.entry_sig {entry_name} params=[u32,u32,u64,u64] ret=unit"
+    )
+    .unwrap();
+    writeln!(ptx, ".visible .entry {entry_name}(").unwrap();
+    writeln!(ptx, "    .param .u32 param_R,").unwrap();
+    writeln!(ptx, "    .param .u32 param_D,").unwrap();
+    writeln!(ptx, "    .param .u64 ptr_X,").unwrap();
+    writeln!(ptx, "    .param .u64 ptr_P").unwrap();
+    writeln!(ptx, ")").unwrap();
+    writeln!(ptx, "{{").unwrap();
+    writeln!(ptx, "    .shared .align 8 .f64 smem_red[256];").unwrap();
+    writeln!(ptx, "    .reg .pred %p_oob, %p_dz, %p_j;").unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b32  %r_R, %r_D, %r_row, %r_tid, %r_ntid, %r_j;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b64  %rd_pX, %rd_pP, %rd_X, %rd_P, %rd_row_base, %rd_X_row, %rd_P_row;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b64  %rd_j_off, %rd_addr, %rd_smem_base, %rd_smem_tid;"
+    )
+    .unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    .reg .f32  %f_x, %f_p;").unwrap();
+    }
+    writeln!(
+        ptx,
+        "    .reg .f64  %fd_x, %fd_cmin, %fd_cmax, %fd_lmax, %fd_rmax;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .f64  %fd_z, %fd_e, %fd_lsum, %fd_rsum, %fd_p;"
+    )
+    .unwrap();
+
+    writeln!(ptx, "    ld.param.u32 %r_R, [param_R];").unwrap();
+    writeln!(ptx, "    ld.param.u32 %r_D, [param_D];").unwrap();
+    writeln!(ptx, "    mov.u32 %r_row, %ctaid.x;").unwrap();
+    writeln!(ptx, "    setp.ge.u32 %p_oob, %r_row, %r_R;").unwrap();
+    writeln!(ptx, "    setp.eq.u32 %p_dz, %r_D, 0;").unwrap();
+    writeln!(ptx, "    or.pred %p_oob, %p_oob, %p_dz;").unwrap();
+    writeln!(ptx, "    @%p_oob bra L_exit_{entry_name};").unwrap();
+
+    writeln!(ptx, "    ld.param.u64 %rd_pX, [ptr_X];").unwrap();
+    writeln!(ptx, "    ld.param.u64 %rd_pP, [ptr_P];").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_X, %rd_pX;").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_P, %rd_pP;").unwrap();
+
+    writeln!(ptx, "    mov.u32 %r_tid, %tid.x;").unwrap();
+    writeln!(ptx, "    mov.u32 %r_ntid, %ntid.x;").unwrap();
+    writeln!(ptx, "    mul.wide.u32 %rd_row_base, %r_row, %r_D;").unwrap();
+    writeln!(ptx, "    shl.b64 %rd_row_base, %rd_row_base, {shift};").unwrap();
+    writeln!(ptx, "    add.u64 %rd_X_row, %rd_X, %rd_row_base;").unwrap();
+    writeln!(ptx, "    add.u64 %rd_P_row, %rd_P, %rd_row_base;").unwrap();
+
+    writeln!(ptx, "    mov.u64 %rd_smem_base, smem_red;").unwrap();
+    writeln!(ptx, "    mul.wide.u32 %rd_smem_tid, %r_tid, 8;").unwrap();
+    writeln!(
+        ptx,
+        "    add.u64 %rd_smem_tid, %rd_smem_base, %rd_smem_tid;"
+    )
+    .unwrap();
+    writeln!(ptx, "    mov.f64 %fd_cmin, {HEX_F64_CLAMP_NEG_1E300};").unwrap();
+    writeln!(ptx, "    mov.f64 %fd_cmax, {HEX_F64_CLAMP_POS_1E300};").unwrap();
+
+    // Pass 1: Row max in .f64
+    writeln!(ptx, "    mov.f64 %fd_lmax, {HEX_F64_NEG_INF};").unwrap();
+    writeln!(ptx, "    mov.u32 %r_j, %r_tid;").unwrap();
+    writeln!(ptx, "L_max_loop_{entry_name}:").unwrap();
+    writeln!(ptx, "    setp.lt.u32 %p_j, %r_j, %r_D;").unwrap();
+    writeln!(ptx, "    @!%p_j bra L_max_done_{entry_name};").unwrap();
+    writeln!(ptx, "    cvt.u64.u32 %rd_j_off, %r_j;").unwrap();
+    writeln!(ptx, "    shl.b64 %rd_j_off, %rd_j_off, {shift};").unwrap();
+    writeln!(ptx, "    add.u64 %rd_addr, %rd_X_row, %rd_j_off;").unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    ld.global.f32 %f_x, [%rd_addr];").unwrap();
+        writeln!(ptx, "    cvt.f64.f32 %fd_x, %f_x;").unwrap();
+    } else {
+        writeln!(ptx, "    ld.global.f64 %fd_x, [%rd_addr];").unwrap();
+    }
+    writeln!(ptx, "    max.f64 %fd_x, %fd_x, %fd_cmin;").unwrap();
+    writeln!(ptx, "    min.f64 %fd_x, %fd_x, %fd_cmax;").unwrap();
+    writeln!(ptx, "    max.f64 %fd_lmax, %fd_lmax, %fd_x;").unwrap();
+    writeln!(ptx, "    add.u32 %r_j, %r_j, %r_ntid;").unwrap();
+    writeln!(ptx, "    bra L_max_loop_{entry_name};").unwrap();
+    writeln!(ptx, "L_max_done_{entry_name}:").unwrap();
+
+    writeln!(ptx, "    st.shared.f64 [%rd_smem_tid], %fd_lmax;").unwrap();
+    writeln!(ptx, "    bar.sync 0;").unwrap();
+    emit_smem_tree_reduce_f64(
+        ptx,
+        "%rd_smem_tid",
+        "%r_tid",
+        "%r_ntid",
+        "max.f64",
+        &format!("{entry_name}_max"),
+    );
+    writeln!(ptx, "    ld.shared.f64 %fd_rmax, [%rd_smem_base];").unwrap();
+    writeln!(ptx, "    bar.sync 0;").unwrap();
+
+    // Pass 2: Sum of exp(x - row_max) in .f64 via full 53-bit exp
+    writeln!(ptx, "    mov.f64 %fd_lsum, {HEX_F64_ZERO};").unwrap();
+    writeln!(ptx, "    mov.u32 %r_j, %r_tid;").unwrap();
+    writeln!(ptx, "L_sum_loop_{entry_name}:").unwrap();
+    writeln!(ptx, "    setp.lt.u32 %p_j, %r_j, %r_D;").unwrap();
+    writeln!(ptx, "    @!%p_j bra L_sum_done_{entry_name};").unwrap();
+    writeln!(ptx, "    cvt.u64.u32 %rd_j_off, %r_j;").unwrap();
+    writeln!(ptx, "    shl.b64 %rd_j_off, %rd_j_off, {shift};").unwrap();
+    writeln!(ptx, "    add.u64 %rd_addr, %rd_X_row, %rd_j_off;").unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    ld.global.f32 %f_x, [%rd_addr];").unwrap();
+        writeln!(ptx, "    cvt.f64.f32 %fd_x, %f_x;").unwrap();
+    } else {
+        writeln!(ptx, "    ld.global.f64 %fd_x, [%rd_addr];").unwrap();
+    }
+    writeln!(ptx, "    max.f64 %fd_x, %fd_x, %fd_cmin;").unwrap();
+    writeln!(ptx, "    min.f64 %fd_x, %fd_x, %fd_cmax;").unwrap();
+    writeln!(ptx, "    sub.rn.f64 %fd_z, %fd_x, %fd_rmax;").unwrap();
+    emit_inline_exp_f64(ptx, "%fd_e", "%fd_z", &format!("{sfx}_s1"));
+    writeln!(ptx, "    add.rn.f64 %fd_lsum, %fd_lsum, %fd_e;").unwrap();
+    writeln!(ptx, "    add.u32 %r_j, %r_j, %r_ntid;").unwrap();
+    writeln!(ptx, "    bra L_sum_loop_{entry_name};").unwrap();
+    writeln!(ptx, "L_sum_done_{entry_name}:").unwrap();
+
+    writeln!(ptx, "    st.shared.f64 [%rd_smem_tid], %fd_lsum;").unwrap();
+    writeln!(ptx, "    bar.sync 0;").unwrap();
+    emit_smem_tree_reduce_f64(
+        ptx,
+        "%rd_smem_tid",
+        "%r_tid",
+        "%r_ntid",
+        "add.rn.f64",
+        &format!("{entry_name}_sum"),
+    );
+    writeln!(ptx, "    ld.shared.f64 %fd_rsum, [%rd_smem_base];").unwrap();
+
+    // Pass 3: Normalize P[r, j] = exp(x - row_max) / row_sum
+    writeln!(ptx, "    mov.u32 %r_j, %r_tid;").unwrap();
+    writeln!(ptx, "L_out_loop_{entry_name}:").unwrap();
+    writeln!(ptx, "    setp.lt.u32 %p_j, %r_j, %r_D;").unwrap();
+    writeln!(ptx, "    @!%p_j bra L_exit_{entry_name};").unwrap();
+    writeln!(ptx, "    cvt.u64.u32 %rd_j_off, %r_j;").unwrap();
+    writeln!(ptx, "    shl.b64 %rd_j_off, %rd_j_off, {shift};").unwrap();
+    writeln!(ptx, "    add.u64 %rd_addr, %rd_X_row, %rd_j_off;").unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    ld.global.f32 %f_x, [%rd_addr];").unwrap();
+        writeln!(ptx, "    cvt.f64.f32 %fd_x, %f_x;").unwrap();
+    } else {
+        writeln!(ptx, "    ld.global.f64 %fd_x, [%rd_addr];").unwrap();
+    }
+    writeln!(ptx, "    max.f64 %fd_x, %fd_x, %fd_cmin;").unwrap();
+    writeln!(ptx, "    min.f64 %fd_x, %fd_x, %fd_cmax;").unwrap();
+    writeln!(ptx, "    sub.rn.f64 %fd_z, %fd_x, %fd_rmax;").unwrap();
+    emit_inline_exp_f64(ptx, "%fd_e", "%fd_z", &format!("{sfx}_s2"));
+    writeln!(ptx, "    div.rn.f64 %fd_p, %fd_e, %fd_rsum;").unwrap();
+    writeln!(ptx, "    add.u64 %rd_addr, %rd_P_row, %rd_j_off;").unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    cvt.rn.f32.f64 %f_p, %fd_p;").unwrap();
+        writeln!(ptx, "    st.global.{ls_ty} [%rd_addr], %f_p;").unwrap();
+    } else {
+        writeln!(ptx, "    st.global.{ls_ty} [%rd_addr], %fd_p;").unwrap();
+    }
+    writeln!(ptx, "    add.u32 %r_j, %r_j, %r_ntid;").unwrap();
+    writeln!(ptx, "    bra L_out_loop_{entry_name};").unwrap();
+
+    writeln!(ptx, "L_exit_{entry_name}:").unwrap();
+    writeln!(ptx, "    ret;").unwrap();
+    writeln!(ptx, "}}\n").unwrap();
+}
+
+fn emit_softmax_bwd_kernel(ptx: &mut String, dtype: TensorDtype) {
+    let sfx = dtype.suffix();
+    let ls_ty = dtype.ld_st_ty();
+    let shift = dtype.byte_shift();
+    let entry_name = format!("tensor_softmax_bwd_{sfx}");
+
+    writeln!(
+        ptx,
+        "// @axiom.entry_sig {entry_name} params=[u32,u32,u64,u64,u64] ret=unit"
+    )
+    .unwrap();
+    writeln!(ptx, ".visible .entry {entry_name}(").unwrap();
+    writeln!(ptx, "    .param .u32 param_R,").unwrap();
+    writeln!(ptx, "    .param .u32 param_D,").unwrap();
+    writeln!(ptx, "    .param .u64 ptr_dP,").unwrap();
+    writeln!(ptx, "    .param .u64 ptr_P,").unwrap();
+    writeln!(ptx, "    .param .u64 ptr_dX").unwrap();
+    writeln!(ptx, ")").unwrap();
+    writeln!(ptx, "{{").unwrap();
+    writeln!(ptx, "    .shared .align 8 .f64 smem_red[256];").unwrap();
+    writeln!(ptx, "    .reg .pred %p_oob, %p_dz, %p_j;").unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b32  %r_R, %r_D, %r_row, %r_tid, %r_ntid, %r_j;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b64  %rd_pdP, %rd_pP, %rd_pdX, %rd_dP, %rd_P, %rd_dX;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b64  %rd_row_base, %rd_dP_row, %rd_P_row, %rd_dX_row, %rd_j_off, %rd_addr;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b64  %rd_smem_base, %rd_smem_tid;"
+    )
+    .unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    .reg .f32  %f_dp, %f_p, %f_dx;").unwrap();
+    }
+    writeln!(
+        ptx,
+        "    .reg .f64  %fd_dp, %fd_p, %fd_ldot, %fd_dot, %fd_dx;"
+    )
+    .unwrap();
+
+    writeln!(ptx, "    ld.param.u32 %r_R, [param_R];").unwrap();
+    writeln!(ptx, "    ld.param.u32 %r_D, [param_D];").unwrap();
+    writeln!(ptx, "    mov.u32 %r_row, %ctaid.x;").unwrap();
+    writeln!(ptx, "    setp.ge.u32 %p_oob, %r_row, %r_R;").unwrap();
+    writeln!(ptx, "    setp.eq.u32 %p_dz, %r_D, 0;").unwrap();
+    writeln!(ptx, "    or.pred %p_oob, %p_oob, %p_dz;").unwrap();
+    writeln!(ptx, "    @%p_oob bra L_exit_{entry_name};").unwrap();
+
+    writeln!(ptx, "    ld.param.u64 %rd_pdP, [ptr_dP];").unwrap();
+    writeln!(ptx, "    ld.param.u64 %rd_pP, [ptr_P];").unwrap();
+    writeln!(ptx, "    ld.param.u64 %rd_pdX, [ptr_dX];").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_dP, %rd_pdP;").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_P, %rd_pP;").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_dX, %rd_pdX;").unwrap();
+
+    writeln!(ptx, "    mov.u32 %r_tid, %tid.x;").unwrap();
+    writeln!(ptx, "    mov.u32 %r_ntid, %ntid.x;").unwrap();
+    writeln!(ptx, "    mul.wide.u32 %rd_row_base, %r_row, %r_D;").unwrap();
+    writeln!(ptx, "    shl.b64 %rd_row_base, %rd_row_base, {shift};").unwrap();
+    writeln!(ptx, "    add.u64 %rd_dP_row, %rd_dP, %rd_row_base;").unwrap();
+    writeln!(ptx, "    add.u64 %rd_P_row, %rd_P, %rd_row_base;").unwrap();
+    writeln!(ptx, "    add.u64 %rd_dX_row, %rd_dX, %rd_row_base;").unwrap();
+
+    // Pass 1: dot = sum_j(dP[r, j] * P[r, j]) in .f64
+    writeln!(ptx, "    mov.f64 %fd_ldot, {HEX_F64_ZERO};").unwrap();
+    writeln!(ptx, "    mov.u32 %r_j, %r_tid;").unwrap();
+    writeln!(ptx, "L_dot_loop_{entry_name}:").unwrap();
+    writeln!(ptx, "    setp.lt.u32 %p_j, %r_j, %r_D;").unwrap();
+    writeln!(ptx, "    @!%p_j bra L_dot_done_{entry_name};").unwrap();
+    writeln!(ptx, "    cvt.u64.u32 %rd_j_off, %r_j;").unwrap();
+    writeln!(ptx, "    shl.b64 %rd_j_off, %rd_j_off, {shift};").unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_dP_row, %rd_j_off;").unwrap();
+        writeln!(ptx, "    ld.global.f32 %f_dp, [%rd_addr];").unwrap();
+        writeln!(ptx, "    cvt.f64.f32 %fd_dp, %f_dp;").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_P_row, %rd_j_off;").unwrap();
+        writeln!(ptx, "    ld.global.f32 %f_p, [%rd_addr];").unwrap();
+        writeln!(ptx, "    cvt.f64.f32 %fd_p, %f_p;").unwrap();
+    } else {
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_dP_row, %rd_j_off;").unwrap();
+        writeln!(ptx, "    ld.global.f64 %fd_dp, [%rd_addr];").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_P_row, %rd_j_off;").unwrap();
+        writeln!(ptx, "    ld.global.f64 %fd_p, [%rd_addr];").unwrap();
+    }
+    writeln!(
+        ptx,
+        "    fma.rn.f64 %fd_ldot, %fd_dp, %fd_p, %fd_ldot;"
+    )
+    .unwrap();
+    writeln!(ptx, "    add.u32 %r_j, %r_j, %r_ntid;").unwrap();
+    writeln!(ptx, "    bra L_dot_loop_{entry_name};").unwrap();
+    writeln!(ptx, "L_dot_done_{entry_name}:").unwrap();
+
+    writeln!(ptx, "    mov.u64 %rd_smem_base, smem_red;").unwrap();
+    writeln!(ptx, "    mul.wide.u32 %rd_smem_tid, %r_tid, 8;").unwrap();
+    writeln!(
+        ptx,
+        "    add.u64 %rd_smem_tid, %rd_smem_base, %rd_smem_tid;"
+    )
+    .unwrap();
+    writeln!(ptx, "    st.shared.f64 [%rd_smem_tid], %fd_ldot;").unwrap();
+    writeln!(ptx, "    bar.sync 0;").unwrap();
+    emit_smem_tree_reduce_f64(
+        ptx,
+        "%rd_smem_tid",
+        "%r_tid",
+        "%r_ntid",
+        "add.rn.f64",
+        &entry_name,
+    );
+    writeln!(ptx, "    ld.shared.f64 %fd_dot, [%rd_smem_base];").unwrap();
+
+    // Pass 2: dX[r, j] = P[r, j] * (dP[r, j] - dot)
+    writeln!(ptx, "    mov.u32 %r_j, %r_tid;").unwrap();
+    writeln!(ptx, "L_out_loop_{entry_name}:").unwrap();
+    writeln!(ptx, "    setp.lt.u32 %p_j, %r_j, %r_D;").unwrap();
+    writeln!(ptx, "    @!%p_j bra L_exit_{entry_name};").unwrap();
+    writeln!(ptx, "    cvt.u64.u32 %rd_j_off, %r_j;").unwrap();
+    writeln!(ptx, "    shl.b64 %rd_j_off, %rd_j_off, {shift};").unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_dP_row, %rd_j_off;").unwrap();
+        writeln!(ptx, "    ld.global.f32 %f_dp, [%rd_addr];").unwrap();
+        writeln!(ptx, "    cvt.f64.f32 %fd_dp, %f_dp;").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_P_row, %rd_j_off;").unwrap();
+        writeln!(ptx, "    ld.global.f32 %f_p, [%rd_addr];").unwrap();
+        writeln!(ptx, "    cvt.f64.f32 %fd_p, %f_p;").unwrap();
+    } else {
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_dP_row, %rd_j_off;").unwrap();
+        writeln!(ptx, "    ld.global.f64 %fd_dp, [%rd_addr];").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_P_row, %rd_j_off;").unwrap();
+        writeln!(ptx, "    ld.global.f64 %fd_p, [%rd_addr];").unwrap();
+    }
+    writeln!(ptx, "    sub.rn.f64 %fd_dx, %fd_dp, %fd_dot;").unwrap();
+    writeln!(ptx, "    mul.rn.f64 %fd_dx, %fd_p, %fd_dx;").unwrap();
+    writeln!(ptx, "    add.u64 %rd_addr, %rd_dX_row, %rd_j_off;").unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    cvt.rn.f32.f64 %f_dx, %fd_dx;").unwrap();
+        writeln!(ptx, "    st.global.{ls_ty} [%rd_addr], %f_dx;").unwrap();
+    } else {
+        writeln!(ptx, "    st.global.{ls_ty} [%rd_addr], %fd_dx;").unwrap();
+    }
+    writeln!(ptx, "    add.u32 %r_j, %r_j, %r_ntid;").unwrap();
+    writeln!(ptx, "    bra L_out_loop_{entry_name};").unwrap();
+
+    writeln!(ptx, "L_exit_{entry_name}:").unwrap();
+    writeln!(ptx, "    ret;").unwrap();
+    writeln!(ptx, "}}\n").unwrap();
+}
+
+fn emit_swiglu_fwd_kernel(ptx: &mut String, dtype: TensorDtype) {
+    let sfx = dtype.suffix();
+    let ls_ty = dtype.ld_st_ty();
+    let shift = dtype.byte_shift();
+    let entry_name = format!("tensor_swiglu_fwd_{sfx}");
+
+    writeln!(
+        ptx,
+        "// @axiom.entry_sig {entry_name} params=[u32,u64,u64,u64] ret=unit"
+    )
+    .unwrap();
+    writeln!(ptx, ".visible .entry {entry_name}(").unwrap();
+    writeln!(ptx, "    .param .u32 param_N,").unwrap();
+    writeln!(ptx, "    .param .u64 ptr_gate,").unwrap();
+    writeln!(ptx, "    .param .u64 ptr_up,").unwrap();
+    writeln!(ptx, "    .param .u64 ptr_Y").unwrap();
+    writeln!(ptx, ")").unwrap();
+    writeln!(ptx, "{{").unwrap();
+    writeln!(ptx, "    .reg .pred %p_oob, %p_ge0;").unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b32  %r_N, %r_tid, %r_ntid, %r_bx, %r_idx;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b64  %rd_pG, %rd_pU, %rd_pY, %rd_G, %rd_U, %rd_Y, %rd_off, %rd_addr;"
+    )
+    .unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    .reg .f32  %f_g, %f_u, %f_y;").unwrap();
+    }
+    writeln!(
+        ptx,
+        "    .reg .f64  %fd_g, %fd_u, %fd_z0, %fd_one, %fd_na, %fd_e, %fd_den, %fd_num, %fd_sig, %fd_y;"
+    )
+    .unwrap();
+
+    writeln!(ptx, "    ld.param.u32 %r_N, [param_N];").unwrap();
+    writeln!(ptx, "    mov.u32 %r_tid, %tid.x;").unwrap();
+    writeln!(ptx, "    mov.u32 %r_ntid, %ntid.x;").unwrap();
+    writeln!(ptx, "    mov.u32 %r_bx, %ctaid.x;").unwrap();
+    writeln!(ptx, "    mad.lo.u32 %r_idx, %r_bx, %r_ntid, %r_tid;").unwrap();
+    writeln!(ptx, "    setp.ge.u32 %p_oob, %r_idx, %r_N;").unwrap();
+    writeln!(ptx, "    @%p_oob bra L_exit_{entry_name};").unwrap();
+
+    writeln!(ptx, "    ld.param.u64 %rd_pG, [ptr_gate];").unwrap();
+    writeln!(ptx, "    ld.param.u64 %rd_pU, [ptr_up];").unwrap();
+    writeln!(ptx, "    ld.param.u64 %rd_pY, [ptr_Y];").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_G, %rd_pG;").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_U, %rd_pU;").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_Y, %rd_pY;").unwrap();
+
+    writeln!(ptx, "    cvt.u64.u32 %rd_off, %r_idx;").unwrap();
+    writeln!(ptx, "    shl.b64 %rd_off, %rd_off, {shift};").unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_G, %rd_off;").unwrap();
+        writeln!(ptx, "    ld.global.f32 %f_g, [%rd_addr];").unwrap();
+        writeln!(ptx, "    cvt.f64.f32 %fd_g, %f_g;").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_U, %rd_off;").unwrap();
+        writeln!(ptx, "    ld.global.f32 %f_u, [%rd_addr];").unwrap();
+        writeln!(ptx, "    cvt.f64.f32 %fd_u, %f_u;").unwrap();
+    } else {
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_G, %rd_off;").unwrap();
+        writeln!(ptx, "    ld.global.f64 %fd_g, [%rd_addr];").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_U, %rd_off;").unwrap();
+        writeln!(ptx, "    ld.global.f64 %fd_u, [%rd_addr];").unwrap();
+    }
+
+    // Stable sigmoid via e = exp(-|g|) in .f64
+    writeln!(ptx, "    mov.f64 %fd_z0, {HEX_F64_ZERO};").unwrap();
+    writeln!(ptx, "    mov.f64 %fd_one, {HEX_F64_ONE};").unwrap();
+    writeln!(ptx, "    abs.f64 %fd_na, %fd_g;").unwrap();
+    writeln!(ptx, "    neg.f64 %fd_na, %fd_na;").unwrap();
+    emit_inline_exp_f64(ptx, "%fd_e", "%fd_na", &format!("{sfx}_sw_f"));
+    writeln!(ptx, "    add.rn.f64 %fd_den, %fd_one, %fd_e;").unwrap();
+    writeln!(ptx, "    setp.ge.f64 %p_ge0, %fd_g, %fd_z0;").unwrap();
+    writeln!(ptx, "    selp.f64 %fd_num, %fd_one, %fd_e, %p_ge0;").unwrap();
+    writeln!(ptx, "    div.rn.f64 %fd_sig, %fd_num, %fd_den;").unwrap();
+
+    writeln!(ptx, "    mul.rn.f64 %fd_y, %fd_g, %fd_sig;").unwrap();
+    writeln!(ptx, "    mul.rn.f64 %fd_y, %fd_y, %fd_u;").unwrap();
+    writeln!(ptx, "    add.u64 %rd_addr, %rd_Y, %rd_off;").unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    cvt.rn.f32.f64 %f_y, %fd_y;").unwrap();
+        writeln!(ptx, "    st.global.{ls_ty} [%rd_addr], %f_y;").unwrap();
+    } else {
+        writeln!(ptx, "    st.global.{ls_ty} [%rd_addr], %fd_y;").unwrap();
+    }
+
+    writeln!(ptx, "L_exit_{entry_name}:").unwrap();
+    writeln!(ptx, "    ret;").unwrap();
+    writeln!(ptx, "}}\n").unwrap();
+}
+
+fn emit_swiglu_bwd_kernel(ptx: &mut String, dtype: TensorDtype) {
+    let sfx = dtype.suffix();
+    let ls_ty = dtype.ld_st_ty();
+    let shift = dtype.byte_shift();
+    let entry_name = format!("tensor_swiglu_bwd_{sfx}");
+
+    writeln!(
+        ptx,
+        "// @axiom.entry_sig {entry_name} params=[u32,u64,u64,u64,u64,u64] ret=unit"
+    )
+    .unwrap();
+    writeln!(ptx, ".visible .entry {entry_name}(").unwrap();
+    writeln!(ptx, "    .param .u32 param_N,").unwrap();
+    writeln!(ptx, "    .param .u64 ptr_dY,").unwrap();
+    writeln!(ptx, "    .param .u64 ptr_gate,").unwrap();
+    writeln!(ptx, "    .param .u64 ptr_up,").unwrap();
+    writeln!(ptx, "    .param .u64 ptr_dGate,").unwrap();
+    writeln!(ptx, "    .param .u64 ptr_dUp").unwrap();
+    writeln!(ptx, ")").unwrap();
+    writeln!(ptx, "{{").unwrap();
+    writeln!(ptx, "    .reg .pred %p_oob, %p_ge0;").unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b32  %r_N, %r_tid, %r_ntid, %r_bx, %r_idx;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b64  %rd_pdY, %rd_pG, %rd_pU, %rd_pdG, %rd_pdU;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .b64  %rd_dY, %rd_G, %rd_U, %rd_dG, %rd_dU, %rd_off, %rd_addr;"
+    )
+    .unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    .reg .f32  %f_dy, %f_g, %f_u, %f_dg, %f_du;").unwrap();
+    }
+    writeln!(
+        ptx,
+        "    .reg .f64  %fd_dy, %fd_g, %fd_gc, %fd_u, %fd_z0, %fd_one, %fd_na, %fd_e;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .f64  %fd_den, %fd_num_s, %fd_num_om, %fd_sig, %fd_omsig;"
+    )
+    .unwrap();
+    writeln!(
+        ptx,
+        "    .reg .f64  %fd_silu, %fd_du, %fd_term, %fd_dsilu, %fd_dg, %fd_cmin, %fd_cmax;"
+    )
+    .unwrap();
+
+    writeln!(ptx, "    ld.param.u32 %r_N, [param_N];").unwrap();
+    writeln!(ptx, "    mov.u32 %r_tid, %tid.x;").unwrap();
+    writeln!(ptx, "    mov.u32 %r_ntid, %ntid.x;").unwrap();
+    writeln!(ptx, "    mov.u32 %r_bx, %ctaid.x;").unwrap();
+    writeln!(ptx, "    mad.lo.u32 %r_idx, %r_bx, %r_ntid, %r_tid;").unwrap();
+    writeln!(ptx, "    setp.ge.u32 %p_oob, %r_idx, %r_N;").unwrap();
+    writeln!(ptx, "    @%p_oob bra L_exit_{entry_name};").unwrap();
+
+    writeln!(ptx, "    ld.param.u64 %rd_pdY, [ptr_dY];").unwrap();
+    writeln!(ptx, "    ld.param.u64 %rd_pG, [ptr_gate];").unwrap();
+    writeln!(ptx, "    ld.param.u64 %rd_pU, [ptr_up];").unwrap();
+    writeln!(ptx, "    ld.param.u64 %rd_pdG, [ptr_dGate];").unwrap();
+    writeln!(ptx, "    ld.param.u64 %rd_pdU, [ptr_dUp];").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_dY, %rd_pdY;").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_G, %rd_pG;").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_U, %rd_pU;").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_dG, %rd_pdG;").unwrap();
+    writeln!(ptx, "    cvta.to.global.u64 %rd_dU, %rd_pdU;").unwrap();
+
+    writeln!(ptx, "    cvt.u64.u32 %rd_off, %r_idx;").unwrap();
+    writeln!(ptx, "    shl.b64 %rd_off, %rd_off, {shift};").unwrap();
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_dY, %rd_off;").unwrap();
+        writeln!(ptx, "    ld.global.f32 %f_dy, [%rd_addr];").unwrap();
+        writeln!(ptx, "    cvt.f64.f32 %fd_dy, %f_dy;").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_G, %rd_off;").unwrap();
+        writeln!(ptx, "    ld.global.f32 %f_g, [%rd_addr];").unwrap();
+        writeln!(ptx, "    cvt.f64.f32 %fd_g, %f_g;").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_U, %rd_off;").unwrap();
+        writeln!(ptx, "    ld.global.f32 %f_u, [%rd_addr];").unwrap();
+        writeln!(ptx, "    cvt.f64.f32 %fd_u, %f_u;").unwrap();
+    } else {
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_dY, %rd_off;").unwrap();
+        writeln!(ptx, "    ld.global.f64 %fd_dy, [%rd_addr];").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_G, %rd_off;").unwrap();
+        writeln!(ptx, "    ld.global.f64 %fd_g, [%rd_addr];").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_U, %rd_off;").unwrap();
+        writeln!(ptx, "    ld.global.f64 %fd_u, [%rd_addr];").unwrap();
+    }
+
+    // Stable sig and cancellation-free (1 - sig) via e = exp(-|g|)
+    writeln!(ptx, "    mov.f64 %fd_z0, {HEX_F64_ZERO};").unwrap();
+    writeln!(ptx, "    mov.f64 %fd_one, {HEX_F64_ONE};").unwrap();
+    writeln!(ptx, "    abs.f64 %fd_na, %fd_g;").unwrap();
+    writeln!(ptx, "    neg.f64 %fd_na, %fd_na;").unwrap();
+    emit_inline_exp_f64(ptx, "%fd_e", "%fd_na", &format!("{sfx}_sw_b"));
+    writeln!(ptx, "    add.rn.f64 %fd_den, %fd_one, %fd_e;").unwrap();
+    writeln!(ptx, "    setp.ge.f64 %p_ge0, %fd_g, %fd_z0;").unwrap();
+    writeln!(ptx, "    selp.f64 %fd_num_s, %fd_one, %fd_e, %p_ge0;").unwrap();
+    writeln!(ptx, "    selp.f64 %fd_num_om, %fd_e, %fd_one, %p_ge0;").unwrap();
+    writeln!(ptx, "    div.rn.f64 %fd_sig, %fd_num_s, %fd_den;").unwrap();
+    writeln!(ptx, "    div.rn.f64 %fd_omsig, %fd_num_om, %fd_den;").unwrap();
+
+    // dUp = dY * (g * sig)
+    writeln!(ptx, "    mul.rn.f64 %fd_silu, %fd_g, %fd_sig;").unwrap();
+    writeln!(ptx, "    mul.rn.f64 %fd_du, %fd_dy, %fd_silu;").unwrap();
+
+    // dGate = (dY * up) * sig * (1 + g * (1 - sig)) with finite g clamp so 0 * (-Inf) never occurs
+    writeln!(ptx, "    mov.f64 %fd_cmin, {HEX_F64_CLAMP_NEG_1E150};").unwrap();
+    writeln!(ptx, "    mov.f64 %fd_cmax, {HEX_F64_CLAMP_POS_1E150};").unwrap();
+    writeln!(ptx, "    max.f64 %fd_gc, %fd_g, %fd_cmin;").unwrap();
+    writeln!(ptx, "    min.f64 %fd_gc, %fd_gc, %fd_cmax;").unwrap();
+    writeln!(
+        ptx,
+        "    fma.rn.f64 %fd_term, %fd_gc, %fd_omsig, %fd_one;"
+    )
+    .unwrap();
+    writeln!(ptx, "    mul.rn.f64 %fd_dsilu, %fd_sig, %fd_term;").unwrap();
+    writeln!(ptx, "    mul.rn.f64 %fd_dg, %fd_dy, %fd_u;").unwrap();
+    writeln!(ptx, "    mul.rn.f64 %fd_dg, %fd_dg, %fd_dsilu;").unwrap();
+
+    if dtype == TensorDtype::F32 {
+        writeln!(ptx, "    cvt.rn.f32.f64 %f_dg, %fd_dg;").unwrap();
+        writeln!(ptx, "    cvt.rn.f32.f64 %f_du, %fd_du;").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_dG, %rd_off;").unwrap();
+        writeln!(ptx, "    st.global.{ls_ty} [%rd_addr], %f_dg;").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_dU, %rd_off;").unwrap();
+        writeln!(ptx, "    st.global.{ls_ty} [%rd_addr], %f_du;").unwrap();
+    } else {
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_dG, %rd_off;").unwrap();
+        writeln!(ptx, "    st.global.{ls_ty} [%rd_addr], %fd_dg;").unwrap();
+        writeln!(ptx, "    add.u64 %rd_addr, %rd_dU, %rd_off;").unwrap();
+        writeln!(ptx, "    st.global.{ls_ty} [%rd_addr], %fd_du;").unwrap();
+    }
+
+    writeln!(ptx, "L_exit_{entry_name}:").unwrap();
+    writeln!(ptx, "    ret;").unwrap();
+    writeln!(ptx, "}}\n").unwrap();
+}
+
+fn emit_all_tensor_ptx_entries(ptx: &mut String) {
+    for dtype in [TensorDtype::F32, TensorDtype::F64] {
+        emit_matmul_kernel(ptx, MatmulVariant::Fwd, dtype);
+        emit_matmul_kernel(ptx, MatmulVariant::BwdDa, dtype);
+        emit_matmul_kernel(ptx, MatmulVariant::BwdDb, dtype);
+        emit_rmsnorm_fwd_kernel(ptx, dtype);
+        emit_rmsnorm_bwd_dx_kernel(ptx, dtype);
+        emit_rmsnorm_bwd_dw_kernel(ptx, dtype);
+        emit_softmax_fwd_kernel(ptx, dtype);
+        emit_softmax_bwd_kernel(ptx, dtype);
+        emit_swiglu_fwd_kernel(ptx, dtype);
+        emit_swiglu_bwd_kernel(ptx, dtype);
+    }
+}
+
+/// Compiles the standalone NVIDIA CUDA `sm_86` PTX ISA 8.0 tensor forward+backward library
+/// containing all 20 `.visible .entry` kernels (`f32` and `f64` variants across `matmul`,
+/// `rmsnorm`, `softmax`, and `swiglu`).
+pub fn compile_cuda_tensor_ptx_library() -> String {
+    let mut ptx = String::with_capacity(64 * 1024);
+    emit_tensor_ptx_header(&mut ptx);
+    emit_all_tensor_ptx_entries(&mut ptx);
+    ptx
+}
+
+/// Appends all 20 `.visible .entry` CUDA `sm_86` tensor forward+backward kernels onto `base_ptx`
+/// without duplicating `.version` / `.target` / `.address_size` module header directives, so
+/// verified `.axiom` `cuda_ptx` modules and standard N-D tensor kernels share one `CUmodule`.
+pub fn append_tensor_ptx_kernels(base_ptx: &str) -> String {
+    if base_ptx.contains(".visible .entry tensor_matmul_tiled_f32(") {
+        return base_ptx.to_string();
+    }
+    let trimmed = base_ptx.trim();
+    if trimmed.is_empty() || !trimmed.contains(".version ") {
+        let mut ptx = String::with_capacity(base_ptx.len() + 64 * 1024);
+        emit_tensor_ptx_header(&mut ptx);
+        if !trimmed.is_empty() {
+            ptx.push_str(trimmed);
+            ptx.push_str("\n\n");
+        }
+        emit_all_tensor_ptx_entries(&mut ptx);
+        return ptx;
+    }
+
+    let mut combined = String::with_capacity(base_ptx.len() + 64 * 1024);
+    combined.push_str(base_ptx.trim_end());
+    combined.push_str("\n\n// --- AXIOM v2.5.0 Shared-Memory Tiled Tensor PTX Kernels ---\n\n");
+    emit_all_tensor_ptx_entries(&mut combined);
+    combined
+}

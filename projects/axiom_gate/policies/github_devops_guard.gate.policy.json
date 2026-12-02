@@ -1,0 +1,77 @@
+{
+  "schema_version": "axiom-gate/v1",
+  "tool_name": "github_devops_guard",
+  "pack_tier": "pro_github",
+  "description": "Post GitHub issue/PR comments guarded by host-pinned size bounds, credential scanning, and redacted jailed repo context",
+  "entry_function": "post_guarded_issue_comment",
+  "module_path": "../tools/pro_github/github_devops_guard.axiom",
+  "trust_manifest_path": "github_devops_guard.trust.jsonld",
+  "pcc_bundle_path": "github_devops_guard.pcc.json",
+  "module_blake3": "blake3:137a6f786ebcd3fab4a65ba81009a7751ee027ba76c2d2ff3ce2d275d640e84c",
+  "manifest_id": "axiom_gate_github_devops_guard_137a6f786ebcd3fa",
+  "execution_backend": "wasm",
+  "fuel_limit": 50000000,
+  "rate_limit_per_minute": 60,
+  "sandbox": {
+    "allow_dirs": [
+      "../data"
+    ],
+    "allow_hosts": [],
+    "allow_routes": [
+      {
+        "scheme": "https",
+        "method": "POST",
+        "host_port": "api.github.com:443",
+        "path_prefix": "/repos/"
+      }
+    ],
+    "block_private_ips": true,
+    "secret_bindings": [
+      {
+        "scheme": "https",
+        "host_port": "api.github.com:443",
+        "path_prefix": "/repos/",
+        "header_name": "Authorization",
+        "env_var": "GITHUB_TOKEN",
+        "value_prefix": "Bearer "
+      }
+    ]
+  },
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "api_url": {
+        "type": "string"
+      },
+      "comment_body": {
+        "type": "string"
+      },
+      "issue_num": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "repo_file_path": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_file_path",
+      "api_url",
+      "issue_num",
+      "comment_body"
+    ],
+    "type": "object"
+  },
+  "arg_mapping": [
+    "repo_file_path",
+    "api_url",
+    "issue_num",
+    "comment_body",
+    "max_body_bytes"
+  ],
+  "pinned_args": {
+    "max_body_bytes": 4096
+  },
+  "signer_public_key": "ed25519:7d1f2eeda04dcad42460262c125586c242432c2050139e76e62034dafeb52f4d",
+  "signature": "ed25519:c6d02858e13ee994aa4c529e932bb27592a63aeb1c63dcc09ada074dfdabd21d40b4ab98d3e1426c0a0eda3ac3da56e122795a1c1d662bc539d7327af3b2fb01"
+}

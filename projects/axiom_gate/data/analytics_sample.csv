@@ -1,0 +1,7 @@
+order_id,customer_email,card_number,amount_usd,status,notes
+ORD-1001,alice@example.com,4111111111111111,42.50,paid,standard checkout ref sk_live_DEMO12345
+ORD-1002,bob.smith@example.org,4242424242424242,128.00,paid,express delivery
+ORD-1003,carol.lee@example.net,5500000000000004,19.99,refund_requested,duplicate charge inquiry
+ORD-1004,dave.patel@example.com,4000000000000002,249.00,paid,enterprise tier renewal
+ORD-1005,eve.chen@example.org,5105105105105100,75.25,paid,promo applied
+ORD-1006,frank.diaz@example.net,4012888888881881,310.00,settled,quarterly batch invoice

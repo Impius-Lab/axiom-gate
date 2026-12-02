@@ -1,0 +1,36 @@
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    required:
+      - policyDir
+    properties:
+      policyDir:
+        type: string
+        description: Directory containing signed *.gate.policy.json policy bundles
+      ledgerPath:
+        type: string
+        description: Optional path to append-only BLAKE3 + Ed25519 audit_ledger.jsonl
+      licenseToken:
+        type: string
+        description: Optional offline Ed25519 GATE-PRO-V1 Pro license token (Core 4 tools require no license)
+  commandFunction: |-
+    (config) => {
+      const args = [
+        "-y",
+        "@impius-lab/axiom-gate",
+        "mcp-serve",
+        "--transport",
+        "stdio",
+        "--policy-dir",
+        config.policyDir
+      ];
+      if (config.ledgerPath) {
+        args.push("--ledger", config.ledgerPath);
+      }
+      const env = {};
+      if (config.licenseToken) {
+        env.AXIOM_GATE_LICENSE = config.licenseToken;
+      }
+      return { command: "npx", args, env };
+    }

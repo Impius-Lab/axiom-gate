@@ -1,0 +1,35 @@
+{
+  "prop_vec_reverse_in_place_fbip_invariants": [
+    [[]],
+    [[42]],
+    [[1, 2]],
+    [[10, 20, 30, 40, 50]]
+  ],
+  "prop_vec_filter_ge_and_append_conservation": [
+    [[], [], 0],
+    [[5, 10, 15, 20], [1, 2], 12],
+    [[100, 200], [], 250]
+  ],
+  "prop_vec_dedup_sorted_idempotent": [
+    [0, 0, 0, 0],
+    [10, 0, 2, 0],
+    [5, 1, 1, 1]
+  ],
+  "prop_str_trim_idempotent_and_count_bound": [
+    [""],
+    ["   \t\r\n  "],
+    ["  axiom_v70  "],
+    ["  café \n"]
+  ],
+  "prop_str_json_u64_and_kv_roundtrip": [
+    [0],
+    [1],
+    [42],
+    [18446744073709551615]
+  ],
+  "prop_str_validate_path_segment_rejects_traversal": [
+    [""],
+    ["secret.txt"],
+    ["nested/file.log"]
+  ]
+}

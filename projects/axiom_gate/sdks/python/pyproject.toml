@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "axiom-gate"
+version = "0.1.0"
+description = "Zero-dependency Python SDK, CLI launcher & LLM framework adapters for AXIOM Gate (Proof-Carrying AI Agent Tool Firewall)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Houssem Aguentil", email = "2aghous94@gmail.com" }]
+keywords = ["ai-agents", "mcp", "security", "firewall", "wasm", "proof-carrying-code", "axiom-gate"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: Software Development :: Libraries",
+]
+dependencies = []
+
+[project.scripts]
+axiom-gate = "axiom_gate.cli:main"
+
+[project.urls]
+Homepage = "https://axiom-gate.dev"
+Repository = "https://github.com/Impius-Lab/axiom-gate"
+Issues = "https://github.com/Impius-Lab/axiom-gate/issues"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["axiom_gate*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

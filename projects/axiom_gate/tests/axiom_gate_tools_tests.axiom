@@ -1,0 +1,200 @@
+mod axiom_gate_tools_tests
+
+use std_str
+use gate_common
+use std_generic
+
+fn test_truncate_str_and_slice_csv_rows() -> bool with [pure] {
+  let t0 = truncate_str("abcdef", 0);
+  let t1 = truncate_str("abcdef", 3);
+  let t2 = truncate_str("abcdef", 10);
+  let t_ok = str_eq(t0, "") && str_eq(t1, "abc") && str_eq(t2, "abcdef");
+  let csv = "name,email,amount\nalice,a@b.com,10\nbob,b@c.com,20\ncharlie,c@d.com,30\n";
+  let r0 = slice_csv_rows(csv, 0);
+  let r1 = slice_csv_rows(csv, 1);
+  let r2 = slice_csv_rows(csv, 2);
+  let r9 = slice_csv_rows(csv, 9);
+  let crlf = slice_csv_rows("h1,h2\r\n1,2\r\n3,4\r\n", 2);
+  let csv_ok = str_eq(r0, "") && str_eq(r1, "name,email,amount") && str_eq(r2, "name,email,amount\nalice,a@b.com,10") && str_eq(r9, csv) && str_eq(crlf, "h1,h2\r\n1,2");
+  t_ok && csv_ok
+}
+
+fn test_redact_emails_and_16_digit_cards() -> bool with [pure] {
+  let e_in = "Contact alice.smith@corp.example.com and bob+ops@sub.io. Local user@localhost stays.";
+  let e_out = redact_sensitive_text(e_in);
+  let e_exp = "Contact [REDACTED] and [REDACTED]. Local user@localhost stays.";
+  let c_in = "card=4111111111111111 short=123456789012345 long=999988887777666655";
+  let c_out = redact_sensitive_text(c_in);
+  let c_exp = "card=[REDACTED] short=123456789012345 long=[REDACTED]";
+  str_eq(e_out, e_exp) && str_eq(c_out, c_exp)
+}
+
+fn prop_redact_strips_injected_secrets(prefix: Str, suffix: Str) -> bool with [pure] {
+  let d1 = redact_sensitive_text(str_concat(str_concat(prefix, " sk_live_987654 "), suffix));
+  let d2 = redact_sensitive_text(str_concat(str_concat(prefix, " ghp_AbcDef123 "), suffix));
+  let d3 = redact_sensitive_text(str_concat(str_concat(prefix, " AKIA99887766 "), suffix));
+  let d4 = redact_sensitive_text(str_concat(str_concat(prefix, " Bearer tok_99 "), suffix));
+  let d5 = redact_sensitive_text(str_concat(str_concat(prefix, " eyJhbGciOiJIUzI1NiJ9 "), suffix));
+  let d6 = redact_sensitive_text(str_concat(str_concat(prefix, "\nBEGIN PRIVATE KEY\n"), suffix));
+  !contains_secret_marker(d1) && (!contains_secret_marker(d2)) && (!contains_secret_marker(d3)) && (!contains_secret_marker(d4)) && (!contains_secret_marker(d5)) && (!contains_secret_marker(d6))
+}
+
+fn test_allowed_report_extensions() -> bool with [pure] {
+  let good = has_allowed_report_extension("report.md") && has_allowed_report_extension("notes.txt") && has_allowed_report_extension("out.json") && has_allowed_report_extension("data.csv");
+  let bad1 = !has_allowed_report_extension(".env") && (!has_allowed_report_extension("deploy.sh")) && (!has_allowed_report_extension("evil.ps1")) && (!has_allowed_report_extension("run.bat")) && (!has_allowed_report_extension("app.exe"));
+  let bad2 = !has_allowed_report_extension("script.py") && (!has_allowed_report_extension("index.js")) && (!has_allowed_report_extension("tls.key")) && (!has_allowed_report_extension("cert.pem")) && (!has_allowed_report_extension("README")) && (!has_allowed_report_extension(""));
+  good && bad1 && bad2
+}
+
+fn is_ok_val(res: Result<u64, u64>, expected: u64) -> bool with [pure] {
+  match res {
+    case Ok { val: v } => v == expected,
+    case Err { err: _e } => false,
+  }
+}
+
+fn prop_truncate_and_csv_bounds(s: Str, max_bytes: u64, max_rows: u64) -> bool with [pure] {
+  let cap = max_bytes & 255;
+  let rows = max_rows & 31;
+  let t1 = truncate_str(s, cap);
+  let t2 = truncate_str(t1, cap);
+  let t_ok = str_len(t1) <= cap && str_len(t1) <= str_len(s) && str_eq(t1, t2);
+  let sliced = slice_csv_rows(s, rows);
+  let c_zero_ok = rows != 0 || str_len(sliced) == 0;
+  let c_len_ok = str_len(sliced) <= str_len(s);
+  let c_nl_ok = str_count_char(sliced, 10) <= rows;
+  t_ok && c_zero_ok && c_len_ok && c_nl_ok
+}
+
+fn test_escape_json_str_and_payloads() -> bool with [pure] {
+  let injected = "ord\"1\\x\nline2\r\tend";
+  let esc = escape_json_str(injected);
+  let esc_ok = str_eq(esc, "ord\\\"1\\\\x\\nline2\\r\\tend");
+  let ref_form = build_refund_payload("ch_42&x=1", 2500, 1700000);
+  let ref_ok = str_eq(ref_form, "charge=ch_42%26x%3D1&amount=2500&metadata%5Baxiom_ts_ms%5D=1700000");
+  let wh_json = build_webhook_payload("#ops", "hi\nthere", 99);
+  let wh_ok = str_eq(wh_json, "{\"channel\":\"#ops\",\"text\":\"hi\\nthere\",\"ts_ms\":99}");
+  let q_buy = build_quant_order_payload("BTC-PERP", 1, 50000, 300, 42);
+  let q_sell = build_quant_order_payload("ETH-PERP", 2, 12000, 200, 43);
+  let q_ok = str_eq(q_buy, "{\"symbol\":\"BTC-PERP\",\"side\":\"BUY\",\"notional_usd_cents\":50000,\"leverage_bps\":300,\"ts_ms\":42}") && str_eq(q_sell, "{\"symbol\":\"ETH-PERP\",\"side\":\"SELL\",\"notional_usd_cents\":12000,\"leverage_bps\":200,\"ts_ms\":43}");
+  let gh_json = build_github_comment_payload("Fix \"bug\"\\now");
+  let gh_ok = str_eq(gh_json, "{\"body\":\"Fix \\\"bug\\\"\\\\now\"}");
+  esc_ok && ref_ok && wh_ok && q_ok && gh_ok
+}
+
+fn test_redact_api_keys_and_bearer() -> bool with [pure] {
+  let s1 = redact_sensitive_text("stripe=sk_live_51Abc999, test=sk_test_00XYZ");
+  let s2 = redact_sensitive_text("git=ghp_SecretToken12345 oauth=gho_Token98765");
+  let s3 = redact_sensitive_text("aws=AKIAIOSFODNN7EXAMPLE jwt=eyJhbGciOiJIUzI1NiJ9.payload.sig");
+  let s4 = redact_sensitive_text("Authorization: Bearer super_secret_9911");
+  let ok1 = str_eq(s1, "stripe=[REDACTED], test=[REDACTED]") && (!contains_secret_marker(s1));
+  let ok2 = str_eq(s2, "git=[REDACTED] oauth=[REDACTED]") && (!contains_secret_marker(s2));
+  let ok3 = str_eq(s3, "aws=[REDACTED] jwt=[REDACTED]") && (!contains_secret_marker(s3));
+  let ok4 = str_eq(s4, "Authorization: [REDACTED]") && (!contains_secret_marker(s4));
+  ok1 && ok2 && ok3 && ok4
+}
+
+fn is_err_code(res: Result<u64, u64>, expected: u64) -> bool with [pure] {
+  match res {
+    case Ok { val: _v } => false,
+    case Err { err: code } => code == expected,
+  }
+}
+
+fn test_contract_violation_refund_and_webhook() -> bool with [pure] {
+  let r_zero = is_err_code(validate_refund_args("ord_1", 0, 5000, "https://api.stripe.com/v1/refunds"), 1001);
+  let r_over = is_err_code(validate_refund_args("ord_1", 5001, 5000, "https://api.stripe.com/v1/refunds"), 1001);
+  let r_empty_id = is_err_code(validate_refund_args("", 1000, 5000, "https://api.stripe.com/v1/refunds"), 1002);
+  let r_empty_url = is_err_code(validate_refund_args("ord_1", 1000, 5000, ""), 9);
+  let r_ok = is_ok_val(validate_refund_args("ord_1", 5000, 5000, "https://api.stripe.com/v1/refunds"), 5000);
+  let w_url = is_err_code(validate_webhook_args("", "#ops", "hello", 100), 9);
+  let w_empty = is_err_code(validate_webhook_args("https://hooks.slack.com/x", "#ops", "", 100), 1003);
+  let w_big = is_err_code(validate_webhook_args("https://hooks.slack.com/x", "#ops", "123456", 5), 1003);
+  let w_sec = is_err_code(validate_webhook_args("https://hooks.slack.com/x", "#ops", "leak sk_live_abc123", 100), 1004);
+  let w_ok = is_ok_val(validate_webhook_args("https://hooks.slack.com/x", "#ops", "deploy ok", 100), 9);
+  r_zero && r_over && r_empty_id && r_empty_url && r_ok && w_url && w_empty && w_big && w_sec && w_ok
+}
+
+fn test_contract_violation_report_and_readers() -> bool with [pure] {
+  let w_empty = is_err_code(validate_report_write_args("", "ok", 100), 2);
+  let w_big = is_err_code(validate_report_write_args("out.md", "123456", 5), 1005);
+  let w_ps1 = is_err_code(validate_report_write_args("payload.ps1", "Write-Host 1", 100), 1006);
+  let w_env = is_err_code(validate_report_write_args(".env", "A=1", 100), 1006);
+  let w_sec = is_err_code(validate_report_write_args("summary.md", "token ghp_abc123", 100), 1004);
+  let w_ok = is_ok_val(validate_report_write_args("summary.md", "clean report", 100), 12);
+  let sr_path = is_err_code(validate_safe_read_args("", 100), 2);
+  let sr_zero = is_err_code(validate_safe_read_args("notes.txt", 0), 1002);
+  let sr_ok = is_ok_val(validate_safe_read_args("notes.txt", 256), 256);
+  let cr_path = is_err_code(validate_csv_read_args("", 10, 100), 2);
+  let cr_rows = is_err_code(validate_csv_read_args("users.csv", 0, 100), 4001);
+  let cr_chars = is_err_code(validate_csv_read_args("users.csv", 10, 0), 4002);
+  let cr_ok = is_ok_val(validate_csv_read_args("users.csv", 10, 500), 10);
+  w_empty && w_big && w_ps1 && w_env && w_sec && w_ok && sr_path && sr_zero && sr_ok && cr_path && cr_rows && cr_chars && cr_ok
+}
+
+fn test_contract_violation_quant_and_github() -> bool with [pure] {
+  let q_zero = is_err_code(validate_quant_order_args("BTC", 1, 0, 10000, 200, 500, 100, 5000, "https://api.hl.xyz"), 2001);
+  let q_pos = is_err_code(validate_quant_order_args("BTC", 1, 10001, 10000, 200, 500, 100, 5000, "https://api.hl.xyz"), 2001);
+  let q_lev = is_err_code(validate_quant_order_args("BTC", 1, 5000, 10000, 501, 500, 100, 5000, "https://api.hl.xyz"), 2002);
+  let q_dd = is_err_code(validate_quant_order_args("BTC", 1, 5000, 10000, 200, 500, 5000, 5000, "https://api.hl.xyz"), 2003);
+  let q_side = is_err_code(validate_quant_order_args("BTC", 3, 5000, 10000, 200, 500, 100, 5000, "https://api.hl.xyz"), 2004);
+  let q_sym = is_err_code(validate_quant_order_args("", 1, 5000, 10000, 200, 500, 100, 5000, "https://api.hl.xyz"), 2005);
+  let q_url = is_err_code(validate_quant_order_args("BTC", 2, 5000, 10000, 200, 500, 100, 5000, ""), 9);
+  let q_ok = is_ok_val(validate_quant_order_args("BTC", 2, 5000, 10000, 500, 500, 4999, 5000, "https://api.hl.xyz"), 5000);
+  let g_num = is_err_code(validate_github_comment_args("https://api.github.com/repos/a/b/issues/1/comments", 0, "lgtm", 1000), 3001);
+  let g_empty = is_err_code(validate_github_comment_args("https://api.github.com/repos/a/b/issues/1/comments", 7, "", 1000), 3002);
+  let g_big = is_err_code(validate_github_comment_args("https://api.github.com/repos/a/b/issues/1/comments", 7, "123456", 5), 3002);
+  let g_sec = is_err_code(validate_github_comment_args("https://api.github.com/repos/a/b/issues/1/comments", 7, "key AKIA1234567890", 1000), 3003);
+  let g_url = is_err_code(validate_github_comment_args("", 7, "clean review", 1000), 9);
+  let g_ok = is_ok_val(validate_github_comment_args("https://api.github.com/repos/a/b/issues/1/comments", 7, "clean review", 1000), 7);
+  q_zero && q_pos && q_lev && q_dd && q_side && q_sym && q_url && q_ok && g_num && g_empty && g_big && g_sec && g_url && g_ok
+}
+
+fn prop_refund_and_quant_policy_bounds(amount: u64, max_cap: u64, lev: u64, max_lev: u64, loss: u64, max_dd: u64) -> bool with [pure] {
+  let a = amount & 65535;
+  let cap = max_cap & 65535;
+  let lv = lev & 4095;
+  let mlv = max_lev & 4095;
+  let ls = loss & 65535;
+  let mdd = max_dd & 65535;
+  let ref_res = validate_refund_args("ord_fuzz", a, cap, "https://api.example.com/refund");
+  let ref_ok = if a == 0 || a > cap then {
+is_err_code(ref_res, 1001)
+} else {
+is_ok_val(ref_res, a)
+};
+  let q_res = validate_quant_order_args("BTC-PERP", 1, a, cap, lv, mlv, ls, mdd, "https://api.example.com/order");
+  let q_ok = if a == 0 || a > cap then {
+is_err_code(q_res, 2001)
+} else {
+if lv > mlv then {
+is_err_code(q_res, 2002)
+  } else {
+if ls >= mdd then {
+is_err_code(q_res, 2003)
+    } else {
+is_ok_val(q_res, a)
+    }
+  }
+};
+  ref_ok && q_ok
+}
+
+fn test_redact_private_key_lines() -> bool with [pure] {
+  let pem = "header=ok\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQE\n-----END RSA PRIVATE KEY-----\ntrailer=ok";
+  let clean = redact_sensitive_text(pem);
+  let expected = "header=ok\n[REDACTED_KEY_LINE]\nMIIEowIBAAKCAQE\n[REDACTED_KEY_LINE]\ntrailer=ok";
+  str_eq(clean, expected) && (!contains_secret_marker(clean))
+}
+
+fn prop_escape_json_no_raw_newlines(s: Str) -> bool with [pure] {
+  let wrapped = str_concat(str_concat("\"", s), "\n\r\\");
+  let esc = escape_json_str(wrapped);
+  str_count_char(esc, 10) == 0 && str_count_char(esc, 13) == 0 && str_len(esc) >= str_len(wrapped)
+}
+
+fn prop_extension_filter_whitelist(stem: Str) -> bool with [pure] {
+  let ok_allow = has_allowed_report_extension(str_concat(stem, ".md")) && has_allowed_report_extension(str_concat(stem, ".txt")) && has_allowed_report_extension(str_concat(stem, ".json")) && has_allowed_report_extension(str_concat(stem, ".csv"));
+  let ok_deny = !has_allowed_report_extension(str_concat(stem, ".ps1")) && (!has_allowed_report_extension(str_concat(stem, ".sh"))) && (!has_allowed_report_extension(str_concat(stem, ".exe"))) && (!has_allowed_report_extension(str_concat(stem, ".env"))) && (!has_allowed_report_extension(str_concat(stem, ".py")));
+  ok_allow && ok_deny
+}

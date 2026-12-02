@@ -1,0 +1,300 @@
+mod std_slices_and_search_tests
+
+use axiom_std
+
+fn test_option_f64_dot_wrapper_match() -> bool with [pure] {
+  let hit = SomeF64 { val: 2.5 };
+  let empty = NoneF64;
+  let ok_hit = match hit {
+  case NoneF64 => false,
+  case SomeF64 { val: v } => v == 2.5,
+};
+  let ok_empty = match empty {
+  case NoneF64 => true,
+  case SomeF64 { val: _ } => false,
+};
+  ok_hit && ok_empty
+}
+
+fn test_option_u64_search_result_match() -> bool with [pure]
+  ens ret == true {
+  let hit = Some { val: 5 };
+  let miss = None;
+  let ok_hit = match hit {
+  case None => false,
+  case Some { val: idx } => idx == 5,
+};
+  let ok_miss = match miss {
+  case None => true,
+  case Some { val: _ } => false,
+};
+  ok_hit && ok_miss
+}
+
+fn prop_slice_prefix_sum_matches_total(src: &[u64], out: &mut [u64]) -> bool with [mem]
+  req slice_len(src) == slice_len(out) {
+  let n = slice_len(src);
+  let ret_sum = slice_prefix_sum_u64(src, out);
+  let full_sum = slice_sum_u64(src);
+  if n == 0 then {
+ret_sum == 0 && full_sum == 0
+  } else {
+ret_sum == full_sum && slice_get_u64(out, 0) == slice_get_u64(src, 0) && slice_get_u64(out, n - 1) == full_sum
+  }
+}
+
+fn prop_slice_binary_search_miss_above_max(xs: &[u64]) -> bool with [div]
+  req slice_is_sorted_u64(xs) {
+  let n = slice_len(xs);
+  if n == 0 then {
+match slice_binary_search_u64(xs, 99) {
+      case None => true,
+      case Some { val: _ } => false,
+    }
+  } else {
+    let hi_val = slice_get_u64(xs, n - 1);
+    if hi_val < 18446744073709551614 then {
+match slice_binary_search_u64(xs, hi_val + 1) {
+        case None => true,
+        case Some { val: _ } => false,
+      }
+    } else {
+true
+    }
+  }
+}
+
+fn prop_slice_axpy_elementwise_check(a: &[f64], b: &[f64], alpha: f64, out: &mut [f64]) -> bool with [mem]
+  req slice_len(a) == slice_len(out)
+  req slice_len(b) == slice_len(out)
+  req -100.0 <= alpha
+  req alpha <= 100.0 {
+  let n = slice_axpy_f64(a, b, alpha, out);
+  if n == 0 then {
+true
+  } else {
+    let va = min_f64(max_f64(slice_get_f64(a, 0), -1000000.0), 1000000.0);
+    let vb = min_f64(max_f64(slice_get_f64(b, 0), -1000000.0), 1000000.0);
+    let expected = alpha * va + vb;
+    let actual = slice_get_f64(out, 0);
+    let diff = if actual >= expected then {
+actual - expected
+} else {
+expected - actual
+};
+    n == slice_len(out) && diff <= 0.001
+  }
+}
+
+fn prop_slice_sum_u64_empty_and_singleton(xs: &[u64]) -> bool with [pure] {
+  let n = slice_len(xs);
+  let s = slice_sum_u64(xs);
+  if n == 0 then {
+s == 0
+  } else {
+if n == 1 then {
+s == slice_get_u64(xs, 0)
+    } else {
+s == slice_sum_u64(xs)
+    }
+  }
+}
+
+fn prop_slice_axpy_zero_alpha_identity(a: &[f64], b: &[f64], out: &mut [f64]) -> bool with [mem]
+  req slice_len(a) == slice_len(out)
+  req slice_len(b) == slice_len(out) {
+  let n = slice_axpy_f64(a, b, 0.0, out);
+  if n == 0 then {
+true
+  } else {
+    let vb = min_f64(max_f64(slice_get_f64(b, 0), -1000000.0), 1000000.0);
+    let out0 = slice_get_f64(out, 0);
+    let diff = if out0 >= vb then {
+out0 - vb
+} else {
+vb - out0
+};
+    diff <= 0.000001
+  }
+}
+
+fn prop_slice_prefix_sum_step_difference(src: &[u64], out: &mut [u64], idx: u64) -> bool with [mem]
+  req slice_len(src) == slice_len(out) {
+  let n = slice_len(src);
+  let _total = slice_prefix_sum_u64(src, out);
+  if n <= 1 then {
+true
+  } else {
+    let k = if idx > 0 && idx < n then {
+idx
+} else {
+n - 1
+};
+    slice_get_u64(out, k) - slice_get_u64(out, k - 1) == slice_get_u64(src, k)
+  }
+}
+
+fn prop_slice_max_i64_upper_bound(xs: &[i64], probe: u64) -> bool with [pure] {
+  let n = slice_len(xs);
+  match slice_max_i64(xs) {
+    case NoneI64 => n == 0,
+    case SomeI64 { val: m } => if n == 0 then {
+false
+    } else {
+      let idx = if probe < n then {
+probe
+} else {
+0
+};
+      m >= slice_get_i64(xs, idx) && m >= slice_get_i64(xs, n - 1)
+    },
+  }
+}
+
+fn test_fnv1a_manual_single_byte_step() -> bool with [pure] {
+  let h0 = 14695981039346656037;
+  let h1 = (h0 ^ 97) * 1099511628211;
+  h1 != h0 && h1 != 0
+}
+
+fn prop_slice_reverse_involution_u64(orig: &[u64], buf: &mut [u64]) -> bool with [div, mem]
+  req slice_len(orig) == slice_len(buf) {
+  let n = slice_len(orig);
+  let _copied = loop(i = 0; i < n; let _w = slice_set_u64(buf, i, slice_get_u64(orig, i));
+i + 1);
+  let n1 = slice_reverse_inplace_u64(buf);
+  let n2 = slice_reverse_inplace_u64(buf);
+  let all_eq = loop(j = 0, ok = true; j < n && ok; j + 1, slice_get_u64(buf, j) == slice_get_u64(orig, j));
+  n1 == n && n2 == n && all_eq
+}
+
+fn prop_slice_dot_f64_commutative(a: &[f64], b: &[f64]) -> bool with [pure]
+  req slice_len(a) == slice_len(b)
+  req slice_len(a) <= 64 {
+  let d1 = slice_dot_f64(a, b);
+  let d2 = slice_dot_f64(b, a);
+  let diff = if d1 >= d2 then {
+d1 - d2
+} else {
+d2 - d1
+};
+  diff <= 0.000001
+}
+
+fn test_option_i64_max_result_match() -> bool with [pure]
+  ens ret == true {
+  let hit = SomeI64 { val: -3 };
+  let empty = NoneI64;
+  let ok_hit = match hit {
+  case NoneI64 => false,
+  case SomeI64 { val: v } => v == (-3),
+};
+  let ok_empty = match empty {
+  case NoneI64 => true,
+  case SomeI64 { val: _ } => false,
+};
+  ok_hit && ok_empty
+}
+
+fn prop_slice_dot_self_nonnegative(a: &[f64]) -> bool with [pure]
+  req slice_len(a) <= 64 {
+  let d = slice_dot_f64(a, a);
+  if slice_len(a) == 0 then {
+d == 0.0
+  } else {
+d >= 0.0
+  }
+}
+
+fn prop_slice_is_sorted_short_and_monotonic(xs: &[u64]) -> bool with [pure] {
+  let n = slice_len(xs);
+  let sorted = slice_is_sorted_u64(xs);
+  if n <= 1 then {
+sorted
+  } else {
+if sorted then {
+slice_get_u64(xs, 0) <= slice_get_u64(xs, n - 1)
+    } else {
+true
+    }
+  }
+}
+
+fn prop_slice_reverse_mirror_and_sum(orig: &[u64], buf: &mut [u64]) -> bool with [div, mem]
+  req slice_len(orig) == slice_len(buf) {
+  let n = slice_len(orig);
+  let _copied = loop(i = 0; i < n; let _w = slice_set_u64(buf, i, slice_get_u64(orig, i));
+i + 1);
+  let sum_before = slice_sum_u64(orig);
+  let rev_len = slice_reverse_inplace_u64(buf);
+  let sum_after = slice_sum_u64(buf);
+  if n == 0 then {
+rev_len == 0 && sum_after == 0
+  } else {
+rev_len == n && sum_before == sum_after && slice_get_u64(buf, 0) == slice_get_u64(orig, n - 1) && slice_get_u64(buf, n - 1) == slice_get_u64(orig, 0)
+  }
+}
+
+fn prop_slice_binary_search_hit_when_sorted(xs: &[u64], probe: u64) -> bool with [div]
+  req slice_is_sorted_u64(xs) {
+  let n = slice_len(xs);
+  if n == 0 then {
+match slice_binary_search_u64(xs, probe) {
+      case None => true,
+      case Some { val: _ } => false,
+    }
+  } else {
+    let idx = if probe < n then {
+probe
+} else {
+0
+};
+    let target = slice_get_u64(xs, idx);
+    match slice_binary_search_u64(xs, target) {
+      case None => false,
+      case Some { val: found_idx } => found_idx < n && slice_get_u64(xs, found_idx) == target,
+    }
+  }
+}
+
+fn prop_slice_min_u64_lower_bound(xs: &[u64], probe: u64) -> bool with [pure] {
+  let n = slice_len(xs);
+  match slice_min_u64(xs) {
+    case None => n == 0,
+    case Some { val: m } => if n == 0 then {
+false
+    } else {
+      let idx = if probe < n then {
+probe
+} else {
+0
+};
+      m <= slice_get_u64(xs, idx) && slice_count_eq_u64(xs, m) >= 1
+    },
+  }
+}
+
+fn prop_fnv1a_hash_u8_empty_and_step(bytes: &[u8]) -> bool with [pure] {
+  let n = slice_len(bytes);
+  let h = fnv1a_hash_u8(bytes);
+  if n == 0 then {
+h == 14695981039346656037
+  } else {
+if n == 1 then {
+h == (14695981039346656037 ^ slice_get_u8(bytes, 0)) * 1099511628211
+    } else {
+h == fnv1a_hash_u8(bytes)
+    }
+  }
+}
+
+fn prop_slice_count_eq_bounded_by_len(xs: &[u64], needle: u64) -> bool with [pure] {
+  let n = slice_len(xs);
+  let cnt = slice_count_eq_u64(xs, needle);
+  if n == 0 then {
+cnt == 0
+  } else {
+    let head = slice_get_u64(xs, 0);
+    cnt <= n && slice_count_eq_u64(xs, head) >= 1
+  }
+}

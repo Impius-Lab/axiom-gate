@@ -1,0 +1,22 @@
+[package]
+name = "axiom-dialects"
+version = "0.3.0"
+edition = "2021"
+description = "Frontier modular domain dialects for AXIOM"
+license = "MIT OR Apache-2.0"
+authors = ["AXIOM Research Collective"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+axiom-core = { path = "../axiom-core" }
+axiom-codec = { path = "../axiom-codec" }
+axiom-verify = { path = "../axiom-verify" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+blake3 = { version = "1.5", features = ["std"] }
+thiserror = "1.0"
+
+[dev-dependencies]
+proptest = "1.4"

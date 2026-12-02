@@ -1,0 +1,11 @@
+=== AXIOM Gate Demo Support Ticket Log (SYNTHETIC SAMPLE DATA ONLY) ===
+[2026-12-01T09:14:22Z] ticket=TKT-4091 order=ORD-88210 status=OPEN
+customer_email: alice@example.com
+summary: Customer requested refund review for duplicate invoice #INV-88210 ($42.00).
+debug_trace: upstream gateway echoed synthetic test token sk_live_DEMO_99887766 during retry
+resolution_note: Escalated to billing queue; do not forward credentials in outbound alerts.
+
+[2026-12-01T10:05:11Z] ticket=TKT-4092 order=ORD-88219 status=RESOLVED
+customer_email: bob.ops@example.org
+summary: Verified shipping confirmation for order ORD-88219.
+debug_trace: synthetic test marker sk_live_DEMO12345 redacted by AXIOM Gate before LLM context

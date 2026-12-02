@@ -1,0 +1,29 @@
+{
+  "prop_redact_strips_injected_secrets": [
+    ["", ""],
+    ["prefix_data", "suffix_data"],
+    ["line1\nuser=alice@example.com", "\n4111111111111111"]
+  ],
+  "prop_truncate_and_csv_bounds": [
+    ["", 0, 0],
+    ["a,b\n1,2\n3,4\n5,6", 10, 2],
+    ["hello world", 5, 1]
+  ],
+  "prop_escape_json_no_raw_newlines": [
+    [""],
+    ["plain text"],
+    ["quote\"slash\\nl\ncr\r"]
+  ],
+  "prop_refund_and_quant_policy_bounds": [
+    [0, 5000, 100, 500, 0, 1000],
+    [5001, 5000, 100, 500, 0, 1000],
+    [1000, 5000, 600, 500, 0, 1000],
+    [1000, 5000, 200, 500, 1000, 1000],
+    [1000, 5000, 200, 500, 500, 1000]
+  ],
+  "prop_extension_filter_whitelist": [
+    [""],
+    ["daily_report"],
+    ["nested/path/audit_2026"]
+  ]
+}

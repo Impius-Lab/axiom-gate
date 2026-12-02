@@ -1,0 +1,3097 @@
+#![forbid(unsafe_code)]
+
+use crate::ast::block::MlirBlock;
+use crate::ast::module::MlirModule;
+use crate::ast::ops::{MlirAttr, MlirOp};
+use crate::ast::region::MlirRegion;
+use crate::ast::types::MlirType;
+use crate::ast::values::MlirValue;
+use crate::error::MlirError;
+use crate::passes::wire_to_axiom::{
+    is_builtin_intrinsic, is_multi_slice_intrinsic, is_v70_builtin_intrinsic,
+    is_wasm_mem_intrinsic, is_word_mem_intrinsic, split_wasm_import_symbol,
+};
+use crate::targets::wasm_v70_runtime::{
+    emit_wat_v70_runtime, emit_wat_wasi_imports, format_wat_data_bytes, WASM_V70_RODATA_BASE,
+    WASM_V70_RODATA_LIMIT,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write;
+use wasmi::Val;
+
+#[derive(Debug, Clone)]
+pub struct WasmModuleArtifact {
+    pub name: String,
+    pub wat_source: String,
+    pub wasm_bytes: Vec<u8>,
+    pub exported_functions: Vec<String>,
+}
+
+pub struct WasmCompiler;
+
+impl Default for WasmCompiler {
+    fn default() -> Self {
+        Self
+    }
+}
+
+impl WasmCompiler {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn compile_wat(&self, wat_src: &str) -> Result<Vec<u8>, MlirError> {
+        wat::parse_str(wat_src).map_err(|e| MlirError::Wasm(format!("WAT assembly error: {e}")))
+    }
+
+    #[inline(never)]
+    pub fn execute_live(
+        &self,
+        wasm_bytes: &[u8],
+        func_name: &str,
+        args: &[Val],
+        fuel_budget: Option<u64>,
+    ) -> Result<(Vec<Val>, axiom_ffi::SandboxExecutionStats), MlirError> {
+        let run = || {
+            let mut config = axiom_ffi::SandboxConfig::default();
+            if let Some(fuel) = fuel_budget {
+                config.default_fuel = fuel;
+                config.max_fuel = config.max_fuel.max(fuel);
+            }
+            let host = axiom_ffi::WitHost::new(config);
+            let mut instance = host
+                .instantiate(wasm_bytes)
+                .map_err(|e| MlirError::Execution(format!("Wasm instantiation failed: {e}")))?;
+
+            instance
+                .invoke(func_name, args, fuel_budget)
+                .map_err(|e| MlirError::Execution(format!("Wasm invocation failed: {e}")))
+        };
+
+        #[cfg(windows)]
+        {
+            std::thread::scope(|s| {
+                std::thread::Builder::new()
+                    .name("axiom-wasm-exec".to_string())
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(s, run)
+                    .map_err(|e| MlirError::Execution(format!("Wasm worker spawn failed: {e}")))?
+                    .join()
+                    .map_err(|_| MlirError::Execution("Wasm worker thread panicked".to_string()))?
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            run()
+        }
+    }
+}
+
+struct FuncEmitCtx<'a> {
+    val_types: HashMap<MlirValue, MlirType>,
+    scalar_mut_slots: BTreeMap<u32, &'static str>,
+    callee_sigs: HashMap<String, Vec<&'static str>>,
+    yield_target_tys: Vec<&'static str>,
+    has_alloca: bool,
+    ret_wat_ty: Option<&'static str>,
+    uses_v70: bool,
+    rodata_strings: &'a HashMap<String, (u32, u32)>,
+}
+
+impl<'a> FuncEmitCtx<'a> {
+    fn wat_ty_of(&self, val: &MlirValue) -> &'static str {
+        self.val_types
+            .get(val)
+            .map(mlir_type_to_wat)
+            .unwrap_or("i64")
+    }
+
+    fn with_yield_targets(&self, targets: Vec<&'static str>) -> Self {
+        Self {
+            val_types: self.val_types.clone(),
+            scalar_mut_slots: self.scalar_mut_slots.clone(),
+            callee_sigs: self.callee_sigs.clone(),
+            yield_target_tys: targets,
+            has_alloca: self.has_alloca,
+            ret_wat_ty: self.ret_wat_ty,
+            uses_v70: self.uses_v70,
+            rodata_strings: self.rodata_strings,
+        }
+    }
+}
+
+fn is_extern_func_op(op: &MlirOp) -> bool {
+    op.regions.is_empty()
+        || matches!(op.get_attr("extern_import"), Some(MlirAttr::Bool(true)))
+}
+
+fn extract_func_op_wat_sig(op: &MlirOp) -> (Vec<&'static str>, Option<&'static str>) {
+    match op.get_attr("function_type") {
+        Some(MlirAttr::Type(MlirType::Function { inputs, outputs })) => {
+            let params = inputs
+                .iter()
+                .filter(|t| **t != MlirType::Unit)
+                .map(mlir_type_to_wat)
+                .collect();
+            let ret = outputs.first().and_then(|t| {
+                if *t == MlirType::Unit {
+                    None
+                } else {
+                    Some(mlir_type_to_wat(t))
+                }
+            });
+            (params, ret)
+        }
+        _ => (Vec::new(), Some("i64")),
+    }
+}
+
+/// Emits WebAssembly Text (.wat) and binary bytecode (.wasm) from an `MlirModule`.
+pub fn emit_wasm(module: &MlirModule) -> Result<(Vec<u8>, Option<String>), MlirError> {
+    let mut wat = String::new();
+    writeln!(wat, ";; Generated by AXIOM MLIR Backend Compiler v0.3.0").unwrap();
+    writeln!(wat, ";; Module: @{}", module.name).unwrap();
+    writeln!(wat, "(module").unwrap();
+
+    let mut funcs = Vec::new();
+    let mut defined_funcs = HashSet::new();
+    let mut explicit_externs = HashSet::new();
+    let mut callee_sigs: HashMap<String, Vec<&'static str>> = HashMap::new();
+    let mut called_funcs: BTreeMap<String, (Vec<&'static str>, Option<&'static str>)> =
+        BTreeMap::new();
+
+    for block in &module.body.blocks {
+        let mut top_types = HashMap::new();
+        collect_value_types_in_block(block, &mut top_types);
+        collect_called_funcs(block, &top_types, &mut called_funcs);
+        for op in &block.ops {
+            if (op.dialect == "func" && op.op_name == "func")
+                || (op.dialect == "axiom" && op.op_name == "lambda")
+            {
+                if is_extern_func_op(op) {
+                    if let Some(MlirAttr::String(s)) = op.get_attr("sym_name") {
+                        if !is_wasm_mem_intrinsic(s)
+                            && !is_builtin_intrinsic(s)
+                            && !is_v70_builtin_intrinsic(s)
+                        {
+                            let sig = extract_func_op_wat_sig(op);
+                            callee_sigs.insert(s.clone(), sig.0.clone());
+                            explicit_externs.insert(s.clone());
+                            called_funcs.insert(s.clone(), sig);
+                        }
+                    }
+                    continue;
+                }
+                if let Some(MlirAttr::String(s)) = op.get_attr("sym_name") {
+                    let sig = extract_func_op_wat_sig(op);
+                    callee_sigs.insert(s.clone(), sig.0);
+                    defined_funcs.insert(s.clone());
+                }
+                if let Some(region) = op.regions.first() {
+                    let mut fn_types = HashMap::new();
+                    for b in &region.blocks {
+                        collect_value_types_in_block(b, &mut fn_types);
+                    }
+                    for b in &region.blocks {
+                        collect_called_funcs(b, &fn_types, &mut called_funcs);
+                    }
+                }
+                funcs.push(op);
+            }
+        }
+    }
+    for (callee, (param_tys, _)) in &called_funcs {
+        callee_sigs
+            .entry(callee.clone())
+            .or_insert_with(|| param_tys.clone());
+    }
+
+    // 1. WebAssembly spec invariant: ALL `(import ...)` declarations MUST precede any
+    //    non-import `(memory ...)`, `(global ...)`, or `(func ...)` definitions!
+    let mut imported_callees = HashSet::new();
+    for (callee, (param_tys, ret_ty)) in &called_funcs {
+        if !defined_funcs.contains(callee) {
+            let import_pair = split_wasm_import_symbol(callee).or_else(|| {
+                if explicit_externs.contains(callee) {
+                    Some(("env", callee.as_str()))
+                } else {
+                    None
+                }
+            });
+            if let Some((imp_mod, imp_fn)) = import_pair {
+                imported_callees.insert(callee.clone());
+                write!(wat, "  (import \"{imp_mod}\" \"{imp_fn}\" (func ${callee}").unwrap();
+                for p_ty in param_tys {
+                    write!(wat, " (param {p_ty})").unwrap();
+                }
+                if let Some(r_ty) = ret_ty {
+                    write!(wat, " (result {r_ty})").unwrap();
+                }
+                writeln!(wat, "))").unwrap();
+            }
+        }
+    }
+
+    let uses_word_mem = module_uses_word_mem(module);
+    let uses_v70 = module_uses_v70_wasm(module);
+    let uses_multi_slices = module_uses_multi_slices_wasm(module) || uses_v70;
+    let mut used_wasi: BTreeSet<&'static str> = BTreeSet::new();
+    let mut rodata_strings: HashMap<String, (u32, u32)> = HashMap::new();
+    let mut rodata_segments: Vec<(u32, String)> = Vec::new();
+    if uses_v70 {
+        collect_used_wasi_imports(&module.body, &mut used_wasi);
+        let mut next_rodata = WASM_V70_RODATA_BASE;
+        collect_rodata_strings(
+            &module.body,
+            &mut rodata_strings,
+            &mut rodata_segments,
+            &mut next_rodata,
+        )?;
+        emit_wat_wasi_imports(&mut wat, &used_wasi);
+    }
+
+    // 2. Memory export:
+    //    - 10..8192 pages (640 KiB initial, up to 512 MiB sandbox ceiling) when v7.0 Vec/Str/WASI is used;
+    //    - 9..64 pages (576 KiB initial, up to 4 MiB) when multi-slice handles are used
+    //      (slice bump arena starts at word 65,536 = byte offset 524,288 = 512 KiB);
+    //    - 8 pages (512 KiB = 65,536 u64 words) when word linear-memory intrinsics are used;
+    //    - 4 pages initial (256 KiB), up to 64 pages (4 MiB) otherwise (preserving byte-exact self-host output).
+    if uses_v70 {
+        writeln!(wat, "  (memory (export \"memory\") 10 8192)").unwrap();
+    } else if uses_multi_slices {
+        writeln!(wat, "  (memory (export \"memory\") 9 64)").unwrap();
+    } else if uses_word_mem {
+        writeln!(wat, "  (memory (export \"memory\") 8 8)").unwrap();
+    } else {
+        writeln!(wat, "  (memory (export \"memory\") 4 64)").unwrap();
+    }
+    writeln!(wat, "  (global $__sp (mut i32) (i32.const 65536))").unwrap();
+    writeln!(wat, "  (global $__hp (mut i32) (i32.const 229376))").unwrap();
+    if uses_multi_slices {
+        writeln!(wat, "  (global $__slice_wp (mut i32) (i32.const 65536))").unwrap();
+    }
+    if uses_v70 {
+        writeln!(wat, "  (global $__v70_hdr_next (mut i32) (i32.const 1))").unwrap();
+        writeln!(wat, "  (global $__v70_reg_sp (mut i32) (i32.const 1024))").unwrap();
+        for (off, s) in &rodata_segments {
+            if !s.is_empty() {
+                writeln!(
+                    wat,
+                    "  (data (i32.const {off}) {})",
+                    format_wat_data_bytes(s.as_bytes())
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    // 3. Emit typed local helper stubs ONLY for internal/non-import callees in deterministic BTreeMap order
+    for (callee, (param_tys, ret_ty)) in &called_funcs {
+        if !defined_funcs.contains(callee) && !imported_callees.contains(callee) {
+            write!(wat, "  (func ${callee}").unwrap();
+            for p_ty in param_tys {
+                write!(wat, " (param {p_ty})").unwrap();
+            }
+            if let Some(r_ty) = ret_ty {
+                writeln!(wat, " (result {r_ty})").unwrap();
+                writeln!(wat, "    ({})", wat_zero_const(r_ty)).unwrap();
+            } else {
+                writeln!(wat).unwrap();
+            }
+            writeln!(wat, "  )").unwrap();
+        }
+    }
+
+    if uses_multi_slices {
+        emit_wat_multi_slice_runtime(&mut wat, uses_v70);
+    }
+    if uses_v70 {
+        emit_wat_v70_runtime(&mut wat, &used_wasi);
+    }
+    emit_wat_builtin_helpers(&mut wat, module);
+
+    if funcs.is_empty() {
+        writeln!(wat, "  (func $main (export \"main\") (result i64)").unwrap();
+        writeln!(wat, "    (i64.const 0)").unwrap();
+        writeln!(wat, "  )").unwrap();
+    } else {
+        for func_op in funcs {
+            emit_wat_func(
+                &mut wat,
+                func_op,
+                uses_word_mem,
+                uses_v70,
+                &rodata_strings,
+                &callee_sigs,
+            )?;
+        }
+    }
+
+    writeln!(wat, ")").unwrap();
+
+    let wasm_bytes = WasmCompiler::new().compile_wat(&wat)?;
+    Ok((wasm_bytes, Some(wat)))
+}
+
+fn wat_f64_bits(bits: u64) -> String {
+    format!("(f64.reinterpret_i64 (i64.const {}))", bits as i64)
+}
+
+fn wat_f32_bits(bits: u32) -> String {
+    format!("(f32.reinterpret_i32 (i32.const {}))", bits as i32)
+}
+
+fn collect_used_builtin_helpers(region: &MlirRegion, used: &mut BTreeSet<&'static str>) {
+    for block in &region.blocks {
+        for op in &block.ops {
+            if (op.dialect == "func" || op.dialect == "axiom") && op.op_name == "call" {
+                if let Some(MlirAttr::Symbol(s)) = op.get_attr("callee") {
+                    match s.as_str() {
+                        "min_f64" => {
+                            used.insert("min_f64");
+                        }
+                        "max_f64" => {
+                            used.insert("max_f64");
+                        }
+                        "min_f32" => {
+                            used.insert("min_f32");
+                        }
+                        "max_f32" => {
+                            used.insert("max_f32");
+                        }
+                        "sqrt_f64" => {
+                            used.insert("sqrt_f64");
+                        }
+                        "rsqrt_f64" => {
+                            used.insert("rsqrt_f64");
+                        }
+                        "fma_f64" => {
+                            used.insert("fma_f64");
+                        }
+                        "sin_f64" | "sin_f32" => {
+                            used.insert("sin_f64");
+                        }
+                        "cos_f64" | "cos_f32" => {
+                            used.insert("cos_f64");
+                        }
+                        "exp_f64" => {
+                            used.insert("exp_f64");
+                        }
+                        "sqrt_f32" => {
+                            used.insert("sqrt_f32");
+                        }
+                        "rsqrt_f32" => {
+                            used.insert("rsqrt_f32");
+                        }
+                        "exp_f32" => {
+                            used.insert("exp_f32");
+                        }
+                        "pack_bgra8_f32" => {
+                            used.insert("pack_bgra8_f32");
+                        }
+                        "mem_store_f64" => {
+                            used.insert("mem_store_f64");
+                        }
+                        "mem_store_f32" => {
+                            used.insert("mem_store_f32");
+                        }
+                        "slice_load_f32" => {
+                            used.insert("slice_load_f32");
+                        }
+                        "slice_load_f64" => {
+                            used.insert("slice_load_f64");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for nested in &op.regions {
+                collect_used_builtin_helpers(nested, used);
+            }
+        }
+    }
+}
+
+fn emit_wat_trig_polys_inline(wat: &mut String) {
+    let s1 = wat_f64_bits(0xBFC5555555555555);
+    let s2 = wat_f64_bits(0x3F81111111111111);
+    let s3 = wat_f64_bits(0xBF2A01A01A01A01A);
+    let s4 = wat_f64_bits(0x3EC71DE3A556C734);
+    let s5 = wat_f64_bits(0xBE5AE64567F544E4);
+    let s6 = wat_f64_bits(0x3DE6124613A86D09);
+    let s7 = wat_f64_bits(0xBD6AE7F3E733B81F);
+    let s8 = wat_f64_bits(0x3CE952C77030AD4A);
+    let c2 = wat_f64_bits(0x3FA5555555555555);
+    let c3 = wat_f64_bits(0xBF56C16C16C16C17);
+    let c4 = wat_f64_bits(0x3EFA01A01A01A01A);
+    let c5 = wat_f64_bits(0xBE927E4FB7789F5C);
+    let c6 = wat_f64_bits(0x3E21EED8EFF8D898);
+    let c7 = wat_f64_bits(0xBDA93974A8C07C9D);
+    let c8 = wat_f64_bits(0x3D2AE7F3E733B81F);
+    let c9 = wat_f64_bits(0xBCA6827863B97D97);
+
+    writeln!(wat, "    (local.set $r2 (f64.mul (local.get $r) (local.get $r)))").unwrap();
+    writeln!(wat, "    (local.set $r4 (f64.mul (local.get $r2) (local.get $r2)))").unwrap();
+    writeln!(wat, "    (local.set $p (f64.add {s7} (f64.mul (local.get $r2) {s8})))").unwrap();
+    writeln!(wat, "    (local.set $p (f64.add {s6} (f64.mul (local.get $r2) (local.get $p))))").unwrap();
+    writeln!(wat, "    (local.set $p (f64.add {s5} (f64.mul (local.get $r2) (local.get $p))))").unwrap();
+    writeln!(wat, "    (local.set $p (f64.add {s4} (f64.mul (local.get $r2) (local.get $p))))").unwrap();
+    writeln!(wat, "    (local.set $p (f64.add {s3} (f64.mul (local.get $r2) (local.get $p))))").unwrap();
+    writeln!(wat, "    (local.set $p (f64.add {s2} (f64.mul (local.get $r2) (local.get $p))))").unwrap();
+    writeln!(wat, "    (local.set $p (f64.add {s1} (f64.mul (local.get $r2) (local.get $p))))").unwrap();
+    writeln!(wat, "    (local.set $sp (f64.add (local.get $r) (f64.mul (local.get $r) (f64.mul (local.get $r2) (local.get $p)))))").unwrap();
+
+    writeln!(wat, "    (local.set $p (f64.add {c8} (f64.mul (local.get $r2) {c9})))").unwrap();
+    writeln!(wat, "    (local.set $p (f64.add {c7} (f64.mul (local.get $r2) (local.get $p))))").unwrap();
+    writeln!(wat, "    (local.set $p (f64.add {c6} (f64.mul (local.get $r2) (local.get $p))))").unwrap();
+    writeln!(wat, "    (local.set $p (f64.add {c5} (f64.mul (local.get $r2) (local.get $p))))").unwrap();
+    writeln!(wat, "    (local.set $p (f64.add {c4} (f64.mul (local.get $r2) (local.get $p))))").unwrap();
+    writeln!(wat, "    (local.set $p (f64.add {c3} (f64.mul (local.get $r2) (local.get $p))))").unwrap();
+    writeln!(wat, "    (local.set $p (f64.add {c2} (f64.mul (local.get $r2) (local.get $p))))").unwrap();
+    writeln!(wat, "    (local.set $cp (f64.add (f64.sub (f64.const 1.0) (f64.mul (f64.const 0.5) (local.get $r2))) (f64.mul (local.get $r4) (local.get $p))))").unwrap();
+}
+
+fn emit_wat_exp_f64_core(wat: &mut String) {
+    let inv_ln2 = wat_f64_bits(0x3FF71547652B82FE);
+    let ln2_hi = wat_f64_bits(0x3FE62E42FEFA0000);
+    let ln2_lo = wat_f64_bits(0x3D7CF79ABC9E3B3A);
+    let e2 = wat_f64_bits(0x3FE0000000000000);
+    let e3 = wat_f64_bits(0x3FC5555555555555);
+    let e4 = wat_f64_bits(0x3FA5555555555555);
+    let e5 = wat_f64_bits(0x3F81111111111111);
+    let e6 = wat_f64_bits(0x3F56C16C16C16C17);
+    let e7 = wat_f64_bits(0x3F2A01A01A01A01A);
+    let e8 = wat_f64_bits(0x3EFA01A01A01A01A);
+    let e9 = wat_f64_bits(0x3EC71DE3A556C734);
+    let e10 = wat_f64_bits(0x3E927E4FB7789F5C);
+    let e11 = wat_f64_bits(0x3E5AE64567F544E4);
+    let e12 = wat_f64_bits(0x3E21EED8EFF8D898);
+    let e13 = wat_f64_bits(0x3DE6124613A86D09);
+    writeln!(wat, "    (local.set $kf (f64.floor (f64.add (f64.mul (local.get $xc) {inv_ln2}) (f64.const 0.5))))").unwrap();
+    writeln!(wat, "    (local.set $k (i64.trunc_sat_f64_s (local.get $kf)))").unwrap();
+    writeln!(wat, "    (local.set $r (f64.sub (f64.sub (local.get $xc) (f64.mul (local.get $kf) {ln2_hi})) (f64.mul (local.get $kf) {ln2_lo})))").unwrap();
+    writeln!(wat, "    (local.set $r2 (f64.mul (local.get $r) (local.get $r)))").unwrap();
+    writeln!(wat, "    (local.set $p (f64.add {e12} (f64.mul (local.get $r) {e13})))").unwrap();
+    writeln!(wat, "    (local.set $p (f64.add {e11} (f64.mul (local.get $r) (local.get $p))))").unwrap();
+    writeln!(wat, "    (local.set $p (f64.add {e10} (f64.mul (local.get $r) (local.get $p))))").unwrap();
+    writeln!(wat, "    (local.set $p (f64.add {e9} (f64.mul (local.get $r) (local.get $p))))").unwrap();
+    writeln!(wat, "    (local.set $p (f64.add {e8} (f64.mul (local.get $r) (local.get $p))))").unwrap();
+    writeln!(wat, "    (local.set $p (f64.add {e7} (f64.mul (local.get $r) (local.get $p))))").unwrap();
+    writeln!(wat, "    (local.set $p (f64.add {e6} (f64.mul (local.get $r) (local.get $p))))").unwrap();
+    writeln!(wat, "    (local.set $p (f64.add {e5} (f64.mul (local.get $r) (local.get $p))))").unwrap();
+    writeln!(wat, "    (local.set $p (f64.add {e4} (f64.mul (local.get $r) (local.get $p))))").unwrap();
+    writeln!(wat, "    (local.set $p (f64.add {e3} (f64.mul (local.get $r) (local.get $p))))").unwrap();
+    writeln!(wat, "    (local.set $p (f64.add {e2} (f64.mul (local.get $r) (local.get $p))))").unwrap();
+}
+
+fn wat_chan_u8_inline(local_name: &str) -> String {
+    format!(
+        "(i32.trunc_sat_f32_u (f32.nearest (f32.mul (if (result f32) (f32.gt (local.get {local_name}) (f32.const 0.0)) (then (if (result f32) (f32.lt (local.get {local_name}) (f32.const 1.0)) (then (local.get {local_name})) (else (f32.const 1.0)))) (else (f32.const 0.0))) (f32.const 255.0))))"
+    )
+}
+
+fn emit_wat_builtin_helpers(wat: &mut String, module: &MlirModule) {
+    let mut used = BTreeSet::new();
+    collect_used_builtin_helpers(&module.body, &mut used);
+    if used.is_empty() {
+        return;
+    }
+
+    if used.contains("sin_f64") {
+        let inv_pio2 = wat_f64_bits(0x3FE45F306DC9C883);
+        let pio2_1 = wat_f64_bits(0x3FF921FB54000000);
+        let pio2_2 = wat_f64_bits(0x3E110B4610000000);
+        let pio2_3 = wat_f64_bits(0x3C5A62633145C06E);
+        writeln!(wat, "  (func $__axiom_sin_f64 (param $x f64) (result f64)").unwrap();
+        writeln!(wat, "    (local $kf f64) (local $q i64) (local $r f64) (local $r2 f64) (local $r4 f64) (local $p f64) (local $sp f64) (local $cp f64)").unwrap();
+        writeln!(wat, "    (if (i32.eqz (f64.le (f64.abs (local.get $x)) (f64.const 1000000000000000.0))) (then (return (f64.const 0.0))))").unwrap();
+        writeln!(wat, "    (local.set $kf (f64.floor (f64.add (f64.mul (local.get $x) {inv_pio2}) (f64.const 0.5))))").unwrap();
+        writeln!(wat, "    (local.set $q (i64.and (i64.trunc_sat_f64_s (local.get $kf)) (i64.const 3)))").unwrap();
+        writeln!(wat, "    (local.set $r (f64.sub (f64.sub (f64.sub (local.get $x) (f64.mul (local.get $kf) {pio2_1})) (f64.mul (local.get $kf) {pio2_2})) (f64.mul (local.get $kf) {pio2_3})))").unwrap();
+        emit_wat_trig_polys_inline(wat);
+        writeln!(wat, "    (if (i64.eq (local.get $q) (i64.const 0)) (then (return (local.get $sp))))").unwrap();
+        writeln!(wat, "    (if (i64.eq (local.get $q) (i64.const 1)) (then (return (local.get $cp))))").unwrap();
+        writeln!(wat, "    (if (i64.eq (local.get $q) (i64.const 2)) (then (return (f64.neg (local.get $sp)))))").unwrap();
+        writeln!(wat, "    (f64.neg (local.get $cp))").unwrap();
+        writeln!(wat, "  )").unwrap();
+    }
+
+    if used.contains("cos_f64") {
+        let inv_pio2 = wat_f64_bits(0x3FE45F306DC9C883);
+        let pio2_1 = wat_f64_bits(0x3FF921FB54000000);
+        let pio2_2 = wat_f64_bits(0x3E110B4610000000);
+        let pio2_3 = wat_f64_bits(0x3C5A62633145C06E);
+        writeln!(wat, "  (func $__axiom_cos_f64 (param $x f64) (result f64)").unwrap();
+        writeln!(wat, "    (local $kf f64) (local $q i64) (local $r f64) (local $r2 f64) (local $r4 f64) (local $p f64) (local $sp f64) (local $cp f64)").unwrap();
+        writeln!(wat, "    (if (i32.eqz (f64.le (f64.abs (local.get $x)) (f64.const 1000000000000000.0))) (then (return (f64.const 1.0))))").unwrap();
+        writeln!(wat, "    (local.set $kf (f64.floor (f64.add (f64.mul (local.get $x) {inv_pio2}) (f64.const 0.5))))").unwrap();
+        writeln!(wat, "    (local.set $q (i64.and (i64.trunc_sat_f64_s (local.get $kf)) (i64.const 3)))").unwrap();
+        writeln!(wat, "    (local.set $r (f64.sub (f64.sub (f64.sub (local.get $x) (f64.mul (local.get $kf) {pio2_1})) (f64.mul (local.get $kf) {pio2_2})) (f64.mul (local.get $kf) {pio2_3})))").unwrap();
+        emit_wat_trig_polys_inline(wat);
+        writeln!(wat, "    (if (i64.eq (local.get $q) (i64.const 0)) (then (return (local.get $cp))))").unwrap();
+        writeln!(wat, "    (if (i64.eq (local.get $q) (i64.const 1)) (then (return (f64.neg (local.get $sp)))))").unwrap();
+        writeln!(wat, "    (if (i64.eq (local.get $q) (i64.const 2)) (then (return (f64.neg (local.get $cp)))))").unwrap();
+        writeln!(wat, "    (local.get $sp)").unwrap();
+        writeln!(wat, "  )").unwrap();
+    }
+
+    if used.contains("exp_f64") {
+        writeln!(wat, "  (func $__axiom_exp_f64 (param $x f64) (result f64)").unwrap();
+        writeln!(wat, "    (local $xc f64) (local $kf f64) (local $k i64) (local $r f64) (local $r2 f64) (local $p f64)").unwrap();
+        writeln!(wat, "    (if (f64.ne (local.get $x) (local.get $x)) (then (return (f64.const 1.0))))").unwrap();
+        writeln!(wat, "    (if (f64.lt (local.get $x) (f64.const -708.0)) (then (return (f64.const 0.0))))").unwrap();
+        writeln!(wat, "    (local.set $xc (if (result f64) (f64.gt (local.get $x) (f64.const 709.0)) (then (f64.const 709.0)) (else (local.get $x))))").unwrap();
+        emit_wat_exp_f64_core(wat);
+        writeln!(wat, "    (f64.mul (f64.add (f64.add (f64.const 1.0) (local.get $r)) (f64.mul (local.get $r2) (local.get $p))) (f64.reinterpret_i64 (i64.shl (i64.add (local.get $k) (i64.const 1023)) (i64.const 52))))").unwrap();
+        writeln!(wat, "  )").unwrap();
+    }
+
+    if used.contains("min_f64") {
+        writeln!(wat, "  (func $__axiom_min_f64 (param $a f64) (param $b f64) (result f64)").unwrap();
+        writeln!(wat, "    (if (result f64) (f64.ne (local.get $a) (local.get $a)) (then (local.get $b)) (else (if (result f64) (f64.ne (local.get $b) (local.get $b)) (then (local.get $a)) (else (f64.min (local.get $a) (local.get $b))))))").unwrap();
+        writeln!(wat, "  )").unwrap();
+    }
+
+    if used.contains("max_f64") {
+        writeln!(wat, "  (func $__axiom_max_f64 (param $a f64) (param $b f64) (result f64)").unwrap();
+        writeln!(wat, "    (if (result f64) (f64.ne (local.get $a) (local.get $a)) (then (local.get $b)) (else (if (result f64) (f64.ne (local.get $b) (local.get $b)) (then (local.get $a)) (else (f64.max (local.get $a) (local.get $b))))))").unwrap();
+        writeln!(wat, "  )").unwrap();
+    }
+
+    if used.contains("min_f32") {
+        writeln!(wat, "  (func $__axiom_min_f32 (param $a f32) (param $b f32) (result f32)").unwrap();
+        writeln!(wat, "    (if (result f32) (f32.ne (local.get $a) (local.get $a)) (then (local.get $b)) (else (if (result f32) (f32.ne (local.get $b) (local.get $b)) (then (local.get $a)) (else (f32.min (local.get $a) (local.get $b))))))").unwrap();
+        writeln!(wat, "  )").unwrap();
+    }
+
+    if used.contains("max_f32") {
+        writeln!(wat, "  (func $__axiom_max_f32 (param $a f32) (param $b f32) (result f32)").unwrap();
+        writeln!(wat, "    (if (result f32) (f32.ne (local.get $a) (local.get $a)) (then (local.get $b)) (else (if (result f32) (f32.ne (local.get $b) (local.get $b)) (then (local.get $a)) (else (f32.max (local.get $a) (local.get $b))))))").unwrap();
+        writeln!(wat, "  )").unwrap();
+    }
+
+    if used.contains("sqrt_f64") {
+        writeln!(wat, "  (func $__axiom_sqrt_f64 (param $x f64) (result f64)").unwrap();
+        writeln!(wat, "    (if (result f64) (f64.gt (local.get $x) (f64.const 0.0)) (then (f64.sqrt (local.get $x))) (else (f64.const 0.0)))").unwrap();
+        writeln!(wat, "  )").unwrap();
+    }
+
+    if used.contains("rsqrt_f64") {
+        let eps = wat_f64_bits(0x01A56E1FC2F8F359);
+        writeln!(wat, "  (func $__axiom_rsqrt_f64 (param $x f64) (result f64)").unwrap();
+        writeln!(wat, "    (if (result f64) (f64.gt (local.get $x) {eps}) (then (f64.div (f64.const 1.0) (f64.sqrt (local.get $x)))) (else (f64.div (f64.const 1.0) (f64.sqrt {eps}))))").unwrap();
+        writeln!(wat, "  )").unwrap();
+    }
+
+    if used.contains("fma_f64") {
+        writeln!(wat, "  (func $__axiom_fma_f64 (param $a f64) (param $b f64) (param $c f64) (result f64)").unwrap();
+        writeln!(wat, "    (local $ca f64) (local $ah f64) (local $al f64) (local $cb f64) (local $bh f64) (local $bl f64) (local $ph f64) (local $pl f64) (local $sh f64) (local $v f64) (local $sl f64)").unwrap();
+        writeln!(wat, "    (local.set $ph (f64.mul (local.get $a) (local.get $b)))").unwrap();
+        writeln!(wat, "    (if (i32.eqz (i32.and (i32.and (f64.lt (f64.abs (local.get $a)) (f64.const 1e150)) (f64.gt (f64.abs (local.get $a)) (f64.const 1e-150))) (i32.and (f64.lt (f64.abs (local.get $b)) (f64.const 1e150)) (f64.gt (f64.abs (local.get $b)) (f64.const 1e-150)))))").unwrap();
+        writeln!(wat, "      (then (return (f64.add (local.get $ph) (local.get $c))))").unwrap();
+        writeln!(wat, "    )").unwrap();
+        writeln!(wat, "    (if (i32.eqz (f64.lt (f64.abs (local.get $c)) (f64.const 1e300)))").unwrap();
+        writeln!(wat, "      (then (return (f64.add (local.get $ph) (local.get $c))))").unwrap();
+        writeln!(wat, "    )").unwrap();
+        writeln!(wat, "    (local.set $ca (f64.mul (local.get $a) (f64.const 134217729.0)))").unwrap();
+        writeln!(wat, "    (local.set $ah (f64.sub (local.get $ca) (f64.sub (local.get $ca) (local.get $a))))").unwrap();
+        writeln!(wat, "    (local.set $al (f64.sub (local.get $a) (local.get $ah)))").unwrap();
+        writeln!(wat, "    (local.set $cb (f64.mul (local.get $b) (f64.const 134217729.0)))").unwrap();
+        writeln!(wat, "    (local.set $bh (f64.sub (local.get $cb) (f64.sub (local.get $cb) (local.get $b))))").unwrap();
+        writeln!(wat, "    (local.set $bl (f64.sub (local.get $b) (local.get $bh)))").unwrap();
+        writeln!(wat, "    (local.set $pl (f64.add (f64.add (f64.add (f64.sub (f64.mul (local.get $ah) (local.get $bh)) (local.get $ph)) (f64.mul (local.get $ah) (local.get $bl))) (f64.mul (local.get $al) (local.get $bh))) (f64.mul (local.get $al) (local.get $bl))))").unwrap();
+        writeln!(wat, "    (local.set $sh (f64.add (local.get $ph) (local.get $c)))").unwrap();
+        writeln!(wat, "    (local.set $v (f64.sub (local.get $sh) (local.get $ph)))").unwrap();
+        writeln!(wat, "    (local.set $sl (f64.add (f64.sub (local.get $ph) (f64.sub (local.get $sh) (local.get $v))) (f64.sub (local.get $c) (local.get $v))))").unwrap();
+        writeln!(wat, "    (f64.add (local.get $sh) (f64.add (local.get $pl) (local.get $sl)))").unwrap();
+        writeln!(wat, "  )").unwrap();
+    }
+
+    if used.contains("sqrt_f32") {
+        writeln!(wat, "  (func $__axiom_sqrt_f32 (param $x f32) (result f32)").unwrap();
+        writeln!(wat, "    (if (result f32) (f32.gt (local.get $x) (f32.const 0.0)) (then (f32.sqrt (local.get $x))) (else (f32.const 0.0)))").unwrap();
+        writeln!(wat, "  )").unwrap();
+    }
+
+    if used.contains("rsqrt_f32") {
+        let eps = wat_f32_bits(0x03C9F2CA);
+        writeln!(wat, "  (func $__axiom_rsqrt_f32 (param $x f32) (result f32)").unwrap();
+        writeln!(wat, "    (if (result f32) (f32.gt (local.get $x) {eps}) (then (f32.div (f32.const 1.0) (f32.sqrt (local.get $x)))) (else (f32.div (f32.const 1.0) (f32.sqrt {eps}))))").unwrap();
+        writeln!(wat, "  )").unwrap();
+    }
+
+    if used.contains("exp_f32") {
+        writeln!(wat, "  (func $__axiom_exp_f32 (param $x f32) (result f32)").unwrap();
+        writeln!(wat, "    (local $xc f64) (local $kf f64) (local $k i64) (local $r f64) (local $r2 f64) (local $p f64)").unwrap();
+        writeln!(wat, "    (if (f32.ne (local.get $x) (local.get $x)) (then (return (f32.const 1.0))))").unwrap();
+        writeln!(wat, "    (local.set $xc (f64.promote_f32 (if (result f32) (f32.lt (local.get $x) (f32.const -87.0)) (then (f32.const -87.0)) (else (if (result f32) (f32.gt (local.get $x) (f32.const 88.0)) (then (f32.const 88.0)) (else (local.get $x)))))))").unwrap();
+        emit_wat_exp_f64_core(wat);
+        writeln!(wat, "    (f32.demote_f64 (f64.mul (f64.add (f64.add (f64.const 1.0) (local.get $r)) (f64.mul (local.get $r2) (local.get $p))) (f64.reinterpret_i64 (i64.shl (i64.add (local.get $k) (i64.const 1023)) (i64.const 52)))))").unwrap();
+        writeln!(wat, "  )").unwrap();
+    }
+
+    if used.contains("pack_bgra8_f32") {
+        let a_u8 = wat_chan_u8_inline("$a");
+        let r_u8 = wat_chan_u8_inline("$r");
+        let g_u8 = wat_chan_u8_inline("$g");
+        let b_u8 = wat_chan_u8_inline("$b");
+        writeln!(wat, "  (func $__axiom_pack_bgra8_f32 (param $r f32) (param $g f32) (param $b f32) (param $a f32) (result i32)").unwrap();
+        writeln!(wat, "    (i32.or (i32.or (i32.shl {a_u8} (i32.const 24)) (i32.shl {r_u8} (i32.const 16))) (i32.or (i32.shl {g_u8} (i32.const 8)) {b_u8}))").unwrap();
+        writeln!(wat, "  )").unwrap();
+    }
+
+    if used.contains("mem_store_f64") {
+        writeln!(wat, "  (func $__axiom_mem_store_f64 (param $idx i64) (param $val f64) (result f64)").unwrap();
+        writeln!(wat, "    (f64.store offset=0 align=8 (i32.shl (i32.and (i32.wrap_i64 (local.get $idx)) (i32.const 65535)) (i32.const 3)) (local.get $val))").unwrap();
+        writeln!(wat, "    (local.get $val)").unwrap();
+        writeln!(wat, "  )").unwrap();
+    }
+
+    if used.contains("mem_store_f32") {
+        writeln!(wat, "  (func $__axiom_mem_store_f32 (param $idx i64) (param $val f32) (result f32)").unwrap();
+        writeln!(wat, "    (i64.store offset=0 align=8 (i32.shl (i32.and (i32.wrap_i64 (local.get $idx)) (i32.const 65535)) (i32.const 3)) (i64.extend_i32_u (i32.reinterpret_f32 (local.get $val))))").unwrap();
+        writeln!(wat, "    (local.get $val)").unwrap();
+        writeln!(wat, "  )").unwrap();
+    }
+
+    if used.contains("slice_load_f32") {
+        writeln!(wat, "  (func $__axiom_slice_load_f32 (param $idx i64) (param $len i64) (result f32)").unwrap();
+        writeln!(wat, "    (if (result f32) (i64.lt_u (local.get $idx) (local.get $len)) (then (f32.load offset=0 align=4 (i32.shl (i32.and (i32.wrap_i64 (local.get $idx)) (i32.const 65535)) (i32.const 3)))) (else (f32.const 0.0)))").unwrap();
+        writeln!(wat, "  )").unwrap();
+    }
+
+    if used.contains("slice_load_f64") {
+        writeln!(wat, "  (func $__axiom_slice_load_f64 (param $idx i64) (param $len i64) (result f64)").unwrap();
+        writeln!(wat, "    (if (result f64) (i64.lt_u (local.get $idx) (local.get $len)) (then (f64.load offset=0 align=8 (i32.shl (i32.and (i32.wrap_i64 (local.get $idx)) (i32.const 65535)) (i32.const 3)))) (else (f64.const 0.0)))").unwrap();
+        writeln!(wat, "  )").unwrap();
+    }
+}
+
+fn wat_zero_const(wat_ty: &str) -> &'static str {
+    match wat_ty {
+        "i32" => "i32.const 0",
+        "f32" => "f32.const 0.0",
+        "f64" => "f64.const 0.0",
+        _ => "i64.const 0",
+    }
+}
+
+fn format_wat_float_literal(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("nan") {
+        return "nan".to_string();
+    }
+    if trimmed.eq_ignore_ascii_case("-nan") {
+        return "-nan".to_string();
+    }
+    if trimmed.eq_ignore_ascii_case("inf")
+        || trimmed.eq_ignore_ascii_case("+inf")
+        || trimmed.eq_ignore_ascii_case("infinity")
+        || trimmed.eq_ignore_ascii_case("+infinity")
+    {
+        return "inf".to_string();
+    }
+    if trimmed.eq_ignore_ascii_case("-inf") || trimmed.eq_ignore_ascii_case("-infinity") {
+        return "-inf".to_string();
+    }
+    if trimmed.contains('.')
+        || trimmed.contains('e')
+        || trimmed.contains('E')
+        || trimmed.contains("nan")
+        || trimmed.contains("inf")
+    {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.0")
+    }
+}
+
+fn mlir_type_to_wat(ty: &MlirType) -> &'static str {
+    match ty {
+        MlirType::Bool | MlirType::I(1..=32) | MlirType::SI(1..=32) | MlirType::UI(1..=32) => "i32",
+        MlirType::I(33..=64)
+        | MlirType::SI(33..=64)
+        | MlirType::UI(33..=64)
+        | MlirType::Index => "i64",
+        MlirType::F32 => "f32",
+        MlirType::F64 => "f64",
+        MlirType::AxiomTok
+        | MlirType::AxiomPtr(_)
+        | MlirType::AxiomBorrow(_)
+        | MlirType::AxiomRegion
+        | MlirType::MemRef { .. } => "i32",
+        _ => "i64",
+    }
+}
+
+fn collect_value_types_in_block(block: &MlirBlock, types: &mut HashMap<MlirValue, MlirType>) {
+    for (arg_val, arg_ty) in &block.args {
+        types.insert(arg_val.clone(), arg_ty.clone());
+    }
+    for op in &block.ops {
+        for (res_val, res_ty) in &op.results {
+            let effective_ty = if op.dialect == "arith"
+                && op.op_name == "subi"
+                && op.operands.len() == 2
+                && matches!(
+                    (&op.operands[0], res_val, res_ty),
+                    (MlirValue::Ssa(z_id), MlirValue::Ssa(r_id), MlirType::UI(_))
+                        if *z_id == *r_id + 1
+                ) {
+                match res_ty {
+                    MlirType::UI(w) => MlirType::SI(*w),
+                    other => other.clone(),
+                }
+            } else {
+                res_ty.clone()
+            };
+            types.insert(res_val.clone(), effective_ty);
+        }
+        for region in &op.regions {
+            for b in &region.blocks {
+                collect_value_types_in_block(b, types);
+            }
+        }
+    }
+}
+
+fn region_uses_word_mem(region: &MlirRegion) -> bool {
+    for block in &region.blocks {
+        for op in &block.ops {
+            if (op.dialect == "func" || op.dialect == "axiom") && op.op_name == "call" {
+                if let Some(MlirAttr::Symbol(s)) = op.get_attr("callee") {
+                    if is_word_mem_intrinsic(s) {
+                        return true;
+                    }
+                }
+            } else if (op.dialect == "func" && op.op_name == "func")
+                || (op.dialect == "axiom" && op.op_name == "lambda")
+            {
+                if let Some(MlirAttr::String(s)) = op.get_attr("sym_name") {
+                    if is_word_mem_intrinsic(s) {
+                        return true;
+                    }
+                }
+            }
+            if op.regions.iter().any(region_uses_word_mem) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn module_uses_word_mem(module: &MlirModule) -> bool {
+    region_uses_word_mem(&module.body)
+}
+
+fn region_uses_multi_slices(region: &MlirRegion) -> bool {
+    for block in &region.blocks {
+        for op in &block.ops {
+            if (op.dialect == "func" || op.dialect == "axiom") && op.op_name == "call" {
+                if let Some(MlirAttr::Symbol(s)) = op.get_attr("callee") {
+                    if is_multi_slice_intrinsic(s) {
+                        return true;
+                    }
+                }
+            }
+            if op.regions.iter().any(region_uses_multi_slices) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn module_uses_multi_slices_wasm(module: &MlirModule) -> bool {
+    module
+        .attributes
+        .iter()
+        .any(|(k, v)| k == "uses_multi_slices" && matches!(v, MlirAttr::Bool(true)))
+        || region_uses_multi_slices(&module.body)
+}
+
+fn mlir_type_is_v70(ty: &MlirType) -> bool {
+    match ty {
+        MlirType::Custom(s) => {
+            s == "!axiom.str" || s.starts_with("!axiom.vec<") || s.starts_with("!axiom.cap<")
+        }
+        MlirType::AxiomPtr(inner)
+        | MlirType::AxiomBorrow(inner)
+        | MlirType::AxiomMut(inner) => mlir_type_is_v70(inner),
+        MlirType::Function { inputs, outputs } => {
+            inputs.iter().any(mlir_type_is_v70) || outputs.iter().any(mlir_type_is_v70)
+        }
+        _ => false,
+    }
+}
+
+fn region_uses_v70(region: &MlirRegion) -> bool {
+    for block in &region.blocks {
+        if block.args.iter().any(|(_, ty)| mlir_type_is_v70(ty)) {
+            return true;
+        }
+        for op in &block.ops {
+            if op.results.iter().any(|(_, ty)| mlir_type_is_v70(ty)) {
+                return true;
+            }
+            if let Some(MlirAttr::Type(t)) = op.get_attr("function_type") {
+                if mlir_type_is_v70(t) {
+                    return true;
+                }
+            }
+            if (op.dialect == "func" || op.dialect == "axiom") && op.op_name == "call" {
+                if let Some(MlirAttr::Symbol(s)) = op.get_attr("callee") {
+                    if is_v70_builtin_intrinsic(s) {
+                        return true;
+                    }
+                }
+            }
+            if op.regions.iter().any(region_uses_v70) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn module_uses_v70_wasm(module: &MlirModule) -> bool {
+    module
+        .attributes
+        .iter()
+        .any(|(k, v)| k == "uses_v70_collections" && matches!(v, MlirAttr::Bool(true)))
+        || region_uses_v70(&module.body)
+}
+
+fn collect_used_wasi_imports(region: &MlirRegion, used: &mut BTreeSet<&'static str>) {
+    for block in &region.blocks {
+        for op in &block.ops {
+            if (op.dialect == "func" || op.dialect == "axiom") && op.op_name == "call" {
+                if let Some(MlirAttr::Symbol(s)) = op.get_attr("callee") {
+                    let (base, _) = axiom_codec::wire::ast::split_generic_header(s);
+                    match base {
+                        "clock_now_ms" => {
+                            used.insert("clock_now_ms");
+                        }
+                        "io_print" => {
+                            used.insert("io_print");
+                        }
+                        "io_read_line" => {
+                            used.insert("io_read_line");
+                        }
+                        "fs_read_str" => {
+                            used.insert("fs_read_str");
+                        }
+                        "fs_write_str" => {
+                            used.insert("fs_write_str");
+                        }
+                        "http_get" => {
+                            used.insert("http_get");
+                        }
+                        "http_post" => {
+                            used.insert("http_post");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for nested in &op.regions {
+                collect_used_wasi_imports(nested, used);
+            }
+        }
+    }
+}
+
+fn collect_rodata_strings(
+    region: &MlirRegion,
+    map: &mut HashMap<String, (u32, u32)>,
+    segments: &mut Vec<(u32, String)>,
+    next_offset: &mut u32,
+) -> Result<(), MlirError> {
+    for block in &region.blocks {
+        for op in &block.ops {
+            if op.dialect == "arith"
+                && op.op_name == "constant"
+                && matches!(op.results.first(), Some((_, MlirType::Custom(t))) if t == "!axiom.str")
+            {
+                if let Some(MlirAttr::String(s)) = op.get_attr("value") {
+                    if !map.contains_key(s) {
+                        let byte_len = u32::try_from(s.len()).map_err(|_| {
+                            MlirError::Wasm("String literal exceeds 32-bit Wasm length".into())
+                        })?;
+                        let off = *next_offset;
+                        let end = off.checked_add(byte_len).ok_or_else(|| {
+                            MlirError::Wasm("Static string rodata offset overflow".into())
+                        })?;
+                        if end > WASM_V70_RODATA_LIMIT {
+                            return Err(MlirError::Wasm(format!(
+                                "Static string rodata ({end} B) exceeds 60 KiB Wasm rodata segment"
+                            )));
+                        }
+                        map.insert(s.clone(), (off, byte_len));
+                        segments.push((off, s.clone()));
+                        *next_offset = end;
+                    }
+                }
+            }
+            for nested in &op.regions {
+                collect_rodata_strings(nested, map, segments, next_offset)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit_wat_multi_slice_runtime(wat: &mut String, uses_v70: bool) {
+    let max_len = if uses_v70 { 67_043_328u64 } else { 458_752u64 };
+    let max_wp = if uses_v70 { 67_108_864u32 } else { 524_288u32 };
+    writeln!(wat, "  (func $axiom_slice_reset (export \"axiom_slice_reset\")").unwrap();
+    writeln!(wat, "    (global.set $__slice_wp (i32.const 65536))").unwrap();
+    writeln!(wat, "  )").unwrap();
+
+    writeln!(
+        wat,
+        "  (func $axiom_slice_alloc (export \"axiom_slice_alloc\") (param $len i64) (result i64)"
+    )
+    .unwrap();
+    writeln!(
+        wat,
+        "    (local $w_off i32) (local $new_wp i32) (local $needed_pages i32) (local $cur_pages i32)"
+    )
+    .unwrap();
+    writeln!(
+        wat,
+        "    (if (i64.gt_u (local.get $len) (i64.const {max_len})) (then (unreachable)))"
+    )
+    .unwrap();
+    writeln!(wat, "    (local.set $w_off (global.get $__slice_wp))").unwrap();
+    writeln!(
+        wat,
+        "    (local.set $new_wp (i32.add (local.get $w_off) (i32.wrap_i64 (local.get $len))))"
+    )
+    .unwrap();
+    writeln!(
+        wat,
+        "    (if (i32.gt_u (local.get $new_wp) (i32.const {max_wp})) (then (unreachable)))"
+    )
+    .unwrap();
+    writeln!(
+        wat,
+        "    (local.set $needed_pages (i32.shr_u (i32.add (i32.shl (local.get $new_wp) (i32.const 3)) (i32.const 65535)) (i32.const 16)))"
+    )
+    .unwrap();
+    writeln!(wat, "    (local.set $cur_pages (memory.size))").unwrap();
+    writeln!(
+        wat,
+        "    (if (i32.gt_u (local.get $needed_pages) (local.get $cur_pages))"
+    )
+    .unwrap();
+    writeln!(wat, "      (then").unwrap();
+    writeln!(
+        wat,
+        "        (if (i32.lt_s (memory.grow (i32.sub (local.get $needed_pages) (local.get $cur_pages))) (i32.const 0))"
+    )
+    .unwrap();
+    writeln!(wat, "          (then (unreachable))").unwrap();
+    writeln!(wat, "        )").unwrap();
+    writeln!(wat, "      )").unwrap();
+    writeln!(wat, "    )").unwrap();
+    writeln!(
+        wat,
+        "    (memory.fill (i32.shl (local.get $w_off) (i32.const 3)) (i32.const 0) (i32.shl (i32.wrap_i64 (local.get $len)) (i32.const 3)))"
+    )
+    .unwrap();
+    writeln!(wat, "    (global.set $__slice_wp (local.get $new_wp))").unwrap();
+    writeln!(
+        wat,
+        "    (i64.or (i64.shl (i64.extend_i32_u (local.get $w_off)) (i64.const 32)) (i64.and (local.get $len) (i64.const 4294967295)))"
+    )
+    .unwrap();
+    writeln!(wat, "  )").unwrap();
+
+    writeln!(
+        wat,
+        "  (func $axiom_slice_write_u64 (export \"axiom_slice_write_u64\") (param $handle i64) (param $idx i64) (param $bits i64)"
+    )
+    .unwrap();
+    writeln!(
+        wat,
+        "    (local $len i64) (local $word i64) (local $cap_words i64)"
+    )
+    .unwrap();
+    writeln!(
+        wat,
+        "    (local.set $len (i64.and (local.get $handle) (i64.const 4294967295)))"
+    )
+    .unwrap();
+    writeln!(wat, "    (if (i64.lt_u (local.get $idx) (local.get $len))").unwrap();
+    writeln!(wat, "      (then").unwrap();
+    writeln!(
+        wat,
+        "        (local.set $word (i64.add (i64.shr_u (local.get $handle) (i64.const 32)) (local.get $idx)))"
+    )
+    .unwrap();
+    writeln!(
+        wat,
+        "        (local.set $cap_words (i64.extend_i32_u (i32.shl (memory.size) (i32.const 13))))"
+    )
+    .unwrap();
+    writeln!(
+        wat,
+        "        (if (i32.and (i64.ge_u (local.get $word) (i64.const 65536)) (i64.lt_u (local.get $word) (local.get $cap_words)))"
+    )
+    .unwrap();
+    writeln!(
+        wat,
+        "          (then (i64.store offset=0 align=8 (i32.shl (i32.wrap_i64 (local.get $word)) (i32.const 3)) (local.get $bits)))"
+    )
+    .unwrap();
+    writeln!(wat, "        )").unwrap();
+    writeln!(wat, "      )").unwrap();
+    writeln!(wat, "    )").unwrap();
+    writeln!(wat, "  )").unwrap();
+
+    writeln!(
+        wat,
+        "  (func $axiom_slice_read_u64 (export \"axiom_slice_read_u64\") (param $handle i64) (param $idx i64) (result i64)"
+    )
+    .unwrap();
+    writeln!(
+        wat,
+        "    (local $len i64) (local $word i64) (local $cap_words i64)"
+    )
+    .unwrap();
+    writeln!(
+        wat,
+        "    (local.set $len (i64.and (local.get $handle) (i64.const 4294967295)))"
+    )
+    .unwrap();
+    writeln!(wat, "    (if (i64.lt_u (local.get $idx) (local.get $len))").unwrap();
+    writeln!(wat, "      (then").unwrap();
+    writeln!(
+        wat,
+        "        (local.set $word (i64.add (i64.shr_u (local.get $handle) (i64.const 32)) (local.get $idx)))"
+    )
+    .unwrap();
+    writeln!(
+        wat,
+        "        (local.set $cap_words (i64.extend_i32_u (i32.shl (memory.size) (i32.const 13))))"
+    )
+    .unwrap();
+    writeln!(
+        wat,
+        "        (if (i32.and (i64.ge_u (local.get $word) (i64.const 65536)) (i64.lt_u (local.get $word) (local.get $cap_words)))"
+    )
+    .unwrap();
+    writeln!(
+        wat,
+        "          (then (return (i64.load offset=0 align=8 (i32.shl (i32.wrap_i64 (local.get $word)) (i32.const 3)))))"
+    )
+    .unwrap();
+    writeln!(wat, "        )").unwrap();
+    writeln!(wat, "      )").unwrap();
+    writeln!(wat, "    )").unwrap();
+    writeln!(wat, "    (i64.const 0)").unwrap();
+    writeln!(wat, "  )").unwrap();
+
+    writeln!(
+        wat,
+        "  (func $__axiom_slice_set_u64 (param $h i64) (param $idx i64) (param $val i64) (result i64)"
+    )
+    .unwrap();
+    writeln!(
+        wat,
+        "    (call $axiom_slice_write_u64 (local.get $h) (local.get $idx) (local.get $val))"
+    )
+    .unwrap();
+    writeln!(wat, "    (local.get $val)").unwrap();
+    writeln!(wat, "  )").unwrap();
+
+    writeln!(
+        wat,
+        "  (func $__axiom_slice_set_u8 (param $h i64) (param $idx i64) (param $val i64) (result i64)"
+    )
+    .unwrap();
+    writeln!(wat, "    (local $b i64)").unwrap();
+    writeln!(
+        wat,
+        "    (local.set $b (i64.and (local.get $val) (i64.const 255)))"
+    )
+    .unwrap();
+    writeln!(
+        wat,
+        "    (call $axiom_slice_write_u64 (local.get $h) (local.get $idx) (local.get $b))"
+    )
+    .unwrap();
+    writeln!(wat, "    (local.get $b)").unwrap();
+    writeln!(wat, "  )").unwrap();
+
+    writeln!(
+        wat,
+        "  (func $__axiom_slice_set_f64 (param $h i64) (param $idx i64) (param $val f64) (result f64)"
+    )
+    .unwrap();
+    writeln!(
+        wat,
+        "    (call $axiom_slice_write_u64 (local.get $h) (local.get $idx) (i64.reinterpret_f64 (local.get $val)))"
+    )
+    .unwrap();
+    writeln!(wat, "    (local.get $val)").unwrap();
+    writeln!(wat, "  )").unwrap();
+
+    writeln!(
+        wat,
+        "  (func $__axiom_slice_set_f32 (param $h i64) (param $idx i64) (param $val f32) (result f32)"
+    )
+    .unwrap();
+    writeln!(
+        wat,
+        "    (call $axiom_slice_write_u64 (local.get $h) (local.get $idx) (i64.extend_i32_u (i32.reinterpret_f32 (local.get $val))))"
+    )
+    .unwrap();
+    writeln!(wat, "    (local.get $val)").unwrap();
+    writeln!(wat, "  )").unwrap();
+}
+
+fn region_has_mem_store_u64(region: &MlirRegion) -> bool {
+    for block in &region.blocks {
+        for op in &block.ops {
+            if (op.dialect == "func" || op.dialect == "axiom") && op.op_name == "call" {
+                if let Some(MlirAttr::Symbol(s)) = op.get_attr("callee") {
+                    if s == "mem_store_u64" {
+                        return true;
+                    }
+                }
+            }
+            if op.regions.iter().any(region_has_mem_store_u64) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn slot_escapes_scalar_load_store(region: &MlirRegion, slot_id: u32) -> bool {
+    let target = MlirValue::Ssa(slot_id);
+    for block in &region.blocks {
+        for op in &block.ops {
+            if op.dialect == "memref" && op.op_name == "store" && extract_byte_offset(op) == 0 {
+                for (i, opnd) in op.operands.iter().enumerate() {
+                    if i != 1 && *opnd == target {
+                        return true;
+                    }
+                }
+            } else if ((op.dialect == "memref" && op.op_name == "load")
+                || (op.dialect == "axiom" && op.op_name == "load_mut"))
+                && extract_byte_offset(op) == 0
+            {
+                for (i, opnd) in op.operands.iter().enumerate() {
+                    if i != 0 && *opnd == target {
+                        return true;
+                    }
+                }
+            } else if op.operands.contains(&target) {
+                return true;
+            }
+            if op
+                .regions
+                .iter()
+                .any(|r| slot_escapes_scalar_load_store(r, slot_id))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn collect_scalar_mut_candidates(
+    region: &MlirRegion,
+    candidates: &mut BTreeMap<u32, &'static str>,
+) {
+    for block in &region.blocks {
+        for op in &block.ops {
+            if op.dialect == "memref" && op.op_name == "alloca" {
+                if let Some((MlirValue::Ssa(id), MlirType::MemRef { shape, elem_ty, .. })) =
+                    op.results.first()
+                {
+                    if shape.as_slice() == [1]
+                        && !matches!(
+                            **elem_ty,
+                            MlirType::AxiomPtr(_)
+                                | MlirType::AxiomBorrow(_)
+                                | MlirType::AxiomTok
+                                | MlirType::AxiomRegion
+                                | MlirType::Unit
+                        )
+                    {
+                        candidates.insert(*id, mlir_type_to_wat(elem_ty));
+                    }
+                }
+            }
+            for nested in &op.regions {
+                collect_scalar_mut_candidates(nested, candidates);
+            }
+        }
+    }
+}
+
+fn region_has_frame_alloca(
+    region: &MlirRegion,
+    scalar_mut_slots: &BTreeMap<u32, &'static str>,
+) -> bool {
+    for block in &region.blocks {
+        for op in &block.ops {
+            if op.dialect == "memref" && (op.op_name == "alloca" || op.op_name == "alloc") {
+                let is_promoted = op.op_name == "alloca"
+                    && matches!(
+                        op.results.first(),
+                        Some((MlirValue::Ssa(id), _)) if scalar_mut_slots.contains_key(id)
+                    );
+                if !is_promoted {
+                    return true;
+                }
+            }
+            if op
+                .regions
+                .iter()
+                .any(|r| region_has_frame_alloca(r, scalar_mut_slots))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn collect_ssa_declarations(
+    region: &MlirRegion,
+    ssa_vars: &mut BTreeMap<u32, &'static str>,
+) {
+    for block in &region.blocks {
+        for (val, ty) in &block.args {
+            if *ty == MlirType::Unit {
+                continue;
+            }
+            if let MlirValue::Ssa(id) = val {
+                ssa_vars.insert(*id, mlir_type_to_wat(ty));
+            }
+        }
+        for op in &block.ops {
+            for (val, ty) in &op.results {
+                if *ty == MlirType::Unit {
+                    continue;
+                }
+                if let MlirValue::Ssa(id) = val {
+                    ssa_vars.insert(*id, mlir_type_to_wat(ty));
+                }
+            }
+            for nested in &op.regions {
+                collect_ssa_declarations(nested, ssa_vars);
+            }
+        }
+    }
+}
+
+fn emit_wat_func(
+    wat: &mut String,
+    func_op: &MlirOp,
+    uses_word_mem: bool,
+    uses_v70: bool,
+    rodata_strings: &HashMap<String, (u32, u32)>,
+    callee_sigs: &HashMap<String, Vec<&'static str>>,
+) -> Result<(), MlirError> {
+    let func_name = func_op
+        .get_attr("sym_name")
+        .and_then(|a| match a {
+            MlirAttr::String(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .unwrap_or("anon");
+
+    write!(wat, "  (func ${func_name} (export \"{func_name}\")").unwrap();
+    if func_name.contains('_') {
+        let kebab = func_name.replace('_', "-");
+        write!(wat, " (export \"{kebab}\")").unwrap();
+    }
+
+    let func_region = func_op.regions.first();
+    let entry_block = func_region.and_then(|r| r.entry_block());
+
+    let mut val_types = HashMap::new();
+    if let Some(region) = func_region {
+        for b in &region.blocks {
+            collect_value_types_in_block(b, &mut val_types);
+        }
+    }
+
+    if let Some(block) = entry_block {
+        for (arg_val, arg_ty) in &block.args {
+            if *arg_ty == MlirType::Unit {
+                continue;
+            }
+            let wat_ty = mlir_type_to_wat(arg_ty);
+            let arg_name = match arg_val {
+                MlirValue::Named(n) => n.clone(),
+                MlirValue::Ssa(id) => format!("arg{id}"),
+            };
+            write!(wat, " (param ${arg_name} {wat_ty})").unwrap();
+        }
+    }
+
+    let ret_wat_ty = match func_op.get_attr("function_type") {
+        Some(MlirAttr::Type(MlirType::Function { outputs, .. })) => {
+            if outputs.is_empty() || outputs[0] == MlirType::Unit {
+                None
+            } else {
+                Some(mlir_type_to_wat(&outputs[0]))
+            }
+        }
+        _ => Some("i64"),
+    };
+
+    if let Some(r_ty) = ret_wat_ty {
+        writeln!(wat, " (result {r_ty})").unwrap();
+    } else {
+        writeln!(wat).unwrap();
+    }
+
+    if let Some(region) = func_region {
+        let mut scalar_mut_slots = BTreeMap::new();
+        if uses_word_mem {
+            let mut candidates = BTreeMap::new();
+            collect_scalar_mut_candidates(region, &mut candidates);
+            for (slot_id, slot_ty) in candidates {
+                if !slot_escapes_scalar_load_store(region, slot_id) {
+                    scalar_mut_slots.insert(slot_id, slot_ty);
+                }
+            }
+        }
+
+        let has_alloca = region_has_frame_alloca(region, &scalar_mut_slots);
+        let has_mem_store_u64 = region_has_mem_store_u64(region);
+        let mut ssa_vars = BTreeMap::new();
+        collect_ssa_declarations(region, &mut ssa_vars);
+        for (&slot_id, &slot_ty) in &scalar_mut_slots {
+            ssa_vars.insert(slot_id, slot_ty);
+        }
+
+        if has_alloca {
+            writeln!(wat, "    (local $__fp i32)").unwrap();
+        }
+        if has_mem_store_u64 {
+            writeln!(wat, "    (local $__mem_val i64)").unwrap();
+        }
+        for (id, ty) in &ssa_vars {
+            writeln!(wat, "    (local $s{id} {ty})").unwrap();
+        }
+        if has_alloca {
+            writeln!(wat, "    (global.get $__sp)").unwrap();
+            writeln!(wat, "    (local.set $__fp)").unwrap();
+        }
+
+        let ctx = FuncEmitCtx {
+            val_types,
+            scalar_mut_slots,
+            callee_sigs: callee_sigs.clone(),
+            yield_target_tys: Vec::new(),
+            has_alloca,
+            ret_wat_ty,
+            uses_v70,
+            rodata_strings,
+        };
+
+        for block in &region.blocks {
+            emit_wat_block(wat, block, &ctx)?;
+        }
+    } else if let Some(r_ty) = ret_wat_ty {
+        writeln!(wat, "    ({})", wat_zero_const(r_ty)).unwrap();
+    }
+
+    writeln!(wat, "  )").unwrap();
+    Ok(())
+}
+
+fn emit_wat_block(
+    wat: &mut String,
+    block: &MlirBlock,
+    ctx: &FuncEmitCtx<'_>,
+) -> Result<(), MlirError> {
+    for op in &block.ops {
+        emit_wat_op(wat, op, ctx)?;
+    }
+    Ok(())
+}
+
+fn extract_byte_offset(op: &MlirOp) -> u32 {
+    if let Some(MlirAttr::Int(off, _)) = op.get_attr("byte_offset") {
+        if *off >= 0 {
+            return *off as u32;
+        }
+    }
+    0
+}
+
+fn alloca_byte_size(op: &MlirOp) -> u32 {
+    if let Some((_, MlirType::MemRef { shape, elem_ty, .. })) = op.results.first() {
+        let count: u32 = shape
+            .iter()
+            .map(|&d| if d > 0 { d as u32 } else { 1 })
+            .fold(1u32, |acc, d| acc.saturating_mul(d));
+        let elem_bytes = match elem_ty.bitwidth() {
+            0..=8 => 1,
+            9..=16 => 2,
+            17..=32 => 4,
+            _ => 8,
+        };
+        let raw = count.saturating_mul(elem_bytes).max(8);
+        (raw + 7) & !7
+    } else {
+        8
+    }
+}
+
+fn emit_wat_int_operands_cast(
+    wat: &mut String,
+    operands: &[MlirValue],
+    target_ty: &str,
+    ctx: &FuncEmitCtx<'_>,
+) {
+    for opnd in operands {
+        emit_wat_operand(wat, opnd);
+        let actual_ty = ctx.wat_ty_of(opnd);
+        if actual_ty == "i32" && target_ty == "i64" {
+            writeln!(wat, "    (i64.extend_i32_u)").unwrap();
+        } else if actual_ty == "i64" && target_ty == "i32" {
+            writeln!(wat, "    (i32.wrap_i64)").unwrap();
+        }
+    }
+}
+
+fn emit_wat_value_cast(
+    wat: &mut String,
+    opnd: &MlirValue,
+    target_ty: &str,
+    ctx: &FuncEmitCtx<'_>,
+) {
+    emit_wat_operand(wat, opnd);
+    let actual_mlir_ty = ctx.val_types.get(opnd);
+    let actual_ty = actual_mlir_ty.map(mlir_type_to_wat).unwrap_or("i64");
+    if actual_ty == target_ty {
+        return;
+    }
+    let is_unsigned = matches!(actual_mlir_ty, Some(MlirType::UI(_) | MlirType::Bool));
+    match (actual_ty, target_ty) {
+        ("i64", "f64") => {
+            if is_unsigned {
+                writeln!(wat, "    (f64.convert_i64_u)").unwrap();
+            } else {
+                writeln!(wat, "    (f64.convert_i64_s)").unwrap();
+            }
+        }
+        ("i32", "f64") => {
+            if is_unsigned {
+                writeln!(wat, "    (f64.convert_i32_u)").unwrap();
+            } else {
+                writeln!(wat, "    (f64.convert_i32_s)").unwrap();
+            }
+        }
+        ("f32", "f64") => {
+            writeln!(wat, "    (f64.promote_f32)").unwrap();
+        }
+        ("i64", "f32") => {
+            if is_unsigned {
+                writeln!(wat, "    (f32.convert_i64_u)").unwrap();
+            } else {
+                writeln!(wat, "    (f32.convert_i64_s)").unwrap();
+            }
+        }
+        ("i32", "f32") => {
+            if is_unsigned {
+                writeln!(wat, "    (f32.convert_i32_u)").unwrap();
+            } else {
+                writeln!(wat, "    (f32.convert_i32_s)").unwrap();
+            }
+        }
+        ("f64", "f32") => {
+            writeln!(wat, "    (f32.demote_f64)").unwrap();
+        }
+        ("i32", "i64") => {
+            if matches!(actual_mlir_ty, Some(MlirType::SI(_))) {
+                writeln!(wat, "    (i64.extend_i32_s)").unwrap();
+            } else {
+                writeln!(wat, "    (i64.extend_i32_u)").unwrap();
+            }
+        }
+        ("i64", "i32") => {
+            writeln!(wat, "    (i32.wrap_i64)").unwrap();
+        }
+        ("f64", "i64") => {
+            writeln!(wat, "    (i64.trunc_sat_f64_s)").unwrap();
+        }
+        ("f32", "i64") => {
+            writeln!(wat, "    (i64.trunc_sat_f32_s)").unwrap();
+        }
+        ("f64", "i32") => {
+            writeln!(wat, "    (i32.trunc_sat_f64_s)").unwrap();
+        }
+        ("f32", "i32") => {
+            writeln!(wat, "    (i32.trunc_sat_f32_s)").unwrap();
+        }
+        _ => {}
+    }
+}
+
+fn region_yield_arity(region: &MlirRegion) -> Option<usize> {
+    for block in &region.blocks {
+        for op in &block.ops {
+            if (op.dialect == "scf" || op.dialect == "axiom") && op.op_name == "yield" {
+                return Some(op.operands.len());
+            }
+        }
+    }
+    None
+}
+
+fn emit_wat_op(wat: &mut String, op: &MlirOp, ctx: &FuncEmitCtx<'_>) -> Result<(), MlirError> {
+    let res_info = op.results.first();
+    let res_wat_ty = res_info
+        .map(|(_, ty)| mlir_type_to_wat(ty))
+        .unwrap_or("i64");
+
+    match (op.dialect.as_str(), op.op_name.as_str()) {
+        ("arith", "constant") => {
+            if let Some((_, MlirType::Unit)) = res_info {
+                return Ok(());
+            }
+            if ctx.uses_v70
+                && matches!(res_info, Some((_, MlirType::Custom(t))) if t == "!axiom.str")
+            {
+                let (off, len) = match op.get_attr("value") {
+                    Some(MlirAttr::String(s)) => ctx
+                        .rodata_strings
+                        .get(s)
+                        .copied()
+                        .unwrap_or((WASM_V70_RODATA_BASE, 0)),
+                    _ => (WASM_V70_RODATA_BASE, 0),
+                };
+                writeln!(wat, "    (i32.const {off})").unwrap();
+                writeln!(wat, "    (i32.const {len})").unwrap();
+                writeln!(wat, "    (call $__v70_str_from_rodata)").unwrap();
+                if let Some((MlirValue::Ssa(id), _)) = res_info {
+                    writeln!(wat, "    (local.set $s{id})").unwrap();
+                }
+                return Ok(());
+            }
+            if let Some(attr) = op.get_attr("value") {
+                match attr {
+                    MlirAttr::Int(v, ty) => {
+                        let wat_ty = mlir_type_to_wat(ty);
+                        writeln!(wat, "    ({wat_ty}.const {v})").unwrap();
+                    }
+                    MlirAttr::Float(f) => {
+                        let f_str = format_wat_float_literal(f);
+                        let f_ty = if res_wat_ty == "f32" { "f32" } else { "f64" };
+                        writeln!(wat, "    ({f_ty}.const {f_str})").unwrap();
+                    }
+                    MlirAttr::Bool(b) => {
+                        writeln!(wat, "    (i32.const {})", if *b { 1 } else { 0 }).unwrap();
+                    }
+                    _ => {
+                        writeln!(wat, "    ({})", wat_zero_const(res_wat_ty)).unwrap();
+                    }
+                }
+            }
+            if let Some((MlirValue::Ssa(id), _)) = res_info {
+                writeln!(wat, "    (local.set $s{id})").unwrap();
+            }
+        }
+        ("arith", "addi") => {
+            let w = if res_wat_ty == "i32" { "i32" } else { "i64" };
+            emit_wat_int_operands_cast(wat, &op.operands, w, ctx);
+            writeln!(wat, "    ({w}.add)").unwrap();
+            if let Some((MlirValue::Ssa(id), _)) = res_info {
+                writeln!(wat, "    (local.set $s{id})").unwrap();
+            }
+        }
+        ("arith", "subi") => {
+            let w = if res_wat_ty == "i32" { "i32" } else { "i64" };
+            emit_wat_int_operands_cast(wat, &op.operands, w, ctx);
+            writeln!(wat, "    ({w}.sub)").unwrap();
+            if let Some((MlirValue::Ssa(id), _)) = res_info {
+                writeln!(wat, "    (local.set $s{id})").unwrap();
+            }
+        }
+        ("arith", "muli") => {
+            let w = if res_wat_ty == "i32" { "i32" } else { "i64" };
+            emit_wat_int_operands_cast(wat, &op.operands, w, ctx);
+            writeln!(wat, "    ({w}.mul)").unwrap();
+            if let Some((MlirValue::Ssa(id), _)) = res_info {
+                writeln!(wat, "    (local.set $s{id})").unwrap();
+            }
+        }
+        ("arith", "divsi") => {
+            let w = if res_wat_ty == "i32" { "i32" } else { "i64" };
+            emit_wat_int_operands_cast(wat, &op.operands, w, ctx);
+            writeln!(wat, "    ({w}.div_s)").unwrap();
+            if let Some((MlirValue::Ssa(id), _)) = res_info {
+                writeln!(wat, "    (local.set $s{id})").unwrap();
+            }
+        }
+        ("arith", "divui") => {
+            let w = if res_wat_ty == "i32" { "i32" } else { "i64" };
+            emit_wat_int_operands_cast(wat, &op.operands, w, ctx);
+            writeln!(wat, "    ({w}.div_u)").unwrap();
+            if let Some((MlirValue::Ssa(id), _)) = res_info {
+                writeln!(wat, "    (local.set $s{id})").unwrap();
+            }
+        }
+        ("arith", "remsi") => {
+            let w = if res_wat_ty == "i32" { "i32" } else { "i64" };
+            emit_wat_int_operands_cast(wat, &op.operands, w, ctx);
+            writeln!(wat, "    ({w}.rem_s)").unwrap();
+            if let Some((MlirValue::Ssa(id), _)) = res_info {
+                writeln!(wat, "    (local.set $s{id})").unwrap();
+            }
+        }
+        ("arith", "remui") => {
+            let w = if res_wat_ty == "i32" { "i32" } else { "i64" };
+            emit_wat_int_operands_cast(wat, &op.operands, w, ctx);
+            writeln!(wat, "    ({w}.rem_u)").unwrap();
+            if let Some((MlirValue::Ssa(id), _)) = res_info {
+                writeln!(wat, "    (local.set $s{id})").unwrap();
+            }
+        }
+        ("arith", "andi") => {
+            let w = if res_wat_ty == "i32" { "i32" } else { "i64" };
+            emit_wat_int_operands_cast(wat, &op.operands, w, ctx);
+            writeln!(wat, "    ({w}.and)").unwrap();
+            if let Some((MlirValue::Ssa(id), _)) = res_info {
+                writeln!(wat, "    (local.set $s{id})").unwrap();
+            }
+        }
+        ("arith", "ori") => {
+            let w = if res_wat_ty == "i32" { "i32" } else { "i64" };
+            emit_wat_int_operands_cast(wat, &op.operands, w, ctx);
+            writeln!(wat, "    ({w}.or)").unwrap();
+            if let Some((MlirValue::Ssa(id), _)) = res_info {
+                writeln!(wat, "    (local.set $s{id})").unwrap();
+            }
+        }
+        ("arith", "xori") => {
+            let w = if res_wat_ty == "i32" { "i32" } else { "i64" };
+            emit_wat_int_operands_cast(wat, &op.operands, w, ctx);
+            writeln!(wat, "    ({w}.xor)").unwrap();
+            if let Some((MlirValue::Ssa(id), _)) = res_info {
+                writeln!(wat, "    (local.set $s{id})").unwrap();
+            }
+        }
+        ("arith", "shli") => {
+            let w = if res_wat_ty == "i32" { "i32" } else { "i64" };
+            emit_wat_int_operands_cast(wat, &op.operands, w, ctx);
+            writeln!(wat, "    ({w}.shl)").unwrap();
+            if let Some((MlirValue::Ssa(id), _)) = res_info {
+                writeln!(wat, "    (local.set $s{id})").unwrap();
+            }
+        }
+        ("arith", "shrsi") => {
+            let w = if res_wat_ty == "i32" { "i32" } else { "i64" };
+            emit_wat_int_operands_cast(wat, &op.operands, w, ctx);
+            writeln!(wat, "    ({w}.shr_s)").unwrap();
+            if let Some((MlirValue::Ssa(id), _)) = res_info {
+                writeln!(wat, "    (local.set $s{id})").unwrap();
+            }
+        }
+        ("arith", "shrui") => {
+            let w = if res_wat_ty == "i32" { "i32" } else { "i64" };
+            emit_wat_int_operands_cast(wat, &op.operands, w, ctx);
+            writeln!(wat, "    ({w}.shr_u)").unwrap();
+            if let Some((MlirValue::Ssa(id), _)) = res_info {
+                writeln!(wat, "    (local.set $s{id})").unwrap();
+            }
+        }
+        ("arith", "negf") => {
+            let f_ty = if res_wat_ty == "f32" { "f32" } else { "f64" };
+            if let Some(arg) = op.operands.first() {
+                emit_wat_value_cast(wat, arg, f_ty, ctx);
+            } else {
+                writeln!(wat, "    ({})", wat_zero_const(f_ty)).unwrap();
+            }
+            writeln!(wat, "    ({f_ty}.neg)").unwrap();
+            if let Some((MlirValue::Ssa(id), _)) = res_info {
+                writeln!(wat, "    (local.set $s{id})").unwrap();
+            }
+        }
+        ("arith", "addf") | ("arith", "subf") | ("arith", "mulf") | ("arith", "divf") => {
+            let f_ty = if res_wat_ty == "f32" { "f32" } else { "f64" };
+            let is_unary_negf = op.op_name == "subf"
+                && op.operands.len() == 2
+                && matches!(
+                    (&op.operands[0], res_info),
+                    (MlirValue::Ssa(z_id), Some((MlirValue::Ssa(r_id), _)))
+                        if *z_id == *r_id + 1
+                );
+            if is_unary_negf {
+                emit_wat_value_cast(wat, &op.operands[1], f_ty, ctx);
+                writeln!(wat, "    ({f_ty}.neg)").unwrap();
+            } else {
+                for opnd in &op.operands {
+                    emit_wat_value_cast(wat, opnd, f_ty, ctx);
+                }
+                let f_op = match op.op_name.as_str() {
+                    "addf" => "add",
+                    "subf" => "sub",
+                    "mulf" => "mul",
+                    _ => "div",
+                };
+                writeln!(wat, "    ({f_ty}.{f_op})").unwrap();
+            }
+            if let Some((MlirValue::Ssa(id), _)) = res_info {
+                writeln!(wat, "    (local.set $s{id})").unwrap();
+            }
+        }
+        ("arith", "cmpf") => {
+            let f_ty = if op.operands.iter().any(|v| ctx.wat_ty_of(v) == "f64") {
+                "f64"
+            } else if op.operands.iter().any(|v| ctx.wat_ty_of(v) == "f32") {
+                "f32"
+            } else {
+                "f64"
+            };
+            for opnd in &op.operands {
+                emit_wat_value_cast(wat, opnd, f_ty, ctx);
+            }
+            let pred = op
+                .get_attr("predicate")
+                .and_then(|a| match a {
+                    MlirAttr::String(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .unwrap_or("oeq");
+            let cmp_op = match pred {
+                "une" | "one" => "ne",
+                "olt" | "ult" => "lt",
+                "ole" | "ule" => "le",
+                "ogt" | "ugt" => "gt",
+                "oge" | "uge" => "ge",
+                _ => "eq",
+            };
+            writeln!(wat, "    ({f_ty}.{cmp_op})").unwrap();
+            if let Some((MlirValue::Ssa(id), _)) = res_info {
+                writeln!(wat, "    (local.set $s{id})").unwrap();
+            }
+        }
+        ("arith", "cmpi") => {
+            let cmp_w = op
+                .operands
+                .first()
+                .map(|v| ctx.wat_ty_of(v))
+                .filter(|&t| t == "i32")
+                .unwrap_or("i64");
+            emit_wat_int_operands_cast(wat, &op.operands, cmp_w, ctx);
+            let pred = op
+                .get_attr("predicate")
+                .and_then(|a| match a {
+                    MlirAttr::String(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .unwrap_or("eq");
+            let suffix = match pred {
+                "sle" => "le_s",
+                "slt" => "lt_s",
+                "sge" => "ge_s",
+                "sgt" => "gt_s",
+                "ule" => "le_u",
+                "ult" => "lt_u",
+                "uge" => "ge_u",
+                "ugt" => "gt_u",
+                "ne" => "ne",
+                _ => "eq",
+            };
+            writeln!(wat, "    ({cmp_w}.{suffix})").unwrap();
+            if let Some((MlirValue::Ssa(id), _)) = res_info {
+                writeln!(wat, "    (local.set $s{id})").unwrap();
+            }
+        }
+        ("arith", "identity") => {
+            if let Some(arg) = op.operands.first() {
+                emit_wat_operand(wat, arg);
+            }
+            if let Some((MlirValue::Ssa(id), _)) = res_info {
+                writeln!(wat, "    (local.set $s{id})").unwrap();
+            }
+        }
+        ("func", "call") | ("axiom", "call") => {
+            let callee = op
+                .get_attr("callee")
+                .and_then(|a| match a {
+                    MlirAttr::Symbol(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .unwrap_or("unknown");
+            if callee == "mem_load_u64" {
+                if let Some(idx_op) = op.operands.first() {
+                    emit_wat_int_operands_cast(wat, std::slice::from_ref(idx_op), "i32", ctx);
+                } else {
+                    writeln!(wat, "    (i32.const 0)").unwrap();
+                }
+                writeln!(wat, "    (i32.const 65535)").unwrap();
+                writeln!(wat, "    (i32.and)").unwrap();
+                writeln!(wat, "    (i32.const 3)").unwrap();
+                writeln!(wat, "    (i32.shl)").unwrap();
+                writeln!(wat, "    (i64.load offset=0 align=8)").unwrap();
+                if res_wat_ty == "i32" {
+                    writeln!(wat, "    (i32.wrap_i64)").unwrap();
+                }
+                if let Some((MlirValue::Ssa(id), ty)) = res_info {
+                    if *ty != MlirType::Unit {
+                        writeln!(wat, "    (local.set $s{id})").unwrap();
+                    }
+                }
+            } else if callee == "mem_store_u64" {
+                if let Some(val_op) = op.operands.get(1) {
+                    emit_wat_int_operands_cast(wat, std::slice::from_ref(val_op), "i64", ctx);
+                } else {
+                    writeln!(wat, "    (i64.const 0)").unwrap();
+                }
+                writeln!(wat, "    (local.set $__mem_val)").unwrap();
+                if let Some(idx_op) = op.operands.first() {
+                    emit_wat_int_operands_cast(wat, std::slice::from_ref(idx_op), "i32", ctx);
+                } else {
+                    writeln!(wat, "    (i32.const 0)").unwrap();
+                }
+                writeln!(wat, "    (i32.const 65535)").unwrap();
+                writeln!(wat, "    (i32.and)").unwrap();
+                writeln!(wat, "    (i32.const 3)").unwrap();
+                writeln!(wat, "    (i32.shl)").unwrap();
+                writeln!(wat, "    (local.get $__mem_val)").unwrap();
+                writeln!(wat, "    (i64.store offset=0 align=8)").unwrap();
+                if let Some((res_val, ty)) = res_info {
+                    if *ty != MlirType::Unit {
+                        writeln!(wat, "    (local.get $__mem_val)").unwrap();
+                        if res_wat_ty == "i32" {
+                            writeln!(wat, "    (i32.wrap_i64)").unwrap();
+                        }
+                        if let MlirValue::Ssa(id) = res_val {
+                            writeln!(wat, "    (local.set $s{id})").unwrap();
+                        }
+                    }
+                }
+            } else if callee == "wasm_mem_load_u8" || callee == "mem_load_u8" {
+                if let Some(addr_op) = op.operands.first() {
+                    emit_wat_int_operands_cast(wat, std::slice::from_ref(addr_op), "i32", ctx);
+                } else {
+                    writeln!(wat, "    (i32.const 0)").unwrap();
+                }
+                writeln!(wat, "    (i32.const 262143)").unwrap();
+                writeln!(wat, "    (i32.and)").unwrap();
+                writeln!(wat, "    (i32.load8_u)").unwrap();
+                if res_wat_ty != "i32" {
+                    writeln!(wat, "    (i64.extend_i32_u)").unwrap();
+                }
+                if let Some((MlirValue::Ssa(id), ty)) = res_info {
+                    if *ty != MlirType::Unit {
+                        writeln!(wat, "    (local.set $s{id})").unwrap();
+                    }
+                }
+            } else if callee == "wasm_mem_store_u8" || callee == "mem_store_u8" {
+                if let Some(addr_op) = op.operands.first() {
+                    emit_wat_int_operands_cast(wat, std::slice::from_ref(addr_op), "i32", ctx);
+                } else {
+                    writeln!(wat, "    (i32.const 0)").unwrap();
+                }
+                writeln!(wat, "    (i32.const 262143)").unwrap();
+                writeln!(wat, "    (i32.and)").unwrap();
+                if let Some(byte_op) = op.operands.get(1) {
+                    emit_wat_int_operands_cast(wat, std::slice::from_ref(byte_op), "i32", ctx);
+                } else {
+                    writeln!(wat, "    (i32.const 0)").unwrap();
+                }
+                writeln!(wat, "    (i32.store8)").unwrap();
+                if let Some((res_val, ty)) = res_info {
+                    if *ty != MlirType::Unit {
+                        let w = if res_wat_ty == "i32" { "i32" } else { "i64" };
+                        if let Some(byte_op) = op.operands.get(1) {
+                            emit_wat_int_operands_cast(
+                                wat,
+                                std::slice::from_ref(byte_op),
+                                w,
+                                ctx,
+                            );
+                        } else {
+                            writeln!(wat, "    ({w}.const 0)").unwrap();
+                        }
+                        writeln!(wat, "    ({w}.const 255)").unwrap();
+                        writeln!(wat, "    ({w}.and)").unwrap();
+                        if let MlirValue::Ssa(id) = res_val {
+                            writeln!(wat, "    (local.set $s{id})").unwrap();
+                        }
+                    }
+                }
+            } else if try_emit_wat_builtin_call(wat, callee, op, res_info, res_wat_ty, ctx) {
+                // Handled by built-in AXIOM v4.0 intrinsic emitter
+            } else {
+                if let Some(param_tys) = ctx.callee_sigs.get(callee) {
+                    if param_tys.len() == op.operands.len() {
+                        for (opnd, &p_ty) in op.operands.iter().zip(param_tys.iter()) {
+                            emit_wat_value_cast(wat, opnd, p_ty, ctx);
+                        }
+                    } else {
+                        emit_wat_operands(wat, &op.operands);
+                    }
+                } else {
+                    emit_wat_operands(wat, &op.operands);
+                }
+                writeln!(wat, "    (call ${callee})").unwrap();
+                if let Some((MlirValue::Ssa(id), ty)) = res_info {
+                    if *ty != MlirType::Unit {
+                        writeln!(wat, "    (local.set $s{id})").unwrap();
+                    }
+                }
+            }
+        }
+        ("func", "return") | ("axiom", "ret") => {
+            if let Some(r_ty) = ctx.ret_wat_ty {
+                if let Some(arg) = op.operands.first() {
+                    emit_wat_value_cast(wat, arg, r_ty, ctx);
+                }
+            }
+            if ctx.has_alloca {
+                writeln!(wat, "    (local.get $__fp)").unwrap();
+                writeln!(wat, "    (global.set $__sp)").unwrap();
+            }
+            writeln!(wat, "    (return)").unwrap();
+        }
+        ("scf", "if") | ("axiom", "gamma") => {
+            if let Some(cond) = op.operands.first() {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(cond), "i32", ctx);
+            }
+            let has_val_res = matches!(res_info, Some((_, ty)) if *ty != MlirType::Unit);
+            let branch_ctx = if has_val_res {
+                ctx.with_yield_targets(vec![res_wat_ty])
+            } else {
+                ctx.with_yield_targets(Vec::new())
+            };
+            if has_val_res {
+                writeln!(wat, "    (if (result {res_wat_ty})").unwrap();
+            } else {
+                writeln!(wat, "    (if").unwrap();
+            }
+            if let Some(then_r) = op.regions.first() {
+                writeln!(wat, "      (then").unwrap();
+                for b in &then_r.blocks {
+                    emit_wat_block(wat, b, &branch_ctx)?;
+                }
+                writeln!(wat, "      )").unwrap();
+            }
+            if let Some(else_r) = op.regions.get(1) {
+                writeln!(wat, "      (else").unwrap();
+                for b in &else_r.blocks {
+                    emit_wat_block(wat, b, &branch_ctx)?;
+                }
+                writeln!(wat, "      )").unwrap();
+            }
+            writeln!(wat, "    )").unwrap();
+            if has_val_res {
+                if let Some((MlirValue::Ssa(id), _)) = res_info {
+                    writeln!(wat, "    (local.set $s{id})").unwrap();
+                }
+            }
+        }
+        ("scf", "while") | ("axiom", "theta") => {
+            let theta_id = res_info
+                .and_then(|(v, _)| match v {
+                    MlirValue::Ssa(id) => Some(*id),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let cond_args: Vec<u32> = op
+                .regions
+                .first()
+                .and_then(|r| r.entry_block())
+                .map(|b| {
+                    b.args
+                        .iter()
+                        .filter_map(|(v, _)| match v {
+                            MlirValue::Ssa(id) => Some(*id),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let step_args: Vec<u32> = op
+                .regions
+                .get(1)
+                .and_then(|r| r.entry_block())
+                .map(|b| {
+                    b.args
+                        .iter()
+                        .filter_map(|(v, _)| match v {
+                            MlirValue::Ssa(id) => Some(*id),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let res_ids: Vec<u32> = op
+                .results
+                .iter()
+                .filter_map(|(v, _)| match v {
+                    MlirValue::Ssa(id) => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            let res_wat_tys: Vec<&'static str> = op
+                .results
+                .iter()
+                .filter_map(|(v, ty)| match v {
+                    MlirValue::Ssa(_) => Some(mlir_type_to_wat(ty)),
+                    _ => None,
+                })
+                .collect();
+
+            for (i, init_op) in op.operands.iter().enumerate() {
+                if let Some(&c_id) = cond_args.get(i) {
+                    let c_ty = ctx.wat_ty_of(&MlirValue::Ssa(c_id));
+                    emit_wat_value_cast(wat, init_op, c_ty, ctx);
+                    writeln!(wat, "    (local.set $s{c_id})").unwrap();
+                }
+                if let Some(&r_id) = res_ids.get(i) {
+                    let r_ty = ctx.wat_ty_of(&MlirValue::Ssa(r_id));
+                    emit_wat_value_cast(wat, init_op, r_ty, ctx);
+                    writeln!(wat, "    (local.set $s{r_id})").unwrap();
+                }
+            }
+
+            writeln!(wat, "    (block $theta_brk_{theta_id}").unwrap();
+            writeln!(wat, "      (loop $theta_lp_{theta_id}").unwrap();
+            if let Some(cond_r) = op.regions.first() {
+                for b in &cond_r.blocks {
+                    emit_wat_block(wat, b, ctx)?;
+                }
+            }
+            writeln!(wat, "        (i32.eqz)").unwrap();
+            writeln!(wat, "        (br_if $theta_brk_{theta_id})").unwrap();
+
+            for (i, &s_id) in step_args.iter().enumerate() {
+                if let Some(&c_id) = cond_args.get(i) {
+                    writeln!(wat, "        (local.get $s{c_id})").unwrap();
+                    writeln!(wat, "        (local.set $s{s_id})").unwrap();
+                }
+            }
+
+            let pop_count = op
+                .regions
+                .get(1)
+                .and_then(region_yield_arity)
+                .map(|n| n.min(res_ids.len()))
+                .unwrap_or(res_ids.len());
+            let step_targets: Vec<&'static str> =
+                res_wat_tys.iter().take(pop_count).copied().collect();
+            let step_ctx = ctx.with_yield_targets(step_targets);
+
+            if let Some(step_r) = op.regions.get(1) {
+                for b in &step_r.blocks {
+                    emit_wat_block(wat, b, &step_ctx)?;
+                }
+            }
+            for i in (0..pop_count).rev() {
+                if let Some(&c_id) = cond_args.get(i) {
+                    writeln!(wat, "        (local.tee $s{c_id})").unwrap();
+                }
+                if let Some(&r_id) = res_ids.get(i) {
+                    writeln!(wat, "        (local.set $s{r_id})").unwrap();
+                }
+            }
+            writeln!(wat, "        (br $theta_lp_{theta_id})").unwrap();
+            writeln!(wat, "      )").unwrap();
+            writeln!(wat, "    )").unwrap();
+        }
+        ("scf", "condition") | ("axiom", "condition") => {
+            if let Some(cond_op) = op.operands.first() {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(cond_op), "i32", ctx);
+            } else {
+                writeln!(wat, "    (i32.const 0)").unwrap();
+            }
+        }
+        ("scf", "yield") | ("axiom", "yield") => {
+            if ctx.yield_target_tys.len() == op.operands.len() && !ctx.yield_target_tys.is_empty() {
+                for (arg, &target_ty) in op.operands.iter().zip(ctx.yield_target_tys.iter()) {
+                    emit_wat_value_cast(wat, arg, target_ty, ctx);
+                }
+            } else {
+                for arg in &op.operands {
+                    emit_wat_operand(wat, arg);
+                }
+            }
+        }
+        ("axiom", "dup") => {
+            if let Some(ptr) = op.operands.first() {
+                let op_ty = op
+                    .get_attr("operand_type")
+                    .and_then(|a| match a {
+                        MlirAttr::Type(t) => Some(t),
+                        _ => None,
+                    })
+                    .or_else(|| ctx.val_types.get(ptr));
+                if matches!(op_ty, Some(MlirType::AxiomPtr(_))) {
+                    emit_wat_operand(wat, ptr);
+                    emit_wat_operand(wat, ptr);
+                    writeln!(wat, "    (i32.load offset=0)").unwrap();
+                    writeln!(wat, "    (i32.const 1)").unwrap();
+                    writeln!(wat, "    (i32.add)").unwrap();
+                    writeln!(wat, "    (i32.store offset=0)").unwrap();
+                } else if ctx.uses_v70
+                    && matches!(op_ty, Some(MlirType::Custom(s)) if s == "!axiom.str" || s.starts_with("!axiom.vec<"))
+                {
+                    emit_wat_operand(wat, ptr);
+                    writeln!(wat, "    (call $__v70_rc_dup)").unwrap();
+                }
+            }
+        }
+        ("axiom", "drop") => {
+            if let Some(ptr) = op.operands.first() {
+                let op_ty = op
+                    .get_attr("operand_type")
+                    .and_then(|a| match a {
+                        MlirAttr::Type(t) => Some(t),
+                        _ => None,
+                    })
+                    .or_else(|| ctx.val_types.get(ptr));
+                if matches!(op_ty, Some(MlirType::AxiomPtr(_))) {
+                    emit_wat_operand(wat, ptr);
+                    emit_wat_operand(wat, ptr);
+                    writeln!(wat, "    (i32.load offset=0)").unwrap();
+                    writeln!(wat, "    (i32.const 1)").unwrap();
+                    writeln!(wat, "    (i32.sub)").unwrap();
+                    writeln!(wat, "    (i32.store offset=0)").unwrap();
+                } else if ctx.uses_v70
+                    && matches!(op_ty, Some(MlirType::Custom(s)) if s == "!axiom.str" || s.starts_with("!axiom.vec<"))
+                {
+                    emit_wat_operand(wat, ptr);
+                    writeln!(wat, "    (call $__v70_rc_drop)").unwrap();
+                }
+            }
+        }
+        ("axiom", "drop_reuse") => {
+            if let Some(ptr) = op.operands.first() {
+                emit_wat_operand(wat, ptr);
+                writeln!(wat, "    (i32.load offset=0)").unwrap();
+                writeln!(wat, "    (i32.const 1)").unwrap();
+                writeln!(wat, "    (i32.eq)").unwrap();
+                writeln!(wat, "    (if (result i32)").unwrap();
+                write!(wat, "      (then ").unwrap();
+                emit_wat_operand(wat, ptr);
+                writeln!(wat, ")").unwrap();
+                writeln!(wat, "      (else (i32.const 0))").unwrap();
+                writeln!(wat, "    )").unwrap();
+                if let Some((MlirValue::Ssa(id), _)) = res_info {
+                    writeln!(wat, "    (local.set $s{id})").unwrap();
+                }
+            }
+        }
+        ("axiom", "reuse") => {
+            if let Some(tok) = op.operands.first() {
+                emit_wat_operand(wat, tok);
+                if let Some((MlirValue::Ssa(id), _)) = res_info {
+                    writeln!(wat, "    (local.set $s{id})").unwrap();
+                }
+            }
+        }
+        ("axiom", "load_field") | ("axiom", "load_mut") => {
+            if let Some(ptr) = op.operands.first() {
+                if op.op_name == "load_mut" {
+                    if let MlirValue::Ssa(slot_id) = ptr {
+                        if ctx.scalar_mut_slots.contains_key(slot_id) {
+                            writeln!(wat, "    (local.get $s{slot_id})").unwrap();
+                            if let Some((MlirValue::Ssa(id), _)) = res_info {
+                                writeln!(wat, "    (local.set $s{id})").unwrap();
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+                let byte_offset = extract_byte_offset(op);
+                emit_wat_operand(wat, ptr);
+                writeln!(wat, "    ({res_wat_ty}.load offset={byte_offset})").unwrap();
+                if let Some((MlirValue::Ssa(id), _)) = res_info {
+                    writeln!(wat, "    (local.set $s{id})").unwrap();
+                }
+            }
+        }
+        ("memref", "alloca") | ("memref", "alloc") => {
+            if let Some((MlirValue::Ssa(id), ty)) = res_info {
+                if op.op_name == "alloca" && ctx.scalar_mut_slots.contains_key(id) {
+                    return Ok(());
+                }
+                if ctx.uses_v70
+                    && op.op_name == "alloca"
+                    && matches!(
+                        ty,
+                        MlirType::MemRef { shape, elem_ty, .. }
+                            if shape.as_slice() == [65536] && **elem_ty == MlirType::SI(8)
+                    )
+                {
+                    writeln!(wat, "    (call $__v70_region_push)").unwrap();
+                    writeln!(wat, "    (local.set $s{id})").unwrap();
+                    return Ok(());
+                }
+                let size_bytes = alloca_byte_size(op);
+                writeln!(wat, "    (global.get $__sp)").unwrap();
+                writeln!(wat, "    (local.set $s{id})").unwrap();
+                writeln!(wat, "    (global.get $__sp)").unwrap();
+                writeln!(wat, "    (i32.const {size_bytes})").unwrap();
+                writeln!(wat, "    (i32.add)").unwrap();
+                writeln!(wat, "    (global.set $__sp)").unwrap();
+            }
+        }
+        ("axiom", "alloc_region") => {
+            if ctx.uses_v70 {
+                writeln!(wat, "    (call $__v70_region_push)").unwrap();
+                if let Some((MlirValue::Ssa(id), _)) = res_info {
+                    writeln!(wat, "    (local.set $s{id})").unwrap();
+                } else {
+                    writeln!(wat, "    (drop)").unwrap();
+                }
+            }
+        }
+        ("axiom", "region_teardown") | ("axiom", "dealloc_region") => {
+            if ctx.uses_v70 {
+                writeln!(wat, "    (call $__v70_region_pop)").unwrap();
+            }
+        }
+        ("memref", "store") => {
+            if op.operands.len() >= 2 {
+                let val = &op.operands[0];
+                let memref = &op.operands[1];
+                if let MlirValue::Ssa(slot_id) = memref {
+                    if let Some(&slot_ty) = ctx.scalar_mut_slots.get(slot_id) {
+                        if slot_ty == "i32" || slot_ty == "i64" {
+                            emit_wat_int_operands_cast(
+                                wat,
+                                std::slice::from_ref(val),
+                                slot_ty,
+                                ctx,
+                            );
+                        } else {
+                            emit_wat_value_cast(wat, val, slot_ty, ctx);
+                        }
+                        writeln!(wat, "    (local.set $s{slot_id})").unwrap();
+                        return Ok(());
+                    }
+                }
+                let byte_offset = extract_byte_offset(op);
+                let store_wat_ty = if byte_offset == 0 {
+                    if let Some(MlirType::MemRef { shape, elem_ty, .. }) = ctx.val_types.get(memref) {
+                        if shape.as_slice() == [1]
+                            && matches!(
+                                **elem_ty,
+                                MlirType::F64
+                                    | MlirType::F32
+                                    | MlirType::Bool
+                                    | MlirType::I(_)
+                                    | MlirType::SI(_)
+                                    | MlirType::UI(_)
+                                    | MlirType::Index
+                            )
+                        {
+                            mlir_type_to_wat(elem_ty)
+                        } else {
+                            ctx.wat_ty_of(val)
+                        }
+                    } else {
+                        ctx.wat_ty_of(val)
+                    }
+                } else {
+                    ctx.wat_ty_of(val)
+                };
+                emit_wat_operand(wat, memref);
+                emit_wat_value_cast(wat, val, store_wat_ty, ctx);
+                writeln!(wat, "    ({store_wat_ty}.store offset={byte_offset})").unwrap();
+            }
+        }
+        ("memref", "load") => {
+            if let Some(memref) = op.operands.first() {
+                if let MlirValue::Ssa(slot_id) = memref {
+                    if ctx.scalar_mut_slots.contains_key(slot_id) {
+                        writeln!(wat, "    (local.get $s{slot_id})").unwrap();
+                        if let Some((MlirValue::Ssa(id), _)) = res_info {
+                            writeln!(wat, "    (local.set $s{id})").unwrap();
+                        }
+                        return Ok(());
+                    }
+                }
+                let byte_offset = extract_byte_offset(op);
+                emit_wat_operand(wat, memref);
+                writeln!(wat, "    ({res_wat_ty}.load offset={byte_offset})").unwrap();
+                if let Some((MlirValue::Ssa(id), _)) = res_info {
+                    writeln!(wat, "    (local.set $s{id})").unwrap();
+                }
+            }
+        }
+        ("axiom", "region_alloc") => {
+            if let Some((MlirValue::Ssa(id), _)) = res_info {
+                let cell_bytes = 8 + (op.operands.len() as u32) * 8;
+                writeln!(wat, "    (global.get $__hp)").unwrap();
+                writeln!(wat, "    (local.set $s{id})").unwrap();
+                writeln!(wat, "    (global.get $__hp)").unwrap();
+                writeln!(wat, "    (i32.const {cell_bytes})").unwrap();
+                writeln!(wat, "    (i32.add)").unwrap();
+                writeln!(wat, "    (global.set $__hp)").unwrap();
+                writeln!(wat, "    (local.get $s{id})").unwrap();
+                writeln!(wat, "    (i32.const 1)").unwrap();
+                writeln!(wat, "    (i32.store offset=0)").unwrap();
+                for (i, field_op) in op.operands.iter().enumerate() {
+                    let f_ty = ctx.wat_ty_of(field_op);
+                    let off = 8 + (i as u32) * 8;
+                    writeln!(wat, "    (local.get $s{id})").unwrap();
+                    emit_wat_operand(wat, field_op);
+                    writeln!(wat, "    ({f_ty}.store offset={off})").unwrap();
+                }
+            }
+        }
+        ("core", op_name) if op_name.starts_with("ctor_") => {
+            if let Some((MlirValue::Ssa(id), _)) = res_info {
+                let cell_bytes = 8 + (op.operands.len() as u32) * 8;
+                writeln!(wat, "    (global.get $__hp)").unwrap();
+                writeln!(wat, "    (local.set $s{id})").unwrap();
+                writeln!(wat, "    (global.get $__hp)").unwrap();
+                writeln!(wat, "    (i32.const {cell_bytes})").unwrap();
+                writeln!(wat, "    (i32.add)").unwrap();
+                writeln!(wat, "    (global.set $__hp)").unwrap();
+                writeln!(wat, "    (local.get $s{id})").unwrap();
+                writeln!(wat, "    (i32.const 1)").unwrap();
+                writeln!(wat, "    (i32.store offset=0)").unwrap();
+                for (i, field_op) in op.operands.iter().enumerate() {
+                    let f_ty = ctx.wat_ty_of(field_op);
+                    let off = 8 + (i as u32) * 8;
+                    writeln!(wat, "    (local.get $s{id})").unwrap();
+                    emit_wat_operand(wat, field_op);
+                    writeln!(wat, "    ({f_ty}.store offset={off})").unwrap();
+                }
+            }
+        }
+        _ => {
+            if let Some((MlirValue::Ssa(id), ty)) = res_info {
+                if *ty != MlirType::Unit {
+                    writeln!(wat, "    ({})", wat_zero_const(res_wat_ty)).unwrap();
+                    writeln!(wat, "    (local.set $s{id})").unwrap();
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit_wat_operands(wat: &mut String, operands: &[MlirValue]) {
+    for op in operands {
+        emit_wat_operand(wat, op);
+    }
+}
+
+fn emit_wat_operand(wat: &mut String, operand: &MlirValue) {
+    match operand {
+        MlirValue::Named(n) => {
+            writeln!(wat, "    (local.get ${n})").unwrap();
+        }
+        MlirValue::Ssa(id) => {
+            writeln!(wat, "    (local.get $s{id})").unwrap();
+        }
+    }
+}
+
+fn finish_wat_builtin_result(
+    wat: &mut String,
+    nat_ty: &'static str,
+    res_info: Option<&(MlirValue, MlirType)>,
+    res_wat_ty: &'static str,
+) {
+    if let Some((MlirValue::Ssa(id), ty)) = res_info {
+        if *ty != MlirType::Unit {
+            match (nat_ty, res_wat_ty) {
+                ("i32", "i64") => writeln!(wat, "    (i64.extend_i32_u)").unwrap(),
+                ("i64", "i32") => writeln!(wat, "    (i32.wrap_i64)").unwrap(),
+                ("f32", "f64") => writeln!(wat, "    (f64.promote_f32)").unwrap(),
+                ("f64", "f32") => writeln!(wat, "    (f32.demote_f64)").unwrap(),
+                _ => {}
+            }
+            writeln!(wat, "    (local.set $s{id})").unwrap();
+            return;
+        }
+    }
+    writeln!(wat, "    (drop)").unwrap();
+}
+
+fn emit_wat_arg_or_zero(
+    wat: &mut String,
+    op: &MlirOp,
+    idx: usize,
+    ty: &'static str,
+    ctx: &FuncEmitCtx<'_>,
+) {
+    if let Some(arg) = op.operands.get(idx) {
+        emit_wat_value_cast(wat, arg, ty, ctx);
+    } else {
+        writeln!(wat, "    ({})", wat_zero_const(ty)).unwrap();
+    }
+}
+
+fn emit_wat_pack_u64_bits(wat: &mut String, opnd: &MlirValue, ctx: &FuncEmitCtx<'_>) {
+    emit_wat_operand(wat, opnd);
+    let mlir_ty = ctx.val_types.get(opnd);
+    match mlir_ty.map(mlir_type_to_wat).unwrap_or("i64") {
+        "f64" => writeln!(wat, "    (i64.reinterpret_f64)").unwrap(),
+        "f32" => {
+            writeln!(wat, "    (i32.reinterpret_f32)").unwrap();
+            writeln!(wat, "    (i64.extend_i32_u)").unwrap();
+        }
+        "i32" => {
+            if matches!(mlir_ty, Some(MlirType::SI(_))) {
+                writeln!(wat, "    (i64.extend_i32_s)").unwrap();
+            } else {
+                writeln!(wat, "    (i64.extend_i32_u)").unwrap();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn finish_wat_unpack_u64_bits(
+    wat: &mut String,
+    res_info: Option<&(MlirValue, MlirType)>,
+    res_wat_ty: &'static str,
+) {
+    if let Some((MlirValue::Ssa(id), ty)) = res_info {
+        if *ty != MlirType::Unit {
+            match res_wat_ty {
+                "f64" => writeln!(wat, "    (f64.reinterpret_i64)").unwrap(),
+                "f32" => {
+                    writeln!(wat, "    (i32.wrap_i64)").unwrap();
+                    writeln!(wat, "    (f32.reinterpret_i32)").unwrap();
+                }
+                "i32" => writeln!(wat, "    (i32.wrap_i64)").unwrap(),
+                _ => {}
+            }
+            writeln!(wat, "    (local.set $s{id})").unwrap();
+            return;
+        }
+    }
+    writeln!(wat, "    (drop)").unwrap();
+}
+
+#[inline(never)]
+fn try_emit_wat_builtin_call(
+    wat: &mut String,
+    callee: &str,
+    op: &MlirOp,
+    res_info: Option<&(MlirValue, MlirType)>,
+    res_wat_ty: &'static str,
+    ctx: &FuncEmitCtx<'_>,
+) -> bool {
+    match callee {
+        "abs_f64" | "floor_f64" => {
+            emit_wat_arg_or_zero(wat, op, 0, "f64", ctx);
+            let wop = if callee == "abs_f64" { "abs" } else { "floor" };
+            writeln!(wat, "    (f64.{wop})").unwrap();
+            finish_wat_builtin_result(wat, "f64", res_info, res_wat_ty);
+            true
+        }
+        "min_f64" | "max_f64" => {
+            emit_wat_arg_or_zero(wat, op, 0, "f64", ctx);
+            emit_wat_arg_or_zero(wat, op, 1, "f64", ctx);
+            writeln!(wat, "    (call $__axiom_{callee})").unwrap();
+            finish_wat_builtin_result(wat, "f64", res_info, res_wat_ty);
+            true
+        }
+        "sqrt_f64" | "rsqrt_f64" | "sin_f64" | "cos_f64" | "exp_f64" => {
+            emit_wat_arg_or_zero(wat, op, 0, "f64", ctx);
+            writeln!(wat, "    (call $__axiom_{callee})").unwrap();
+            finish_wat_builtin_result(wat, "f64", res_info, res_wat_ty);
+            true
+        }
+        "fma_f64" => {
+            emit_wat_arg_or_zero(wat, op, 0, "f64", ctx);
+            emit_wat_arg_or_zero(wat, op, 1, "f64", ctx);
+            emit_wat_arg_or_zero(wat, op, 2, "f64", ctx);
+            writeln!(wat, "    (call $__axiom_fma_f64)").unwrap();
+            finish_wat_builtin_result(wat, "f64", res_info, res_wat_ty);
+            true
+        }
+        "abs_f32" | "floor_f32" => {
+            emit_wat_arg_or_zero(wat, op, 0, "f32", ctx);
+            let wop = if callee == "abs_f32" { "abs" } else { "floor" };
+            writeln!(wat, "    (f32.{wop})").unwrap();
+            finish_wat_builtin_result(wat, "f32", res_info, res_wat_ty);
+            true
+        }
+        "min_f32" | "max_f32" => {
+            emit_wat_arg_or_zero(wat, op, 0, "f32", ctx);
+            emit_wat_arg_or_zero(wat, op, 1, "f32", ctx);
+            writeln!(wat, "    (call $__axiom_{callee})").unwrap();
+            finish_wat_builtin_result(wat, "f32", res_info, res_wat_ty);
+            true
+        }
+        "sqrt_f32" | "rsqrt_f32" | "exp_f32" => {
+            emit_wat_arg_or_zero(wat, op, 0, "f32", ctx);
+            writeln!(wat, "    (call $__axiom_{callee})").unwrap();
+            finish_wat_builtin_result(wat, "f32", res_info, res_wat_ty);
+            true
+        }
+        "sin_f32" | "cos_f32" => {
+            emit_wat_arg_or_zero(wat, op, 0, "f32", ctx);
+            writeln!(wat, "    (f64.promote_f32)").unwrap();
+            let target_fn = if callee == "sin_f32" {
+                "$__axiom_sin_f64"
+            } else {
+                "$__axiom_cos_f64"
+            };
+            writeln!(wat, "    (call {target_fn})").unwrap();
+            writeln!(wat, "    (f32.demote_f64)").unwrap();
+            finish_wat_builtin_result(wat, "f32", res_info, res_wat_ty);
+            true
+        }
+        "fma_f32" => {
+            emit_wat_arg_or_zero(wat, op, 0, "f32", ctx);
+            writeln!(wat, "    (f64.promote_f32)").unwrap();
+            emit_wat_arg_or_zero(wat, op, 1, "f32", ctx);
+            writeln!(wat, "    (f64.promote_f32)").unwrap();
+            writeln!(wat, "    (f64.mul)").unwrap();
+            emit_wat_arg_or_zero(wat, op, 2, "f32", ctx);
+            writeln!(wat, "    (f64.promote_f32)").unwrap();
+            writeln!(wat, "    (f64.add)").unwrap();
+            writeln!(wat, "    (f32.demote_f64)").unwrap();
+            finish_wat_builtin_result(wat, "f32", res_info, res_wat_ty);
+            true
+        }
+        "f64_to_f32" => {
+            emit_wat_arg_or_zero(wat, op, 0, "f64", ctx);
+            writeln!(wat, "    (f32.demote_f64)").unwrap();
+            finish_wat_builtin_result(wat, "f32", res_info, res_wat_ty);
+            true
+        }
+        "f32_to_f64" => {
+            emit_wat_arg_or_zero(wat, op, 0, "f32", ctx);
+            writeln!(wat, "    (f64.promote_f32)").unwrap();
+            finish_wat_builtin_result(wat, "f64", res_info, res_wat_ty);
+            true
+        }
+        "i64_to_f64" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            writeln!(wat, "    (f64.convert_i64_s)").unwrap();
+            finish_wat_builtin_result(wat, "f64", res_info, res_wat_ty);
+            true
+        }
+        "u32_to_f32" => {
+            if let Some(arg0) = op.operands.first() {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(arg0), "i32", ctx);
+            } else {
+                writeln!(wat, "    (i32.const 0)").unwrap();
+            }
+            writeln!(wat, "    (f32.convert_i32_u)").unwrap();
+            finish_wat_builtin_result(wat, "f32", res_info, res_wat_ty);
+            true
+        }
+        "u64_to_f32" => {
+            if let Some(arg0) = op.operands.first() {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(arg0), "i64", ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            writeln!(wat, "    (f32.convert_i64_u)").unwrap();
+            finish_wat_builtin_result(wat, "f32", res_info, res_wat_ty);
+            true
+        }
+        "f32_to_u32_sat" => {
+            emit_wat_arg_or_zero(wat, op, 0, "f32", ctx);
+            writeln!(wat, "    (i32.trunc_sat_f32_u)").unwrap();
+            finish_wat_builtin_result(wat, "i32", res_info, res_wat_ty);
+            true
+        }
+        "f32_to_u64_sat" => {
+            emit_wat_arg_or_zero(wat, op, 0, "f32", ctx);
+            writeln!(wat, "    (i64.trunc_sat_f32_u)").unwrap();
+            finish_wat_builtin_result(wat, "i64", res_info, res_wat_ty);
+            true
+        }
+        "pack_bgra8_f32" => {
+            emit_wat_arg_or_zero(wat, op, 0, "f32", ctx);
+            emit_wat_arg_or_zero(wat, op, 1, "f32", ctx);
+            emit_wat_arg_or_zero(wat, op, 2, "f32", ctx);
+            emit_wat_arg_or_zero(wat, op, 3, "f32", ctx);
+            writeln!(wat, "    (call $__axiom_pack_bgra8_f32)").unwrap();
+            finish_wat_builtin_result(wat, "i32", res_info, res_wat_ty);
+            true
+        }
+        "mem_load_f64" => {
+            if let Some(idx_op) = op.operands.first() {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(idx_op), "i32", ctx);
+            } else {
+                writeln!(wat, "    (i32.const 0)").unwrap();
+            }
+            writeln!(wat, "    (i32.const 65535)").unwrap();
+            writeln!(wat, "    (i32.and)").unwrap();
+            writeln!(wat, "    (i32.const 3)").unwrap();
+            writeln!(wat, "    (i32.shl)").unwrap();
+            writeln!(wat, "    (f64.load offset=0 align=8)").unwrap();
+            finish_wat_builtin_result(wat, "f64", res_info, res_wat_ty);
+            true
+        }
+        "mem_store_f64" => {
+            if let Some(idx_op) = op.operands.first() {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(idx_op), "i64", ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            emit_wat_arg_or_zero(wat, op, 1, "f64", ctx);
+            writeln!(wat, "    (call $__axiom_mem_store_f64)").unwrap();
+            finish_wat_builtin_result(wat, "f64", res_info, res_wat_ty);
+            true
+        }
+        "mem_load_f32" => {
+            if let Some(idx_op) = op.operands.first() {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(idx_op), "i32", ctx);
+            } else {
+                writeln!(wat, "    (i32.const 0)").unwrap();
+            }
+            writeln!(wat, "    (i32.const 65535)").unwrap();
+            writeln!(wat, "    (i32.and)").unwrap();
+            writeln!(wat, "    (i32.const 3)").unwrap();
+            writeln!(wat, "    (i32.shl)").unwrap();
+            writeln!(wat, "    (f32.load offset=0 align=4)").unwrap();
+            finish_wat_builtin_result(wat, "f32", res_info, res_wat_ty);
+            true
+        }
+        "mem_store_f32" => {
+            if let Some(idx_op) = op.operands.first() {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(idx_op), "i64", ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            emit_wat_arg_or_zero(wat, op, 1, "f32", ctx);
+            writeln!(wat, "    (call $__axiom_mem_store_f32)").unwrap();
+            finish_wat_builtin_result(wat, "f32", res_info, res_wat_ty);
+            true
+        }
+        "slice_load_f32" => {
+            if let Some(idx_op) = op.operands.first() {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(idx_op), "i64", ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            if let Some(len_op) = op.operands.get(1) {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(len_op), "i64", ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            writeln!(wat, "    (call $__axiom_slice_load_f32)").unwrap();
+            finish_wat_builtin_result(wat, "f32", res_info, res_wat_ty);
+            true
+        }
+        "slice_load_f64" => {
+            if let Some(idx_op) = op.operands.first() {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(idx_op), "i64", ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            if let Some(len_op) = op.operands.get(1) {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(len_op), "i64", ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            writeln!(wat, "    (call $__axiom_slice_load_f64)").unwrap();
+            finish_wat_builtin_result(wat, "f64", res_info, res_wat_ty);
+            true
+        }
+        "slice_len" => {
+            if let Some(h_op) = op.operands.first() {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(h_op), "i64", ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            writeln!(wat, "    (i64.const 4294967295)").unwrap();
+            writeln!(wat, "    (i64.and)").unwrap();
+            finish_wat_builtin_result(wat, "i64", res_info, res_wat_ty);
+            true
+        }
+        "slice_get_u64" | "slice_get_i64" => {
+            if let Some(h_op) = op.operands.first() {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(h_op), "i64", ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            if let Some(idx_op) = op.operands.get(1) {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(idx_op), "i64", ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            writeln!(wat, "    (call $axiom_slice_read_u64)").unwrap();
+            finish_wat_builtin_result(wat, "i64", res_info, res_wat_ty);
+            true
+        }
+        "slice_get_u8" => {
+            if let Some(h_op) = op.operands.first() {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(h_op), "i64", ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            if let Some(idx_op) = op.operands.get(1) {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(idx_op), "i64", ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            writeln!(wat, "    (call $axiom_slice_read_u64)").unwrap();
+            writeln!(wat, "    (i64.const 255)").unwrap();
+            writeln!(wat, "    (i64.and)").unwrap();
+            finish_wat_builtin_result(wat, "i64", res_info, res_wat_ty);
+            true
+        }
+        "slice_get_f64" => {
+            if let Some(h_op) = op.operands.first() {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(h_op), "i64", ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            if let Some(idx_op) = op.operands.get(1) {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(idx_op), "i64", ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            writeln!(wat, "    (call $axiom_slice_read_u64)").unwrap();
+            writeln!(wat, "    (f64.reinterpret_i64)").unwrap();
+            finish_wat_builtin_result(wat, "f64", res_info, res_wat_ty);
+            true
+        }
+        "slice_get_f32" => {
+            if let Some(h_op) = op.operands.first() {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(h_op), "i64", ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            if let Some(idx_op) = op.operands.get(1) {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(idx_op), "i64", ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            writeln!(wat, "    (call $axiom_slice_read_u64)").unwrap();
+            writeln!(wat, "    (i32.wrap_i64)").unwrap();
+            writeln!(wat, "    (f32.reinterpret_i32)").unwrap();
+            finish_wat_builtin_result(wat, "f32", res_info, res_wat_ty);
+            true
+        }
+        "slice_set_u64" | "slice_set_i64" => {
+            if let Some(h_op) = op.operands.first() {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(h_op), "i64", ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            if let Some(idx_op) = op.operands.get(1) {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(idx_op), "i64", ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            if let Some(val_op) = op.operands.get(2) {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(val_op), "i64", ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            writeln!(wat, "    (call $__axiom_slice_set_u64)").unwrap();
+            finish_wat_builtin_result(wat, "i64", res_info, res_wat_ty);
+            true
+        }
+        "slice_set_u8" => {
+            if let Some(h_op) = op.operands.first() {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(h_op), "i64", ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            if let Some(idx_op) = op.operands.get(1) {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(idx_op), "i64", ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            if let Some(val_op) = op.operands.get(2) {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(val_op), "i64", ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            writeln!(wat, "    (call $__axiom_slice_set_u8)").unwrap();
+            finish_wat_builtin_result(wat, "i64", res_info, res_wat_ty);
+            true
+        }
+        "slice_set_f64" => {
+            if let Some(h_op) = op.operands.first() {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(h_op), "i64", ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            if let Some(idx_op) = op.operands.get(1) {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(idx_op), "i64", ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            emit_wat_arg_or_zero(wat, op, 2, "f64", ctx);
+            writeln!(wat, "    (call $__axiom_slice_set_f64)").unwrap();
+            finish_wat_builtin_result(wat, "f64", res_info, res_wat_ty);
+            true
+        }
+        "slice_set_f32" => {
+            if let Some(h_op) = op.operands.first() {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(h_op), "i64", ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            if let Some(idx_op) = op.operands.get(1) {
+                emit_wat_int_operands_cast(wat, std::slice::from_ref(idx_op), "i64", ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            emit_wat_arg_or_zero(wat, op, 2, "f32", ctx);
+            writeln!(wat, "    (call $__axiom_slice_set_f32)").unwrap();
+            finish_wat_builtin_result(wat, "f32", res_info, res_wat_ty);
+            true
+        }
+        other => try_emit_wat_v70_call(wat, other, op, res_info, res_wat_ty, ctx),
+    }
+}
+
+fn try_emit_wat_v70_call(
+    wat: &mut String,
+    callee: &str,
+    op: &MlirOp,
+    res_info: Option<&(MlirValue, MlirType)>,
+    res_wat_ty: &'static str,
+    ctx: &FuncEmitCtx<'_>,
+) -> bool {
+    let (base, _) = axiom_codec::wire::ast::split_generic_header(callee);
+    match base {
+        "vec_new" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            writeln!(wat, "    (call $axiom_vec_alloc)").unwrap();
+            finish_wat_builtin_result(wat, "i64", res_info, res_wat_ty);
+            true
+        }
+        "vec_len" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            writeln!(wat, "    (call $axiom_vec_len)").unwrap();
+            finish_wat_builtin_result(wat, "i64", res_info, res_wat_ty);
+            true
+        }
+        "vec_cap" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            writeln!(wat, "    (call $axiom_vec_cap)").unwrap();
+            finish_wat_builtin_result(wat, "i64", res_info, res_wat_ty);
+            true
+        }
+        "vec_push" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            if let Some(val_op) = op.operands.get(1) {
+                emit_wat_pack_u64_bits(wat, val_op, ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            writeln!(wat, "    (call $axiom_vec_push_u64)").unwrap();
+            finish_wat_builtin_result(wat, "i64", res_info, res_wat_ty);
+            true
+        }
+        "vec_pop" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            writeln!(wat, "    (call $__v70_vec_pop)").unwrap();
+            finish_wat_builtin_result(wat, "i32", res_info, res_wat_ty);
+            true
+        }
+        "vec_get" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            emit_wat_arg_or_zero(wat, op, 1, "i64", ctx);
+            writeln!(wat, "    (call $axiom_vec_get_u64)").unwrap();
+            finish_wat_unpack_u64_bits(wat, res_info, res_wat_ty);
+            true
+        }
+        "vec_set" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            emit_wat_arg_or_zero(wat, op, 1, "i64", ctx);
+            if let Some(val_op) = op.operands.get(2) {
+                emit_wat_pack_u64_bits(wat, val_op, ctx);
+            } else {
+                writeln!(wat, "    (i64.const 0)").unwrap();
+            }
+            writeln!(wat, "    (call $axiom_vec_set_u64)").unwrap();
+            finish_wat_builtin_result(wat, "i64", res_info, res_wat_ty);
+            true
+        }
+        "vec_clear" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            writeln!(wat, "    (call $__v70_vec_clear)").unwrap();
+            finish_wat_builtin_result(wat, "i64", res_info, res_wat_ty);
+            true
+        }
+        "vec_reserve" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            emit_wat_arg_or_zero(wat, op, 1, "i64", ctx);
+            writeln!(wat, "    (call $__v70_vec_reserve)").unwrap();
+            finish_wat_builtin_result(wat, "i64", res_info, res_wat_ty);
+            true
+        }
+        "vec_as_slice" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            writeln!(wat, "    (call $axiom_vec_as_slice)").unwrap();
+            finish_wat_builtin_result(wat, "i64", res_info, res_wat_ty);
+            true
+        }
+        "str_from_utf8" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            writeln!(wat, "    (call $__v70_str_from_utf8)").unwrap();
+            finish_wat_builtin_result(wat, "i32", res_info, res_wat_ty);
+            true
+        }
+        "str_len" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            writeln!(wat, "    (call $axiom_str_len)").unwrap();
+            finish_wat_builtin_result(wat, "i64", res_info, res_wat_ty);
+            true
+        }
+        "str_byte_at" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            emit_wat_arg_or_zero(wat, op, 1, "i64", ctx);
+            writeln!(wat, "    (call $axiom_str_byte_at)").unwrap();
+            finish_wat_builtin_result(wat, "i32", res_info, res_wat_ty);
+            true
+        }
+        "str_eq" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            emit_wat_arg_or_zero(wat, op, 1, "i64", ctx);
+            writeln!(wat, "    (call $__v70_str_eq)").unwrap();
+            finish_wat_builtin_result(wat, "i32", res_info, res_wat_ty);
+            true
+        }
+        "str_concat" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            emit_wat_arg_or_zero(wat, op, 1, "i64", ctx);
+            writeln!(wat, "    (call $__v70_str_concat)").unwrap();
+            finish_wat_builtin_result(wat, "i64", res_info, res_wat_ty);
+            true
+        }
+        "str_slice" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            emit_wat_arg_or_zero(wat, op, 1, "i64", ctx);
+            emit_wat_arg_or_zero(wat, op, 2, "i64", ctx);
+            writeln!(wat, "    (call $__v70_str_slice)").unwrap();
+            finish_wat_builtin_result(wat, "i64", res_info, res_wat_ty);
+            true
+        }
+        "str_find" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            emit_wat_arg_or_zero(wat, op, 1, "i64", ctx);
+            writeln!(wat, "    (call $__v70_str_find)").unwrap();
+            finish_wat_builtin_result(wat, "i32", res_info, res_wat_ty);
+            true
+        }
+        "str_starts_with" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            emit_wat_arg_or_zero(wat, op, 1, "i64", ctx);
+            writeln!(wat, "    (call $__v70_str_starts_with)").unwrap();
+            finish_wat_builtin_result(wat, "i32", res_info, res_wat_ty);
+            true
+        }
+        "str_parse_u64" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            writeln!(wat, "    (call $__v70_str_parse_u64)").unwrap();
+            finish_wat_builtin_result(wat, "i32", res_info, res_wat_ty);
+            true
+        }
+        "str_from_u64" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            writeln!(wat, "    (call $__v70_str_from_u64)").unwrap();
+            finish_wat_builtin_result(wat, "i64", res_info, res_wat_ty);
+            true
+        }
+        "clock_now_ms" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            writeln!(wat, "    (call $__v70_wasi_clock_now_ms)").unwrap();
+            finish_wat_builtin_result(wat, "i64", res_info, res_wat_ty);
+            true
+        }
+        "io_print" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            emit_wat_arg_or_zero(wat, op, 1, "i64", ctx);
+            writeln!(wat, "    (call $__v70_wasi_io_print)").unwrap();
+            finish_wat_builtin_result(wat, "i64", res_info, res_wat_ty);
+            true
+        }
+        "io_read_line" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            writeln!(wat, "    (call $__v70_wasi_io_read_line)").unwrap();
+            finish_wat_builtin_result(wat, "i32", res_info, res_wat_ty);
+            true
+        }
+        "fs_read_str" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            emit_wat_arg_or_zero(wat, op, 1, "i64", ctx);
+            writeln!(wat, "    (call $__v70_wasi_fs_read_str)").unwrap();
+            finish_wat_builtin_result(wat, "i32", res_info, res_wat_ty);
+            true
+        }
+        "fs_write_str" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            emit_wat_arg_or_zero(wat, op, 1, "i64", ctx);
+            emit_wat_arg_or_zero(wat, op, 2, "i64", ctx);
+            writeln!(wat, "    (call $__v70_wasi_fs_write_str)").unwrap();
+            finish_wat_builtin_result(wat, "i32", res_info, res_wat_ty);
+            true
+        }
+        "http_get" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            emit_wat_arg_or_zero(wat, op, 1, "i64", ctx);
+            writeln!(wat, "    (call $__v70_wasi_http_get)").unwrap();
+            finish_wat_builtin_result(wat, "i32", res_info, res_wat_ty);
+            true
+        }
+        "http_post" => {
+            emit_wat_arg_or_zero(wat, op, 0, "i64", ctx);
+            emit_wat_arg_or_zero(wat, op, 1, "i64", ctx);
+            emit_wat_arg_or_zero(wat, op, 2, "i64", ctx);
+            writeln!(wat, "    (call $__v70_wasi_http_post)").unwrap();
+            finish_wat_builtin_result(wat, "i32", res_info, res_wat_ty);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn collect_called_funcs(
+    block: &MlirBlock,
+    val_types: &HashMap<MlirValue, MlirType>,
+    called: &mut BTreeMap<String, (Vec<&'static str>, Option<&'static str>)>,
+) {
+    for op in &block.ops {
+        for r in &op.regions {
+            for b in &r.blocks {
+                collect_called_funcs(b, val_types, called);
+            }
+        }
+        if (op.dialect == "func" || op.dialect == "axiom") && op.op_name == "call" {
+            if let Some(MlirAttr::Symbol(s)) = op.get_attr("callee") {
+                if is_wasm_mem_intrinsic(s)
+                    || is_builtin_intrinsic(s)
+                    || is_v70_builtin_intrinsic(s)
+                {
+                    continue;
+                }
+                called.entry(s.clone()).or_insert_with(|| {
+                    let params = op
+                        .operands
+                        .iter()
+                        .map(|v| val_types.get(v).map(mlir_type_to_wat).unwrap_or("i64"))
+                        .collect();
+                    let ret = op.results.first().and_then(|(_, ty)| {
+                        if *ty == MlirType::Unit {
+                            None
+                        } else {
+                            Some(mlir_type_to_wat(ty))
+                        }
+                    });
+                    (params, ret)
+                });
+            }
+        }
+    }
+}

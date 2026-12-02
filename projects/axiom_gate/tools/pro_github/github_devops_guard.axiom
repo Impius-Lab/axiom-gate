@@ -1,0 +1,52 @@
+// AXIOM Gate Commercial Pro Pack B (pro_github) — Source-Available for Audit
+// Production execution requires a valid GATE-PRO-V1 license (pro_github, pro_all, or team_org).
+// See COMMERCIAL-PRO-LICENSE.md for full open-core and commercial terms.
+
+mod github_devops_guard
+
+use std_str
+use gate_common
+use std_generic
+
+fn post_guarded_issue_comment(c_fr: Cap<"fs.read">, c_http: Cap<"net.http">, c_clk: Cap<"clock">, repo_file_path: Str, api_url: Str, issue_num: u64, comment_body: Str, max_body_bytes: u64) -> Result<u64, u64> with [fs.read, net.http, clock]
+  ens issue_num != 0 || ret == Err { err: 3001 }
+  ens issue_num == 0 || str_len(comment_body) != 0 || ret == Err { err: 3002 }
+  ens issue_num == 0 || str_len(comment_body) == 0 || str_len(comment_body) <= max_body_bytes || ret == Err { err: 3002 } {
+  if issue_num == 0 then {
+Err { err: 3001 }
+  } else {
+if str_len(comment_body) == 0 || str_len(comment_body) > max_body_bytes then {
+Err { err: 3002 }
+    } else {
+if contains_secret_marker(comment_body) then {
+Err { err: 3003 }
+      } else {
+if str_len(api_url) == 0 then {
+Err { err: 9 }
+        } else {
+          let _ts = clock_now_ms(c_clk);
+          if str_len(repo_file_path) > 0 then {
+match fs_read_str(c_fr, repo_file_path) {
+              case Err { err: read_err } => Err { err: read_err },
+              case Ok { val: raw_ctx } => {
+                let clean_ctx = truncate_str(redact_sensitive_text(raw_ctx), max_body_bytes);
+                let combined = str_concat(str_concat(comment_body, "\n\n---\n"), clean_ctx);
+                let payload = build_github_comment_payload(combined);
+                match http_post(c_http, api_url, payload) {
+                  case Err { err: http_err } => Err { err: http_err },
+                  case Ok { val: _ack } => Ok { val: issue_num },
+                }
+              },
+            }
+          } else {
+            let payload = build_github_comment_payload(comment_body);
+            match http_post(c_http, api_url, payload) {
+              case Err { err: http_err } => Err { err: http_err },
+              case Ok { val: _ack } => Ok { val: issue_num },
+            }
+          }
+        }
+      }
+    }
+  }
+}

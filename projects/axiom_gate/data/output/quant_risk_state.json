@@ -1,0 +1,4 @@
+{
+  "daily_loss_usd_cents": 1500,
+  "note": "Host-managed daily realized loss ledger read by AXIOM Gate Lock 4 (never LLM-editable)"
+}

@@ -1,0 +1,28 @@
+mod jailed_report_writer
+
+use std_str
+use gate_common
+use std_generic
+
+fn write_safe_report(c_fw: Cap<"fs.write">, c_clk: Cap<"clock">, output_path: Str, content: Str, max_bytes: u64) -> Result<u64, u64> with [fs.write, clock]
+  ens str_len(output_path) != 0 || ret == Err { err: 2 }
+  ens str_len(output_path) == 0 || str_len(content) <= max_bytes || ret == Err { err: 1005 } {
+  if str_len(output_path) == 0 then {
+Err { err: 2 }
+  } else {
+if str_len(content) > max_bytes then {
+Err { err: 1005 }
+    } else {
+if !has_allowed_report_extension(output_path) then {
+Err { err: 1006 }
+      } else {
+if contains_secret_marker(content) then {
+Err { err: 1004 }
+        } else {
+          let _ts = clock_now_ms(c_clk);
+          fs_write_str(c_fw, output_path, content)
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,254 @@
+mod std_core_tests
+
+use axiom_std
+
+fn test_checked_div_result_u64() -> bool with [div] {
+  let ok_res = checked_div_result_u64(84, 2);
+  let err_res = checked_div_result_u64(84, 0);
+  let ok_pass = match ok_res {
+  case OkU64 { val: v } => v == 42,
+  case ErrU64 { code: _ } => false,
+};
+  let err_pass = match err_res {
+  case OkU64 { val: _ } => false,
+  case ErrU64 { code: c } => c == 1,
+};
+  ok_pass && err_pass
+}
+
+fn prop_lerp_and_smoothstep_bounds(a: f64, b: f64, t: f64) -> bool with [div]
+  req a >= (-10000.0)
+  req a <= 10000.0
+  req b >= (-10000.0)
+  req b <= 10000.0
+  req t >= 0.0
+  req t <= 1.0 {
+  let la = lerp_f64(a, b, 0.0);
+  let lb = lerp_f64(a, b, 1.0);
+  let lt = lerp_f64(a, b, t);
+  let s = smoothstep_f64(-10.0, 10.0, a);
+  let lo_ab = if a <= b then {
+a
+} else {
+b
+};
+  let hi_ab = if a >= b then {
+a
+} else {
+b
+};
+  la == a && lb == b && lt >= lo_ab - 0.001 && lt <= hi_ab + 0.001 && s >= 0.0 && s <= 1.0
+}
+
+fn test_cmp_u64_ordering() -> bool with [pure] {
+  let ok_lt = match cmp_u64(3, 9) {
+  case Less => true,
+  case _ => false,
+};
+  let ok_eq = match cmp_u64(9, 9) {
+  case Equal => true,
+  case _ => false,
+};
+  let ok_gt = match cmp_u64(12, 9) {
+  case Greater => true,
+  case _ => false,
+};
+  ok_lt && ok_eq && ok_gt
+}
+
+fn test_splitmix_sipmix_crc32_vectors() -> bool with [div] {
+  let sm0 = splitmix64_next(0);
+  let sip0 = sipmix_u64(0, 0);
+  let sip1 = sipmix_u64(11, 29);
+  let crc1 = crc32_step_u32(4294967295, 49);
+  sm0 == 16294208416658607535 && sip0 == 0 && sip1 != 0 && crc1 != 4294967295
+}
+
+fn prop_arena_bump_exact(offset: u64, size: u64, cap: u64) -> bool with [pure]
+  req offset <= 1048576
+  req offset <= cap
+  req cap <= 2097152
+  req size <= 1048576 {
+  let can = arena_can_alloc(offset, size, cap);
+  if size <= cap - offset then {
+can == 1 && arena_bump_offset(offset, size, cap) == offset + size
+  } else {
+can == 0
+  }
+}
+
+fn test_ring_buffer_primitives() -> bool with [pure] {
+  ring_next_idx(7, 7) == 0 && ring_next_idx(4, 7) == 5 && ring_count(19, 12) == 7 && ring_free_slots(7, 16) == 9 && ring_is_full(16, 16) == 1 && ring_is_full(15, 16) == 0
+}
+
+fn test_option_unwrap_or_u64() -> bool with [pure] {
+  option_unwrap_or_u64(Some { val: 77 }, 9) == 77 && option_unwrap_or_u64(None, 9) == 9
+}
+
+fn prop_option_unwrap_or_enum(opt: OptionU64, fallback: u64) -> bool with [pure] {
+  let out = option_unwrap_or_u64(opt, fallback);
+  match opt {
+    case None => out == fallback,
+    case Some { val: v } => out == v,
+  }
+}
+
+fn test_zigzag_boundary_values() -> bool with [div] {
+  zigzag_encode_i64(0) == 0 && zigzag_encode_i64(-1) == 1 && zigzag_encode_i64(1) == 2 && zigzag_encode_i64(-2) == 3 && zigzag_decode_u64(0) == 0 && zigzag_decode_u64(1) == (-1) && zigzag_decode_u64(2) == 1 && zigzag_decode_u64(3) == (-2) && zigzag_decode_u64(zigzag_encode_i64(-123456789)) == (-123456789)
+}
+
+fn prop_cmp_u64_antisymmetry(a: u64, b: u64) -> bool with [pure] {
+  let ab = cmp_u64(a, b);
+  let ba = cmp_u64(b, a);
+  match ab {
+    case Less => match ba {
+      case Greater => a < b,
+      case _ => false,
+    },
+    case Equal => match ba {
+      case Equal => a == b,
+      case _ => false,
+    },
+    case Greater => match ba {
+      case Less => a > b,
+      case _ => false,
+    },
+  }
+}
+
+fn prop_interval_symmetry_and_span(lo: u64, hi: u64, x: u64) -> bool with [pure]
+  req lo <= hi {
+  let sp = interval_span(lo, hi);
+  let self_ov = interval_overlaps(lo, hi, lo, hi);
+  let lo_in = point_in_interval(lo, lo, hi);
+  let hi_in = point_in_interval(hi, lo, hi);
+  let x_in = point_in_interval(x, lo, hi);
+  sp == hi - lo && self_ov == 1 && lo_in == 1 && hi_in == 1 && (x_in == 1 || x < lo || x > hi)
+}
+
+fn prop_prng_and_crc32_determinism(state: u64, byte: u32) -> bool with [div] {
+  let s1 = splitmix64_next(state);
+  let s2 = splitmix64_next(state);
+  let sip_a = sipmix_u64(state, s1);
+  let sip_b = sipmix_u64(state, s1);
+  let c_raw = crc32_step_u32(2147483647, byte);
+  let c_masked = crc32_step_u32(2147483647, byte & 255);
+  s1 == s2 && sip_a == sip_b && c_raw == c_masked
+}
+
+fn test_bitset_and_mask_subset() -> bool with [pure] {
+  bitset_set(5, 10) == 15 && bitset_intersect(13, 7) == 5 && bitset_toggle(12, 6) == 10 && mask_is_subset(5, 15) == 1 && mask_is_subset(9, 7) == 0
+}
+
+fn prop_ring_next_idx_masked(idx: u64, mask: u64) -> bool with [pure]
+  req idx < 1073741824
+  ens ret == true {
+  let nxt = ring_next_idx(idx, mask);
+  nxt <= mask && nxt == idx + 1 & mask
+}
+
+fn prop_bitset_toggle_involution(bits: u64, mask: u64) -> bool with [pure] {
+  let toggled = bitset_toggle(bits, mask);
+  let restored = bitset_toggle(toggled, mask);
+  let inter = bitset_intersect(bits, mask);
+  let union_b = bitset_set(bits, mask);
+  restored == bits && mask_is_subset(inter, mask) == 1 && mask_is_subset(bits, union_b) == 1
+}
+
+fn prop_checked_div_result_total(num: u64, den: u64) -> bool with [div] {
+  let res = checked_div_result_u64(num, den);
+  match res {
+    case OkU64 { val: q } => den != 0 && q == num / den,
+    case ErrU64 { code: c } => den == 0 && c == 1,
+  }
+}
+
+fn test_arena_and_slab_primitives() -> bool with [pure] {
+  align_up_pow2(13, 7) == 16 && align_up_pow2(16, 7) == 16 && arena_can_alloc(48, 16, 64) == 1 && arena_can_alloc(56, 16, 64) == 0 && arena_bump_offset(48, 16, 64) == 64 && slab_slot_index(109, 100, 7) == 1
+}
+
+fn prop_clamp_i64_in_bounds(val: i64, lo: i64, hi: i64) -> bool with [pure]
+  req lo <= hi
+  ens ret == true {
+  let c = clamp_i64(val, lo, hi);
+  c >= lo && c <= hi
+}
+
+fn prop_align_up_pow2_eight_byte(addr: u64) -> bool with [pure]
+  req addr <= 1048576
+  ens ret == true {
+  let aligned = align_up_pow2(addr, 7);
+  aligned & 7 == 0 && aligned >= addr && aligned <= addr + 7
+}
+
+fn prop_slab_slot_index_masked(base: u64, delta: u64, slot_mask: u64) -> bool with [pure]
+  req base <= 1048576
+  req delta <= 1048576
+  ens ret == true {
+  let slot = slab_slot_index(base + delta, base, slot_mask);
+  slot <= slot_mask && slot == delta & slot_mask
+}
+
+fn prop_gcd_isqrt_powmod_invariants(a: u64, b: u64, modulus: u64) -> bool with [div]
+  req modulus >= 1
+  req modulus <= 4294967295 {
+  let g = gcd_u64(a, b);
+  let r = isqrt_u64(a);
+  let p = pow_mod_u64(a, b, modulus);
+  let gcd_divides = if g == 0 then {
+a == 0 && b == 0
+} else {
+a % g == 0 && b % g == 0
+};
+  gcd_divides && r <= 4294967295 && r * r <= a && p < modulus
+}
+
+fn prop_span_struct_end_bound(sp: SpanU64) -> bool with [pure]
+  ens ret == true {
+  if sp.start <= 1048576 && sp.len <= 1048576 then {
+interval_span(sp.start, sp.start + sp.len) == sp.len
+  } else {
+min_u64(sp.start, sp.len) <= sp.start
+  }
+}
+
+fn prop_zigzag_roundtrip(n: i64) -> bool with [div] {
+  zigzag_decode_u64(zigzag_encode_i64(n)) == n
+}
+
+fn prop_rotl64_rotr64_roundtrip(x: u64, k: u64) -> bool with [div] {
+  rotr64(rotl64(x, k), k) == x && rotl64(rotr64(x, k), k) == x
+}
+
+fn prop_ring_count_and_free_conservation(used: u64, slack: u64) -> bool with [pure]
+  req used <= 1048576
+  req slack <= 1048576 {
+  let cap = used + slack;
+  let free = ring_free_slots(used, cap);
+  let cnt = ring_count(cap, used);
+  let full = ring_is_full(used, cap);
+  free == slack && cnt == slack && (slack == 0 && full == 1 || slack > 0 && full == 0)
+}
+
+fn test_lerp_and_smoothstep_vectors() -> bool with [div] {
+  let l0 = lerp_f64(10.0, 30.0, 0.0);
+  let l1 = lerp_f64(10.0, 30.0, 1.0);
+  let lmid = lerp_f64(10.0, 30.0, 0.25);
+  let s_lo = smoothstep_f64(0.0, 10.0, -5.0);
+  let s_mid = smoothstep_f64(0.0, 10.0, 5.0);
+  let s_hi = smoothstep_f64(0.0, 10.0, 15.0);
+  l0 == 10.0 && l1 == 30.0 && lmid >= 14.999999 && lmid <= 15.000001 && s_lo == 0.0 && s_mid >= 0.499999 && s_mid <= 0.500001 && s_hi == 1.0
+}
+
+fn test_intervals_and_clamping() -> bool with [pure] {
+  clamp_u64(4, 10, 20) == 10 && clamp_u64(14, 10, 20) == 14 && clamp_i64(-50, -10, 20) == (-10) && clamp_i64(7, -10, 20) == 7 && clamp_i64(99, -10, 20) == 20 && point_in_interval(15, 10, 20) == 1 && point_in_interval(25, 10, 20) == 0 && interval_overlaps(10, 20, 15, 30) == 1 && interval_overlaps(10, 14, 15, 30) == 0 && interval_span(12, 30) == 18 && min_u64(42, 19) == 19 && max_u64(42, 19) == 42 && abs_diff_u64(10, 25) == 15
+}
+
+fn test_rotl64_rotr64_vectors() -> bool with [div] {
+  let x = 81985529216486895;
+  rotr64(rotl64(x, 13), 13) == x && rotl64(rotr64(x, 29), 29) == x && rotl64(x, 0) == x && rotr64(x, 64) == x
+}
+
+fn test_gcd_isqrt_powmod_vectors() -> bool with [div] {
+  gcd_u64(48, 18) == 6 && gcd_u64(0, 37) == 37 && gcd_u64(0, 0) == 0 && isqrt_u64(0) == 0 && isqrt_u64(144) == 12 && isqrt_u64(150) == 12 && pow_mod_u64(2, 10, 1000) == 24 && pow_mod_u64(7, 13, 1000000007) == 889009735
+}

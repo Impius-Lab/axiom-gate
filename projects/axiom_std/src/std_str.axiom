@@ -1,0 +1,137 @@
+mod std_str
+
+use std_generic
+
+fn str_is_safe_path_byte(b: u8) -> bool with [pure]
+  ens ret == (b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 45 || b == 46 || b == 95) {
+  b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 45 || b == 46 || b == 95
+}
+
+fn str_build_kv_line(key: Str, val: u64) -> Str with [pure]
+  req str_len(key) <= 1048576
+  ens str_len(ret) >= str_len(key) + 2 {
+  let head = str_concat(key, "=");
+  let body = str_concat(head, str_from_u64(val));
+  str_concat(body, "\n")
+}
+
+fn str_count_char(s: Str, target: u8) -> u64 with [pure]
+  ens str_len(s) != 0 || ret == 0 {
+  let n = str_len(s);
+  if n == 0 then {
+0
+  } else {
+loop(i = 0, cnt = 0; i < n; i + 1, if str_byte_at(s, i) == target then {
+cnt + 1
+} else {
+cnt
+})
+  }
+}
+
+fn str_is_ascii_ws(b: u8) -> bool with [pure]
+  ens ret == (b == 32 || b == 9 || b == 10 || b == 13) {
+  b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn str_extract_json_u64_field(json: Str, key: Str) -> Option<u64> with [pure]
+  ens str_len(json) != 0 || ret == None
+  ens str_len(key) != 0 || ret == None {
+  let n = str_len(json);
+  let kn = str_len(key);
+  if n == 0 || kn == 0 then {
+None
+  } else {
+    let pat = str_concat(str_concat("\"", key), "\"");
+    match str_find(json, pat) {
+      case None => None,
+      case Some { val: pos } => if pos + str_len(pat) > n then {
+None
+      } else {
+        let after_key = pos + str_len(pat);
+        let colon_idx = loop(i = after_key, found = n; i < n && found == n; i + 1, if str_is_ascii_ws(str_byte_at(json, i)) then {
+n
+} else {
+i
+});
+        let has_colon = if colon_idx < n then {
+str_byte_at(json, colon_idx) == 58
+} else {
+false
+};
+        if !has_colon then {
+None
+        } else {
+          let num_start = loop(j = colon_idx + 1, found = n; j < n && found == n; j + 1, if str_is_ascii_ws(str_byte_at(json, j)) then {
+n
+} else {
+j
+});
+          let num_end = loop(k = num_start, found = n; k < n && found == n; k + 1, let ch = str_byte_at(json, k);
+if ch >= 48 && ch <= 57 then {
+n
+} else {
+k
+});
+          if num_start < num_end && num_end <= n then {
+match str_parse_u64(str_slice(json, num_start, num_end)) {
+              case Ok { val: v } => Some { val: v },
+              case Err { err: _e } => None,
+            }
+          } else {
+None
+          }
+        }
+      },
+    }
+  }
+}
+
+fn str_trim_ascii(s: Str) -> Str with [pure]
+  ens str_len(ret) <= str_len(s)
+  ens str_len(s) != 0 || str_len(ret) == 0 {
+  let n = str_len(s);
+  if n == 0 then {
+str_slice(s, 0, 0)
+  } else {
+    let start = loop(i = 0, found = n; i < n && found == n; i + 1, if str_is_ascii_ws(str_byte_at(s, i)) then {
+n
+} else {
+i
+});
+    if start >= n then {
+str_slice(s, 0, 0)
+    } else {
+      let end_idx = loop(e = n, found = start; e > start && e <= n && found == start; e - 1, if str_is_ascii_ws(str_byte_at(s, e - 1)) then {
+start
+} else {
+e
+});
+      if start <= end_idx && end_idx <= n then {
+str_slice(s, start, end_idx)
+      } else {
+str_slice(s, 0, 0)
+      }
+    }
+  }
+}
+
+fn str_validate_path_segment(seg: Str) -> bool with [pure]
+  ens str_len(seg) != 0 || ret == false
+  ens !str_eq(seg, ".") || ret == false
+  ens !str_eq(seg, "..") || ret == false {
+  let n = str_len(seg);
+  if n == 0 || str_eq(seg, ".") || str_eq(seg, "..") then {
+false
+  } else {
+    let has_dotdot = match str_find(seg, "..") {
+  case None => false,
+  case Some { val: _p } => true,
+};
+    if has_dotdot then {
+false
+    } else {
+loop(i = 0, ok = true; i < n && ok; i + 1, str_is_safe_path_byte(str_byte_at(seg, i)))
+    }
+  }
+}
