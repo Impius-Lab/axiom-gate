@@ -181,7 +181,7 @@ axiom-gate mcp-serve \
 - **Team / Org Annual License (`team_org`, `$299/yr`)**: Unlocks all 3 Pro Packs for up to 10 developers, shared CI/CD runners, and compliance export workflows.
 - **Enterprise Custom**: Custom seat counts, private authority keys, custom formally verified `.axiom` tool packs, and invoice billing — email `2aghous94@gmail.com`.
 
-All commercial licenses are issued as **zero-telemetry, offline-verifiable Ed25519 `GATE-PRO-V1` tokens** and backed by our **14-day technical-failure refund guarantee** (`https://axiom-gate.dev/refunds`):
+All commercial licenses are issued as **zero-telemetry, offline-verifiable Ed25519 `GATE-PRO-V1` tokens** and backed by our **14-day technical-failure refund guarantee** (`https://axiom-gate-site.weight-space-engineering.workers.dev/refunds`):
 
 ```bash
 axiom-gate pack verify-license --token "GATE-PRO-V1.<payload_b64url>.<sig_b64url>" --json

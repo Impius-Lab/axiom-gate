@@ -6,7 +6,7 @@ license = "MIT OR Apache-2.0"
 authors = ["Houssem Aguentil <2aghous94@gmail.com>", "Impius-Lab"]
 description = "Standalone CLI for AXIOM Gate: Proof-Carrying AI Agent Tool Firewall, MCP Server, Attack Arena & Local Studio"
 repository = "https://github.com/Impius-Lab/axiom-gate"
-homepage = "https://axiom-gate.dev"
+homepage = "https://axiom-gate-site.weight-space-engineering.workers.dev"
 keywords = ["ai-agents", "mcp", "security", "wasm", "firewall"]
 categories = ["command-line-utilities", "development-tools", "cryptography"]
 

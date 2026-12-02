@@ -533,7 +533,7 @@ async function handleWhopWebhook(
         licenseId,
         whopMembershipId,
         minted.token,
-        env.AXIOM_GATE_SITE_URL?.trim() || "https://axiom-gate.dev",
+        env.AXIOM_GATE_SITE_URL?.trim() || "https://axiom-gate-site.weight-space-engineering.workers.dev",
       );
     }
 

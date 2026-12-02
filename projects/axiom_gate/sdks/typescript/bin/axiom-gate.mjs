@@ -249,7 +249,7 @@ async function resolveBinary() {
   }
 
   throw new Error(
-    "Could not locate native 'axiom-gate' binary. Set AXIOM_GATE_BIN or install via https://axiom-gate.dev.",
+    "Could not locate native 'axiom-gate' binary. Set AXIOM_GATE_BIN or install via https://axiom-gate-site.weight-space-engineering.workers.dev.",
   );
 }
 

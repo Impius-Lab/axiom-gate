@@ -28,7 +28,7 @@ dependencies = []
 axiom-gate = "axiom_gate.cli:main"
 
 [project.urls]
-Homepage = "https://axiom-gate.dev"
+Homepage = "https://axiom-gate-site.weight-space-engineering.workers.dev"
 Repository = "https://github.com/Impius-Lab/axiom-gate"
 Issues = "https://github.com/Impius-Lab/axiom-gate/issues"
 

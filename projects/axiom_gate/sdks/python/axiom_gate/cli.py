@@ -214,7 +214,7 @@ def resolve_native_gate_binary() -> str:
         return _download_verified_binary()
 
     raise FileNotFoundError(
-        "Could not locate native 'axiom-gate' binary. Set AXIOM_GATE_BIN or install from https://axiom-gate.dev."
+        "Could not locate native 'axiom-gate' binary. Set AXIOM_GATE_BIN or install from https://axiom-gate-site.weight-space-engineering.workers.dev."
     )
 
 

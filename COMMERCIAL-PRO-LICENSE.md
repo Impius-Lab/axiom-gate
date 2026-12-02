@@ -71,7 +71,7 @@ Except as expressly permitted by applicable law or a written enterprise agreemen
 
 ### 2.5 Refunds (14-Day Technical-Failure Guarantee)
 
-All commercial Pro Pack and Team/Org purchases are covered by our **14-day technical-failure refund guarantee**. If a purchased Pro Pack fails to verify, execute, or integrate as documented and we cannot resolve the reproducible technical issue within 14 days of purchase, you are entitled to a full refund. See full policy and request steps at `https://axiom-gate.dev/refunds`.
+All commercial Pro Pack and Team/Org purchases are covered by our **14-day technical-failure refund guarantee**. If a purchased Pro Pack fails to verify, execute, or integrate as documented and we cannot resolve the reproducible technical issue within 14 days of purchase, you are entitled to a full refund. See full policy and request steps at `https://axiom-gate-site.weight-space-engineering.workers.dev/refunds`.
 
 ### 2.6 Warranty & Limitation of Liability
 
@@ -84,5 +84,5 @@ THE COMMERCIAL PRO PACKS ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXP
 For multi-entity enterprise licenses, custom formally verified `.axiom` tool packs, or invoice billing:
 
 - **Email**: `2aghous94@gmail.com`
-- **Refund Policy**: `https://axiom-gate.dev/refunds`
+- **Refund Policy**: `https://axiom-gate-site.weight-space-engineering.workers.dev/refunds`
 - **Publisher**: Houssem Aguentil / Impius-Lab (Independent Researcher)
