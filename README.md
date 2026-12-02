@@ -163,6 +163,13 @@ axiom-gate mcp-serve \
   --ledger ./audit_ledger.jsonl
 ```
 
+### Try Online on Glama
+
+Before installing locally, you can inspect AXIOM Gate on [Glama (`Impius-Lab/axiom-gate`)](https://glama.ai/mcp/servers/Impius-Lab/axiom-gate) to:
+
+- browse all 7 MCP tools, 8 resources, and the live Glama quality score
+- test the server interactively in your browser using [MCP Inspector](https://glama.ai/mcp/inspector)
+
 ---
 
 ## Tool Packs & Open-Core Pricing (MIT Forever Core + Pro Packs)

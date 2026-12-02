@@ -1,17 +1,17 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.impius-lab/axiom-gate",
+  "name": "io.github.Impius-Lab/axiom-gate",
   "description": "Fail-closed MCP tool firewall in Rust with Wasm sandbox, <2k LoC proof checker, and host-only keys.",
   "repository": {
     "url": "https://github.com/Impius-Lab/axiom-gate",
     "source": "github"
   },
-  "version": "0.1.0",
+  "version": "0.1.1",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@impius/axiom-gate",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "transport": {
         "type": "stdio"
       },

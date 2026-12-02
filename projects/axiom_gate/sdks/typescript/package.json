@@ -1,7 +1,7 @@
 {
   "name": "@impius/axiom-gate",
-  "version": "0.1.0",
-  "mcpName": "io.github.impius-lab/axiom-gate",
+  "version": "0.1.1",
+  "mcpName": "io.github.Impius-Lab/axiom-gate",
   "description": "Zero-dependency TypeScript / Node.js SDK, CLI launcher & LLM adapters for AXIOM Gate (Proof-Carrying AI Agent Tool Firewall)",
   "type": "module",
   "license": "MIT",
