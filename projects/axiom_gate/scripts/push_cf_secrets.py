@@ -37,6 +37,8 @@ def _push_secret(name: str, expected_prefix: str) -> bool:
         cwd=str(SITE_DIR),
         input=raw + "\n",
         text=True,
+        encoding="utf-8",
+        errors="replace",
         capture_output=True,
         timeout=60,
     )

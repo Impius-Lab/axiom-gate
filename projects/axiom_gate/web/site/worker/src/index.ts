@@ -433,17 +433,13 @@ async function handleWhopWebhook(
     }
 
     const userObj = asRecord(data.user);
+    const memberObj = asRecord(data.member);
     const email =
       readString(data, "email") ??
       readString(userObj, "email") ??
+      readString(memberObj, "email") ??
       readString(data, "customer_email") ??
       readString(data, "holder_email");
-    if (!email) {
-      return jsonResponse(
-        { ok: false, error: "Missing buyer email in webhook payload" },
-        400,
-      );
-    }
 
     const membershipKey = `membership:${whopMembershipId}`;
     let expectedPubKey: string;
@@ -480,14 +476,31 @@ async function handleWhopWebhook(
             });
           }
           // Reactivating a previously revoked membership clears stale revocation markers.
-          if (existing.revoked) {
+          if (existing.revoked && email) {
             await env.LICENSE_KV.delete(`revoked:${existing.license_id}`);
             await env.LICENSE_KV.delete(`revoked_membership:${whopMembershipId}`);
           }
         } catch {
-          // Overwrite corrupted KV entry below.
+          // Overwrite corrupted KV entry below when email is available.
         }
       }
+    }
+
+    if (!email) {
+      // Whop v1 `membership.activated` webhooks intentionally omit buyer email
+      // while the companion `payment.succeeded` event carries `data.user.email`.
+      if (eventType === "membership.activated") {
+        return jsonResponse({
+          ok: true,
+          deferred: true,
+          reason: "awaiting_payment_succeeded_with_email",
+          whop_membership_id: whopMembershipId,
+        });
+      }
+      return jsonResponse(
+        { ok: false, error: "Missing buyer email in webhook payload" },
+        400,
+      );
     }
 
     const issuedAtMs = Date.now();

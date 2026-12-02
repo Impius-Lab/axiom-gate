@@ -830,4 +830,154 @@ describe("AXIOM Gate Cloudflare Worker Routes", () => {
     expect(perpDecoded.valid).toBe(true);
     expect(perpDecoded.payload?.expires_at_ms).toBeNull();
   });
+
+  it("ignores explicitly configured sibling Whop products with HTTP 200 and revokes on v1 refund.created", async () => {
+    const kv = new MemoryKv();
+    const env: WorkerEnv = {
+      ...makeEnv(kv),
+      WHOP_IGNORED_PRODUCTS: "prod_by0dkdsvWEVja",
+    };
+
+    const siblingBody = JSON.stringify({
+      action: "payment.succeeded",
+      data: {
+        id: "pay_sibling_001",
+        product_id: "prod_by0dkdsvWEVja",
+        email: "reader@wse.example",
+      },
+    });
+    const siblingSig = await computeWhopHmacHex(siblingBody, env.WHOP_WEBHOOK_SECRET!);
+    const siblingRes = await worker.fetch(
+      new Request("https://gate.example.com/api/whop/webhook", {
+        method: "POST",
+        headers: { "X-Whop-Signature": siblingSig },
+        body: siblingBody,
+      }),
+      env,
+    );
+    expect(siblingRes.status).toBe(200);
+    const siblingJson = (await siblingRes.json()) as { ok: boolean; ignored: boolean };
+    expect(siblingJson.ok).toBe(true);
+    expect(siblingJson.ignored).toBe(true);
+
+    // Mint then revoke via Whop v1 refund.created
+    const mintBody = JSON.stringify({
+      action: "payment.succeeded",
+      data: {
+        id: "pay_v1_refund_001",
+        membership: { id: "mem_v1_refund_001" },
+        product: { id: "prod_pro_all" },
+        user: { email: "buyer@v1refund.dev" },
+      },
+    });
+    const mintSig = await computeWhopHmacHex(mintBody, env.WHOP_WEBHOOK_SECRET!);
+    const mintRes = await worker.fetch(
+      new Request("https://gate.example.com/api/whop/webhook", {
+        method: "POST",
+        headers: { "X-Whop-Signature": mintSig },
+        body: mintBody,
+      }),
+      env,
+    );
+    expect(mintRes.status).toBe(200);
+    const minted = (await mintRes.json()) as { token: string };
+
+    const refundBody = JSON.stringify({
+      type: "refund.created",
+      data: {
+        id: "rf_001",
+        membership: { id: "mem_v1_refund_001" },
+      },
+    });
+    const refundSig = await computeWhopHmacHex(refundBody, env.WHOP_WEBHOOK_SECRET!);
+    const refundRes = await worker.fetch(
+      new Request("https://gate.example.com/api/whop/webhook", {
+        method: "POST",
+        headers: { "X-Whop-Signature": refundSig },
+        body: refundBody,
+      }),
+      env,
+    );
+    expect(refundRes.status).toBe(200);
+
+    const verifyRes = await worker.fetch(
+      new Request("https://gate.example.com/api/license/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: minted.token }),
+      }),
+      env,
+    );
+    const verifyJson = (await verifyRes.json()) as { valid: boolean; revoked: boolean };
+    expect(verifyJson.valid).toBe(false);
+    expect(verifyJson.revoked).toBe(true);
+  });
+
+  it("handles email-less Whop v1 membership.activated both before and after payment.succeeded with HTTP 200", async () => {
+    const kv = new MemoryKv();
+    const env = makeEnv(kv);
+
+    // 1. membership.activated arrives BEFORE payment.succeeded without buyer email -> 200 deferred
+    const actBody = JSON.stringify({
+      type: "membership.activated",
+      data: {
+        id: "mem_v1_no_email_001",
+        product: { id: "prod_pro_all" },
+      },
+    });
+    const actSig = await computeWhopHmacHex(actBody, env.WHOP_WEBHOOK_SECRET!);
+    const earlyRes = await worker.fetch(
+      new Request("https://gate.example.com/api/whop/webhook", {
+        method: "POST",
+        headers: { "X-Whop-Signature": actSig },
+        body: actBody,
+      }),
+      env,
+    );
+    expect(earlyRes.status).toBe(200);
+    const earlyJson = (await earlyRes.json()) as { ok: boolean; deferred: boolean };
+    expect(earlyJson.ok).toBe(true);
+    expect(earlyJson.deferred).toBe(true);
+
+    // 2. payment.succeeded arrives with buyer email -> mints token
+    const payBody = JSON.stringify({
+      type: "payment.succeeded",
+      data: {
+        id: "pay_v1_no_email_001",
+        membership: { id: "mem_v1_no_email_001" },
+        product: { id: "prod_pro_all" },
+        user: { email: "buyer@v1order.dev" },
+      },
+    });
+    const paySig = await computeWhopHmacHex(payBody, env.WHOP_WEBHOOK_SECRET!);
+    const payRes = await worker.fetch(
+      new Request("https://gate.example.com/api/whop/webhook", {
+        method: "POST",
+        headers: { "X-Whop-Signature": paySig },
+        body: payBody,
+      }),
+      env,
+    );
+    expect(payRes.status).toBe(200);
+    const payJson = (await payRes.json()) as { token: string; license_id: string };
+
+    // 3. membership.activated replay arrives AFTER payment.succeeded without email -> 200 idempotent!
+    const lateRes = await worker.fetch(
+      new Request("https://gate.example.com/api/whop/webhook", {
+        method: "POST",
+        headers: { "X-Whop-Signature": actSig },
+        body: actBody,
+      }),
+      env,
+    );
+    expect(lateRes.status).toBe(200);
+    const lateJson = (await lateRes.json()) as {
+      ok: boolean;
+      idempotent: boolean;
+      token: string;
+    };
+    expect(lateJson.ok).toBe(true);
+    expect(lateJson.idempotent).toBe(true);
+    expect(lateJson.token).toBe(payJson.token);
+  });
 });
