@@ -440,12 +440,13 @@ pub fn generate_mcp_client_config(
 ) -> Result<Value, GateError> {
     let bin_str = axiom_bin.to_string_lossy().to_string();
     let pol_str = policy_dir.to_string_lossy().to_string();
-    let is_standalone_gate_bin = axiom_bin
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .is_some_and(|stem| {
-            let lower = stem.to_ascii_lowercase();
-            lower == "axiom-gate" || lower.starts_with("axiom-gate-") || lower == "axiom_gate"
+    let is_standalone_gate_bin = bin_str
+        .rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|fname| {
+            let lower = fname.to_ascii_lowercase();
+            let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+            stem == "axiom-gate" || stem.starts_with("axiom-gate-") || stem == "axiom_gate"
         });
     let mut args = Vec::with_capacity(8);
     if !is_standalone_gate_bin {
