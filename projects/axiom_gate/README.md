@@ -1,5 +1,7 @@
 # AXIOM Gate — Proof-Carrying AI Agent Tool Firewall
 
+[![AXIOM Gate MCP server quality score on Glama](https://glama.ai/mcp/servers/Impius-Lab/axiom-gate/badges/score.svg)](https://glama.ai/mcp/servers/Impius-Lab/axiom-gate)
+
 **Give AI agents real tools without trusting them with your keys, filesystem, or bank account.**
 
 ![AXIOM Gate live terminal demo](./web/site/public/demo-terminal.svg)
