@@ -105,6 +105,12 @@ SUMS_PATH="${TMP_DIR}/SHA256SUMS.txt"
 EXPECTED_SHA=""
 if [ "${REPO}" = "${PINNED_REPO}" ]; then
   case "${VERSION}:${ARCHIVE}" in
+    v0.1.1:axiom-gate-linux-x86_64.tar.gz)
+      EXPECTED_SHA="088f1ef2feb581ddc9d842c6bd47e130d673218ea51e304d2a00c0e2eb44b236" ;;
+    v0.1.1:axiom-gate-macos-aarch64.tar.gz)
+      EXPECTED_SHA="5728b56abbad7cbfba46ddb7e750ffac80033917090e39c66f90f8054c385e5c" ;;
+    v0.1.1:axiom-gate-macos-x86_64.tar.gz)
+      EXPECTED_SHA="cca52998439a6b688d2ec5334b61c6fef54a49ce2ad0a95b80c288b246878aba" ;;
     v0.1.0:axiom-gate-linux-x86_64.tar.gz)
       EXPECTED_SHA="8860212ef1df0a36125b75f6d64c87e85d280eb6d389590970bc6e38fcd89acd" ;;
     v0.1.0:axiom-gate-macos-aarch64.tar.gz)

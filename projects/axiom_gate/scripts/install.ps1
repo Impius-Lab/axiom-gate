@@ -19,6 +19,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $PinnedRepo = "Impius-Lab/axiom-gate"
 $PinnedVersion = "v0.1.1"
 $PinnedWinSha256ByVersion = @{
+    "v0.1.1" = "5f583ef38ee0e22275f8efa14289bdbf75270512479df9e17177ce56f91049e5"
     "v0.1.0" = "c667b076330635ec8eef5d4c020df6d8e00aa314c7fdfb76c287fdf4f8ecb3c5"
 }
 

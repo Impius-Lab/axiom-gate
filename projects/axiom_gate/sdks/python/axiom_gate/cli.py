@@ -25,6 +25,12 @@ AXIOM_EXE = "axiom.exe" if IS_WIN else "axiom"
 PINNED_RELEASE_REPO = "Impius-Lab/axiom-gate"
 PINNED_RELEASE_VERSION = "v0.1.1"
 PINNED_RELEASE_SHA256_BY_VERSION: dict[str, dict[str, str]] = {
+    "v0.1.1": {
+        "axiom-gate-linux-x86_64.tar.gz": "088f1ef2feb581ddc9d842c6bd47e130d673218ea51e304d2a00c0e2eb44b236",
+        "axiom-gate-macos-aarch64.tar.gz": "5728b56abbad7cbfba46ddb7e750ffac80033917090e39c66f90f8054c385e5c",
+        "axiom-gate-macos-x86_64.tar.gz": "cca52998439a6b688d2ec5334b61c6fef54a49ce2ad0a95b80c288b246878aba",
+        "axiom-gate-windows-x86_64.zip": "5f583ef38ee0e22275f8efa14289bdbf75270512479df9e17177ce56f91049e5",
+    },
     "v0.1.0": {
         "axiom-gate-linux-x86_64.tar.gz": "8860212ef1df0a36125b75f6d64c87e85d280eb6d389590970bc6e38fcd89acd",
         "axiom-gate-macos-aarch64.tar.gz": "f1a7efe7cbce503a1d4d2d135acffecc3e6094f6344e938a50385345a0a6cfcb",

@@ -452,7 +452,8 @@ test("AG-34: client rejects malformed stdout JSON and enforces configurable RPC 
     };
 
     assert.equal(launcherMod.PINNED_RELEASE_VERSION, "v0.1.1");
-    assert.equal(Object.keys(launcherMod.PINNED_RELEASE_SHA256_BY_VERSION["v0.1.0"] ?? {}).length, 4);
+    assert.equal(Object.keys(launcherMod.PINNED_RELEASE_SHA256).length, 4);
+    assert.equal(Object.keys(launcherMod.PINNED_RELEASE_SHA256_BY_VERSION["v0.1.1"] ?? {}).length, 4);
     assert.equal(launcherMod.validateRepo("Impius-Lab/axiom-gate"), "Impius-Lab/axiom-gate");
     assert.throws(() => launcherMod.validateRepo("../evil/repo"));
     assert.throws(() => launcherMod.validateRepo("a/b?x=1"));

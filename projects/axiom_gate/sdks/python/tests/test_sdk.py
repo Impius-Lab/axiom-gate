@@ -450,7 +450,8 @@ def test_resolver_skips_shims_on_path_and_prefers_cached_home_binary(
 
 def test_downloader_validation_https_redirects_and_pinned_checksums() -> None:
     assert gate_cli.PINNED_RELEASE_VERSION == "v0.1.1"
-    assert len(gate_cli.PINNED_RELEASE_SHA256_BY_VERSION["v0.1.0"]) == 4
+    assert len(gate_cli.PINNED_RELEASE_SHA256) == 4
+    assert len(gate_cli.PINNED_RELEASE_SHA256_BY_VERSION["v0.1.1"]) == 4
     for ver_map in gate_cli.PINNED_RELEASE_SHA256_BY_VERSION.values():
         for sha in ver_map.values():
             assert len(sha) == 64
