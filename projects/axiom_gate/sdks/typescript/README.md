@@ -1,4 +1,4 @@
-# `@impius-lab/axiom-gate` TypeScript / Node.js SDK
+# `axiom-gate` TypeScript / Node.js SDK
 
 Zero-dependency TypeScript / ESM SDK and OpenAI + Vercel AI adapters for **AXIOM Gate** — the Proof-Carrying AI Agent Tool Firewall.
 
@@ -9,7 +9,7 @@ Zero-dependency TypeScript / ESM SDK and OpenAI + Vercel AI adapters for **AXIOM
 ## Quickstart
 
 ```ts
-import { AxiomGate, asOpenAiTools, asVercelAiTools } from "@impius-lab/axiom-gate";
+import { AxiomGate, asOpenAiTools, asVercelAiTools } from "axiom-gate";
 
 const gate = await AxiomGate.connect({
   policyDir: "projects/axiom_gate/policies",

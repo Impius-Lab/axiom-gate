@@ -10,7 +10,7 @@
   "packages": [
     {
       "registryType": "npm",
-      "identifier": "@impius-lab/axiom-gate",
+      "identifier": "axiom-gate",
       "version": "0.1.0",
       "transport": {
         "type": "stdio"

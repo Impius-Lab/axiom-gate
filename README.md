@@ -29,7 +29,7 @@ irm https://github.com/Impius-Lab/axiom-gate/releases/latest/download/install.ps
 ```bash
 brew install impius-lab/tap/axiom-gate
 # or run directly via npm without global install:
-npx -y @impius-lab/axiom-gate --version
+npx -y axiom-gate --version
 ```
 
 **15-Second Independent TCB Audit (from source):**
@@ -218,7 +218,7 @@ with AxiomGateClient(
 ### TypeScript SDK (Node 18.18+, Vercel AI SDK & OpenAI Adapters)
 
 ```ts
-import { AxiomGate, asVercelAiTools } from "@impius-lab/axiom-gate";
+import { AxiomGate, asVercelAiTools } from "axiom-gate";
 
 const gate = await AxiomGate.connect({
   policyDir: "./projects/axiom_gate/policies",

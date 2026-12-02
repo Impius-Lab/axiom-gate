@@ -1,6 +1,7 @@
 {
-  "name": "@impius-lab/axiom-gate",
+  "name": "axiom-gate",
   "version": "0.1.0",
+  "mcpName": "io.github.impius-lab/axiom-gate",
   "description": "Zero-dependency TypeScript / Node.js SDK, CLI launcher & LLM adapters for AXIOM Gate (Proof-Carrying AI Agent Tool Firewall)",
   "type": "module",
   "license": "MIT",
@@ -8,14 +9,14 @@
   "homepage": "https://axiom-gate-site.weight-space-engineering.workers.dev",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Impius-Lab/axiom-gate.git",
+    "url": "git+https://github.com/Impius-Lab/axiom-gate.git",
     "directory": "projects/axiom_gate/sdks/typescript"
   },
   "engines": {
     "node": ">=18.18.0"
   },
   "bin": {
-    "axiom-gate": "./bin/axiom-gate.mjs"
+    "axiom-gate": "bin/axiom-gate.mjs"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

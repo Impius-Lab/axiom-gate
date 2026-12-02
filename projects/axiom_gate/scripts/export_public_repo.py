@@ -1255,13 +1255,14 @@ def export_public_mirror(workspace_root: Path, out_dir: Path) -> Dict[str, Any]:
         "glama.json",
         "server.json",
         "smithery.yaml",
+        "Dockerfile",
         ".github",
     ):
         src_item = gate_src / item
         if src_item.exists():
             copied_files += _copy_tree_filtered(src_item, gate_dst / item)
 
-    # Mirror root presentation files, licenses, MCP registry manifests, and CI/Release workflows
+    # Mirror root presentation files, licenses, MCP registry manifests, Dockerfile, and CI/Release workflows
     for root_doc in (
         "README.md",
         "SECURITY.md",
@@ -1271,6 +1272,7 @@ def export_public_mirror(workspace_root: Path, out_dir: Path) -> Dict[str, Any]:
         "glama.json",
         "server.json",
         "smithery.yaml",
+        "Dockerfile",
         ".github",
     ):
         src_doc = gate_src / root_doc
